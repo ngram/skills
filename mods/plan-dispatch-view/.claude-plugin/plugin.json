@@ -1,7 +1,7 @@
 {
   "name": "plan-dispatch-view",
-  "version": "0.4.0",
-  "description": "plan-dispatchのチームの進捗（ワーカーとタスクの状態、全体の進み具合）とToDoを表示するペイン。plan/.dispatch/のteam.jsonとtodo.jsonを数秒ごとに読み、表示だけを行う。",
+  "version": "0.5.0",
+  "description": "plan-dispatchのチームの進捗（ワーカーとタスクの状態、タスクの問題・対応方針・実装状況、全体の進み具合）と、ToDoと、終わったタスク（Done）を表示するペイン。plan/.dispatch/のteam.jsonとtodo.jsonを数秒ごとに読み、表示だけを行う。",
   "author": { "name": "ngram" },
   "license": "MIT",
   "types": "./types/index.d.ts",
@@ -11,6 +11,12 @@
       "title": "Open automatically",
       "description": "/plan-dispatch を呼んだときに、進捗のペインを開く",
       "default": true
+    },
+    "doneLimit": {
+      "type": "number",
+      "title": "Done limit",
+      "description": "Doneの節に表示するタスクの数の上限。超えた分は「ほか<件数>件」の1行にまとめる",
+      "default": 20
     }
   }
 }
