@@ -72,8 +72,8 @@ license: MIT
 - `baselineStatus`：チームを作った時点の`git status --porcelain`の行（gitのリポジトリでなければ空）
 - `teamLetter`：チームの文字（`A`など）
 - `workers[]`：`id`（`WA01`…）、`session`（セッション名）、`ref`（セッションの参照）、`sessionId`（セッションのID。`join`のメッセージの2行目から取る。無ければ空）、`status`（`invited`、`working`、`idle`、`gone`）、`task`（担当中のタスクID）、`lastRequest`（最後の依頼。`kind`、`task`、`answered`）
-- `tasks[]`：`id`（`T01`…）、`title`（18文字以内。リーダーの手順の3）、`status`（`pending`、`assigned`、`done`、`blocked`）、`worker`、`dependsOn`、`note`（担当のワーカーの最後の報告（`done`か`blocked`）の2行目の一言。まだ報告が無ければ書かない。進捗のペインが、対応方針の後ろに表示する）。次の6つは、進捗のペインがタスクの問題、対応方針、実装状況を表示し、終わったタスクをDoneの節に移すための値で、書き方は「実装状況の記録」にある
-  - `problem`：問題。そのタスクが解決する、今の状態と困ること。1行で、40文字以内
+- `tasks[]`：`id`（`T01`…）、`title`（18文字以内。リーダーの手順の3）、`status`（`pending`、`assigned`、`done`、`blocked`）、`worker`、`dependsOn`、`note`（担当のワーカーの最後の報告（`done`か`blocked`）の2行目の一言。まだ報告が無ければ書かない。進捗のペインが、対応方針の後ろに表示する。ペインの方針の行（`方針: <approach> → <note>`）の、ラベルを除いた中身（`approach`、` → `、`note`）を38文字以内に収める。超えるときは、リーダーが一言を縮めて書く）。次の6つは、進捗のペインがタスクの問題、対応方針、実装状況を表示し、終わったタスクをDoneの節に移すための値で、書き方は「実装状況の記録」にある
+  - `problem`：問題。そのタスクが解決する、今の状態と困ること。1行で、38文字以内（進捗のペインの1行に収めるため）
   - `approach`：対応方針。そのタスクで何をどう変えるか。1行で、30文字以内（ペインで後ろに`note`を添えるので、問題より短くする）
   - `delivery`：実装状況。`planned`（Plan済み）、`implemented`（実装済み）、`committed`（コミット・PR済み）、`merged`（マージ済み）のどれか
   - `goal`：そのタスクの最後の段階。`planned`（Planを書くだけのタスク）、`implemented`（調査だけのタスクと、gitの管理外のファイルだけを作るタスク）、`merged`（gitの管理下のファイルを変えるタスク）のどれか。無ければ`merged`とする
@@ -163,8 +163,8 @@ license: MIT
 | 時点 | 書く値 |
 | --- | --- |
 | タスクを作るとき（リーダーの手順の3、「進行中のチームへのタスクの追加」） | `problem`、`approach`、`goal`。`delivery`は`planned`、`prs`は空、`closed`は`false` |
-| `done`を受けたとき（リーダーの手順の11） | `note`。`goal`が`planned`でなければ、`delivery`を`implemented`にする |
-| `blocked`を受けたとき（リーダーの手順の12） | `note`だけ |
+| `done`を受けたとき（リーダーの手順の11） | `note`（`approach`と合わせて38文字を超えるときは、一言を縮める）。`goal`が`planned`でなければ、`delivery`を`implemented`にする |
+| `blocked`を受けたとき（リーダーの手順の12） | `note`だけ（`approach`と合わせて38文字を超えるときは、一言を縮める） |
 | 利用者に頼まれてコミットしたとき | `delivery`を`committed`にする |
 | 利用者に頼まれてPRを作ったとき | `prs`に番号を足す（`delivery`は`committed`のまま） |
 | マージしたとき、マージを確かめたとき | `delivery`を`merged`にし、`doneAt`に今の日時を書く |
@@ -197,10 +197,10 @@ ToDoは、まだどのチームのタスクにもしていない作業である�
   - `id`：ToDoのID。`TD`に、1から始まる番号を付ける（`TD01`）。番号は2桁に0で埋め、100件以上なら3桁（`TD001`）にする。外したToDoの番号は使い直さない
   - `title`：タスク名（18文字以内。タスクの題名と同じ決まり）
   - `summary`：概要。何をするか、なぜ今はしないか（環境、優先度など）を、3行以内で書く。`problem`と`approach`を書いても、省かない（今までのmodは、`summary`だけを表示するため）
-  - `problem`：問題。1行で、40文字以内（タスクの`problem`と同じ決まり）
+  - `problem`：問題。1行で、38文字以内（タスクの`problem`と同じ決まり）
   - `approach`：対応方針。1行で、30文字以内（タスクの`approach`と同じ決まり）
   - `plan`：対応するPlanのファイルのパス（ルートからの相対パス）。無ければ空
-  - `related`：関連する、または先に終わる必要があるタスクやToDoの、名前かID（`T03`、`TD02`など）の一覧。無ければ空
+  - `related`：関連する、または先に終わる必要があるタスクやToDoの、ID（`T03`、`TD02`など）の一覧。名前では書かない。進捗のペインが関連の行に`, `でつないで表示するので、つないだ文字列を38文字以内に収める。収まらないときは、先に終わる必要があるものを先に並べ、残りを省く。無ければ空
   - `createdAt`：足した日時（ISO 8601）
 - `updatedAt`：最後に書いた日時（ISO 8601）
 

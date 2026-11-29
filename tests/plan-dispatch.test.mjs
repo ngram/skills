@@ -251,7 +251,7 @@ test("タスクの問題、対応方針、実装状況、最後の段階、PR、
   for (const key of ["problem", "approach", "delivery", "goal", "prs", "closed", "doneAt"]) {
     assert.match(files, new RegExp(`  - \`${key}\`：`, "u"), `SKILL.md に tasks[].${key} の説明が無い`);
   }
-  assert.match(files, /`problem`：.*40文字以内/u);
+  assert.match(files, /`problem`：.*38文字以内/u);
   assert.match(files, /`approach`：.*30文字以内/u);
   const delivery = files.match(/  - `delivery`：.*/u)[0];
   for (const value of ["planned", "implemented", "committed", "merged"]) assert.match(delivery, new RegExp(`\`${value}\``, "u"));
@@ -259,6 +259,22 @@ test("タスクの問題、対応方針、実装状況、最後の段階、PR、
   for (const value of ["planned", "implemented", "merged"]) assert.match(goal, new RegExp(`\`${value}\``, "u"));
   assert.doesNotMatch(goal, /`committed`/u, "goal に committed を入れない");
   assert.match(files, /`note`（.*対応方針の後ろに表示する/u);
+  // ペインの方針の行（approach → note）を38文字以内に収め、超えるときはリーダーが一言を縮める。
+  assert.match(files, /`note`（.*`approach`、` → `、`note`）を38文字以内に収める。超えるときは、リーダーが一言を縮めて書く/u);
+  const record = section(skill, "実装状況の記録");
+  for (const when of ["`done`を受けたとき", "`blocked`を受けたとき"]) {
+    const row = record.split("\n").find((l) => l.startsWith(`| ${when}`));
+    assert.match(row, /`approach`と合わせて38文字を超えるときは、一言を縮める/u, `${when}の行に一言を縮める決まりが無い`);
+  }
+  // ワーカーの報告の一言の上限は変えない。
+  assert.match(section(skill, "メッセージの形式"), /\| `done` \|.*20文字以内/u);
+});
+
+test("ToDoの related は ID で書き、つないで38文字以内に収める", () => {
+  const related = section(skill, "ToDoの管理").match(/  - `related`：.*/u)[0];
+  assert.match(related, /名前では書かない/u);
+  assert.match(related, /`, `でつないで表示するので、つないだ文字列を38文字以内に収める/u);
+  assert.match(related, /先に終わる必要があるものを先に並べ、残りを省く/u);
 });
 
 test("リーダーが実装状況を書く時点と判断を「実装状況の記録」に持ち、手順から指す", () => {

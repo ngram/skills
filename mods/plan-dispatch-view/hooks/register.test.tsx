@@ -736,7 +736,8 @@ test('ToDoは、ペインの最後に、IDとタスク名、概要（3行まで�
       '↳ GitHub ActionsにLinuxのジョブを足す。' +
       '  ランナーの費用を確かめてから。' +
       '  3行目の概要。' +
-      'Plan: plan/20261127_ci-linux.md   関連: T02, TD02',
+      'Plan: 20261127_ci-linux.md' +
+      '関連: T02, TD02',
   )
   // 概要もPlanも関連も無いToDoは、1行だけ。
   expect((await ui.find({ key: 'todo-TD02' }))?.text).toBe('☐ TD02: 古い手順の削除')
@@ -910,7 +911,7 @@ test('ToDoに問題か対応方針があれば、概要の代わりにその行�
   await submit($, 'plan-dispatch', 'x')
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   expect((await ui.find({ key: 'todo-TD01' }))?.text).toBe(
-    '☐ TD01: CIにLinuxを足す' + '問題: Linuxで試していない' + '方針: CIにLinuxを足す' + 'Plan: plan/20261127_ci-linux.md   関連: T02, TD02',
+    '☐ TD01: CIにLinuxを足す' + '問題: Linuxで試していない' + '方針: CIにLinuxを足す' + 'Plan: 20261127_ci-linux.md' + '関連: T02, TD02',
   )
   expect((await ui.find({ key: 'todo-TD02' }))?.text).toBe('☐ TD02: 古い手順の削除方針: 手順を消す')
   await ui.unmount()
@@ -1072,3 +1073,30 @@ for (const doneLimit of [0, -1, 2.5]) {
     await ui.unmount()
   })
 }
+test('ToDoのPlanと関連は、別の行に分け、Planはファイル名だけを描き、値の無い行は描かない', async ($, on) => {
+  const todo = {
+    ...TODO,
+    todos: [
+      { ...TODO.todos[0], problem: 'Linuxで試していない', approach: 'CIにLinuxを足す' },
+      // Planだけのもの（Windowsの区切りの「\」でも、ファイル名だけにする）と、関連だけのもの。
+      { ...TODO.todos[1], plan: 'plan\\sub\\20261129_plan-dispatch-copilot.md' },
+      { id: 'TD03', title: '関連だけ', summary: '概要。', plan: '', related: ['T05'], createdAt: '2026-11-27T10:10:00Z' },
+    ],
+  }
+  engine(on, one(JSON.stringify(TEAM)), { todo: [JSON.stringify(todo)] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  // 並びは、問題、方針、Plan、関連の順。Planと関連は、今までと同じ字下げ（4桁）。
+  expect((await ui.find({ key: 'todo-plan-TD01' }))?.text).toBe('Plan: 20261127_ci-linux.md')
+  expect((await ui.find({ key: 'todo-related-TD01' }))?.text).toBe('関連: T02, TD02')
+  expect((await ui.find({ key: 'todo-plan-TD01' }))?.props.marginLeft).toBe(4)
+  expect((await ui.find({ key: 'todo-related-TD01' }))?.props.marginLeft).toBe(4)
+  expect((await ui.find({ key: 'todo-TD01' }))?.text).toMatch(/問題: .*方針: .*Plan: .*関連: /u)
+  expect((await ui.find({ key: 'todo-TD02' }))?.text).toBe('☐ TD02: 古い手順の削除Plan: 20261129_plan-dispatch-copilot.md')
+  expect(await ui.find({ key: 'todo-related-TD02' })).toBeFalsy()
+  // 問題と方針の無い今までのToDoは、概要、Plan、関連の順。
+  expect((await ui.find({ key: 'todo-TD03' }))?.text).toBe('☐ TD03: 関連だけ↳ 概要。関連: T05')
+  expect(await ui.find({ key: 'todo-plan-TD03' })).toBeFalsy()
+  await ui.unmount()
+})
