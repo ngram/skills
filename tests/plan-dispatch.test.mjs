@@ -140,11 +140,18 @@ test("ワーカーが done と blocked の2行目に一言を書き、リーダ�
 });
 
 test("結果の要約を3行以内にする決まりが、worker.md と雛形の task.md にある", () => {
-  // 進捗のペイン（mod）が、タスクの題名の下に要約の先頭の3行を表示するため。
+  // リーダーが完了の確認で読むため。進捗のペイン（mod）は、要約を表示せず、タスクのファイルを読まない。
   assert.match(section(worker, "割り当てられたタスクを実行する"), /要約は3行以内にする/u);
   assert.match(task, /要約は3行以内にする/u);
   const mod = read(ROOT, "mods", "plan-dispatch-view", "hooks", "register.tsx");
-  assert.match(mod, /const SUMMARY_LINES = 3/u);
+  assert.doesNotMatch(mod, /\/tasks\//u, "mod がタスクのファイルを読んでいる");
+});
+
+test("mod が、SKILL.md のタスクの実装状況の値と、Doneに移す条件を使う", () => {
+  const mod = read(ROOT, "mods", "plan-dispatch-view", "hooks", "register.tsx");
+  for (const value of ["planned", "implemented", "committed", "merged"]) assert.match(mod, new RegExp(`'${value}'`, "u"), `mod が delivery の ${value} を知らない`);
+  for (const key of ["problem", "approach", "delivery", "goal", "prs", "closed"]) assert.match(mod, new RegExp(`t\\.${key}\\b`, "u"), `mod が tasks[].${key} を読んでいない`);
+  assert.match(mod, /\(t\.status === 'done' && t\.delivery === 'merged'\) \|\| t\.closed/u);
 });
 
 test("雛形のファイルがあり、SKILL.md がその名前で指す", () => {
@@ -237,6 +244,63 @@ test("todo の引数でToDoを足し、タスクにしない作業と残った�
   assert.match(steps, /今は割り当てない作業は、タスクにせず、捨てずにToDoに足す/u);
   assert.match(steps, /`todo\.json`に残っているToDoがあれば、その一覧もあわせて示す/u);
   assert.match(section(worker, "守ること"), /`team\.json`と`todo\.json`は書かない/u);
+});
+
+test("タスクの問題、対応方針、実装状況、最後の段階、PR、Doneの印を SKILL.md が説明し、値を限る", () => {
+  const files = section(skill, "チームのファイル");
+  for (const key of ["problem", "approach", "delivery", "goal", "prs", "closed", "doneAt"]) {
+    assert.match(files, new RegExp(`  - \`${key}\`：`, "u"), `SKILL.md に tasks[].${key} の説明が無い`);
+  }
+  assert.match(files, /`problem`：.*40文字以内/u);
+  assert.match(files, /`approach`：.*30文字以内/u);
+  const delivery = files.match(/  - `delivery`：.*/u)[0];
+  for (const value of ["planned", "implemented", "committed", "merged"]) assert.match(delivery, new RegExp(`\`${value}\``, "u"));
+  const goal = files.match(/  - `goal`：.*/u)[0];
+  for (const value of ["planned", "implemented", "merged"]) assert.match(goal, new RegExp(`\`${value}\``, "u"));
+  assert.doesNotMatch(goal, /`committed`/u, "goal に committed を入れない");
+  assert.match(files, /`note`（.*対応方針の後ろに表示する/u);
+});
+
+test("リーダーが実装状況を書く時点と判断を「実装状況の記録」に持ち、手順から指す", () => {
+  const record = section(skill, "実装状況の記録");
+  assert.match(record, /ワーカーは、これらの値を書かない/u);
+  assert.match(record, /`git check-ignore`/u);
+  assert.match(record, /`git show --name-only`/u);
+  assert.match(record, /`gh pr view <番号> --json state`/u);
+  assert.match(record, /`delivery`は`planned`/u);
+  // Doneに移す条件と、closed を書く2つの時点（作業の結果の引き継ぎと、利用者の完了か保留の指示）。
+  assert.match(record, /`status`が`done`で`delivery`が`merged`のタスクと、`closed`が`true`のタスクを、Doneの節に移す/u);
+  assert.match(record, /タスクの結果を、別のタスクかToDoに引き継いだとき（引き継ぎ先のタスクかToDoを作ったとき）：リーダーの判断で書く/u);
+  assert.match(record, /利用者が、タスクの完了か保留を指示したとき/u);
+  assert.match(record, /`note`を`保留：<理由>`にして、完了と見分けられるようにする/u);
+  // Doneの節に移す2つの書き方（merged と closed）のどちらでも、Doneに移した日時を書く。
+  assert.match(record, /`delivery`を`merged`にし、`doneAt`に今の日時を書く/u);
+  // closed を書く2つの時点（作業の結果の引き継ぎと、利用者の完了か保留の指示）の両方。
+  assert.equal(record.match(/`closed`を`true`にし、`doneAt`に今の日時を書く/gu)?.length, 2);
+  assert.match(section(skill, "チームのファイル"), /`doneAt`：.*既に書いてあれば、書き直さない/u);
+  assert.match(section(skill, "リーダーの手順"), /すべてのタスクが`done`になるか、`closed`が`true`（保留を含む）になったら/u);
+  const steps = section(skill, "リーダーの手順");
+  for (const n of ["1", "2"]) assert.match(steps, new RegExp(`「実装状況の記録」の${n}`, "u"), `リーダーの手順から「実装状況の記録」の${n}を指していない`);
+  assert.match(steps, /14\. .*「実装状況の記録」/u);
+  assert.match(section(skill, "進行中のチームへのタスクの追加"), /「実装状況の記録」の1/u);
+});
+
+test("ToDoも問題と対応方針を持ち、概要を残し、タスクにするときに写す", () => {
+  const todo = section(skill, "ToDoの管理");
+  for (const key of ["problem", "approach"]) assert.match(todo, new RegExp(`- \`${key}\`：`, "u"), `SKILL.md に todos[].${key} の説明が無い`);
+  assert.match(todo, /`summary`：.*省かない/u);
+  assert.match(todo, /ToDoの`problem`と`approach`は、タスクにそのまま写す/u);
+  assert.match(todo, /ID、タスク名、問題の一覧で示す/u);
+});
+
+test("雛形の task.md の目的に問題と対応方針の行があり、要約の3行はペインではなくリーダーが読む", () => {
+  const purpose = section(task, "目的");
+  assert.match(purpose, /^- 問題：/mu);
+  assert.match(purpose, /^- 対応方針：/mu);
+  for (const doc of [worker, read(SKILL_DIR, "assets", "copilot-worker.md")]) {
+    assert.match(doc, /要約は3行以内にする（リーダーが、完了の確認で読むため）/u);
+    assert.doesNotMatch(doc, /要約の先頭の3行を表示する/u);
+  }
 });
 
 const copilotWorker = read(SKILL_DIR, "assets", "copilot-worker.md");

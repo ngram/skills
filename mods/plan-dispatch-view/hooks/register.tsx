@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Color, EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Task, Team, Todo, TodoView, View, Worker } from '../types'
+import type { Delivery, Task, Team, Todo, TodoView, View, Worker } from '../types'
 
 const PANE = 'plan-dispatch-view'
 const TITLE = 'plan-dispatch'
@@ -48,33 +48,55 @@ const TODO_SUMMARY_LINES = 3
 
 // ボタンからVS Codeのコマンドに渡す値の形。team.json の値をそのままシェル（Windowsの cmd.exe）に渡さないよう、この形のものだけを使う。
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
-const TASK_ID = /^T\d{2,3}$/u
 
-// タスクのファイルから「結果」の節（見出しの次の行から、次の「## 」の見出しの前まで）を取り出す。節が無ければ空にする。
-function resultSection(markdown: string): string {
-  const lines = markdown.replace(/\r\n/gu, '\n').split('\n')
-  const start = lines.findIndex(l => /^## 結果\s*$/u.test(l))
-  if (start === -1) return ''
-  const end = lines.findIndex((l, i) => i > start && /^## /u.test(l))
-  return lines
-    .slice(start + 1, end === -1 ? undefined : end)
-    .join('\n')
-    .trim()
+// タスクの実装状況（team.json の delivery）と、最後の段階（goal）。知らない値は、無いものとして扱う。
+const DELIVERIES: readonly Delivery[] = ['planned', 'implemented', 'committed', 'merged']
+const GOALS: readonly Delivery[] = ['planned', 'implemented', 'merged']
+const DELIVERY_LABEL: Record<Delivery, string> = {
+  planned: 'Plan済み',
+  implemented: '実装済み',
+  committed: 'コミット済み',
+  merged: 'マージ済み',
 }
-
-// 「結果」の節の中の「### 要約」から、空でない行を先頭の3行まで取り出す。箇条書きの記号は除く。
-// ワーカーは要約を3行以内で書く決まり（worker.md）なので、Taskの節では、タスクの題名の下にこの3行を表示する。
-const SUMMARY_LINES = 3
-function summaryOf(result: string): string[] {
-  const lines = result.split('\n')
-  const start = lines.findIndex(l => /^### 要約\s*$/u.test(l))
-  if (start === -1) return []
-  const end = lines.findIndex((l, i) => i > start && /^#{2,3} /u.test(l))
-  return lines
-    .slice(start + 1, end === -1 ? undefined : end)
-    .map(l => l.replace(/^\s*[-*]\s+/u, '').trim())
-    .filter(l => l !== '')
-    .slice(0, SUMMARY_LINES)
+// 実装状況の語。コミット済みでPRがあれば、PRの番号を示す。
+const deliveryLabel = (t: Task): string =>
+  t.delivery === 'committed' && t.prs.length > 0 ? `PR ${t.prs.map(n => `#${n}`).join(', ')}` : DELIVERY_LABEL[t.delivery ?? 'planned']
+// Doneの節に移すタスク。作業が終わり（status が done）マージ済みのものと、closed が付いたもの。
+// closed は、リーダーが、結果をほかのタスクかToDoに引き継いだときと、利用者が完了か保留を指示したときに付ける。
+// 保留は作業を終えていないことがあるので、closed は status を問わずに見る。
+// コミットの対象が無いタスク（goal が planned か implemented）は、最後の段階まで進んでも、closed が付くまでTaskの節に残す。
+const isClosed = (t: Task): boolean => (t.status === 'done' && t.delivery === 'merged') || t.closed
+// Doneの節に表示するタスクの数の上限（設定の doneLimit）。1以上の整数でなければ、既定の20にする。
+const DONE_LIMIT = 20
+const limitOf = (v: unknown): number => (typeof v === 'number' && Number.isInteger(v) && v >= 1 ? v : DONE_LIMIT)
+// Doneの節の並び。Doneに移した日時（doneAt）の新しい順にし、日時の無いタスク（今までの team.json）は、
+// 日時のあるタスクより古いものとして後ろに置き、その中ではタスクIDの大きい順にする。
+const idNumber = (id: string) => Number(id.replace(/^\D+/u, '')) || 0
+function byDoneAt(tasks: Task[]): Task[] {
+  return [...tasks].sort((a, b) => {
+    if (a.doneAt !== null && b.doneAt !== null) return b.doneAt - a.doneAt || idNumber(b.id) - idNumber(a.id)
+    if (a.doneAt !== null) return -1
+    if (b.doneAt !== null) return 1
+    return idNumber(b.id) - idNumber(a.id)
+  })
+}
+// 保留したタスク。リーダーは、保留にしたタスクの note を「保留：<理由>」にする（SKILL.mdの「実装状況の記録」の7）。
+const isOnHold = (t: Task): boolean => /^保留[：:]/u.test(t.note)
+// 作業が終わっていないタスクの状況の語。作業を終えるまでは、実装状況（delivery）ではなく作業の状態を示す。
+const WORK_LABEL: Record<string, string> = { pending: '未着手', assigned: '作業中', blocked: '進められない' }
+// 状況の行の語。作業を終えたタスクは実装状況、終えていないタスクは作業の状態。実装状況の無いチームでは null（行を描かない）。
+function situationOf(t: Task): string | null {
+  if (t.delivery === null) return null
+  if (t.status !== 'done') return WORK_LABEL[t.status] ?? t.status
+  // コミットの対象が無いタスクが最後の段階まで進んだら、Doneの節へはリーダーが closed を付けて移すことを示す。
+  const last = t.delivery === t.goal && t.goal !== 'merged' ? '（最後の段階）' : ''
+  return `${deliveryLabel(t)}${last}`
+}
+// Doneの節の行の右端の語。保留は「保留」、作業を終えたタスクは実装状況、作業を終えずに完了とされたタスクは「完了」。
+function closedLabel(t: Task): string {
+  if (isOnHold(t)) return '保留'
+  if (t.status === 'done' && t.delivery !== null) return deliveryLabel(t)
+  return '完了'
 }
 
 // セッションのタブを開くURI。セッションIDはSESSION_IDの形のものだけを渡すので、シェルで解釈される文字は入らない。
@@ -121,15 +143,17 @@ const DOT = {
   waiting: '#3B82F6',
   none: '#8a8f98',
   gone: '#c94040',
+  // Doneの節に移したタスク。GitHubがマージしたPRに使う紫にそろえる。タブのアイコンには紫の点が無いので、意味が重ならない。
+  closed: '#8250df',
 } as const
 type Dot = keyof typeof DOT
 // Workerの節はMarkdownの表で描き、Markdownでは文字に色を付けられないので、状態は同じ意味の色の絵文字で示す。
 // Taskの節も、Workerの表とそろえて同じ絵文字にする。
-const DOT_EMOJI: Record<Dot, string> = { working: '🟢', done: '🟠', waiting: '🔵', none: '⚪', gone: '🔴' }
+const DOT_EMOJI: Record<Dot, string> = { working: '🟢', done: '🟠', waiting: '🔵', none: '⚪', gone: '🔴', closed: '🟣' }
 // Workerの表のセルの左右の余白。改行なしの空白（U+00A0）2つ。
 const CELL_PAD = '  '
 const TASK_DOT: Record<string, Dot> = { pending: 'none', assigned: 'working', done: 'done', blocked: 'waiting' }
-const taskDot = (t: Task): Dot => TASK_DOT[t.status] ?? 'none'
+const taskDot = (t: Task): Dot => (isClosed(t) ? 'closed' : (TASK_DOT[t.status] ?? 'none'))
 // ワーカーの状態。担当中のタスクがblockedなら青、作業中なら緑、終えたタスクがあって次を待っていればオレンジ。
 function workerDot(w: Worker, tasks: Task[]): Dot {
   if (w.status === 'gone') return 'gone'
@@ -139,8 +163,8 @@ function workerDot(w: Worker, tasks: Task[]): Dot {
 }
 
 // 依存関係の図のノードの色。DOTの色にする。SVGは画像として描かれ、テーマの色の名前を使えないので、色の値で指定する。
-// 進行中、完了、判断待ちは塗りつぶして白い字にする。未着手と知らない状態は枠だけにして、塗りつぶしたものと見分けやすくする。
-const GRAPH_FILL: Record<string, string> = { assigned: DOT.working, done: DOT.done, blocked: DOT.waiting }
+// 進行中、完了、判断待ち、Doneに移したタスクは塗りつぶして白い字にする。未着手と知らない状態は枠だけにして、塗りつぶしたものと見分けやすくする。
+const GRAPH_FILL: Partial<Record<Dot, string>> = { working: DOT.working, done: DOT.done, waiting: DOT.waiting, closed: DOT.closed }
 const GRAPH_GRAY = '#8a8f98'
 // ノードの大きさと間隔（ピクセル）。ノードには、1行目に「タスクID:」、2行目に題名を書く。
 // ノードの幅は、最も長い題名に合わせてそろえる（題名は18文字以内の決まりなので、最大でおよそ200ピクセル）。
@@ -153,6 +177,22 @@ const textWidth = (s: string, size: number) => [...s].reduce((w, c) => w + ((c.c
 const GAP_X = 32
 const GAP_Y = 10
 const PAD = 2
+
+// 依存関係の図に描くタスク。終わったタスクのうち、終わっていないタスクが直接にも間接にも依存していないものを外す。
+// 終わったタスクどうしがつながっているだけなら、どちらも外す。終わっていないタスクの依存先は、どこに依存しているかが分かるように残す。
+// 「終わった」は、実装状況のあるチームではDoneの節に移したタスク、実装状況の無いチーム（今までの team.json）では作業を終えたタスクとする。
+function graphTasks(team: Team): Task[] {
+  const finished = (t: Task) => (team.tracked ? isClosed(t) : t.status === 'done' || t.closed)
+  const byId = new Map(team.tasks.map(t => [t.id, t]))
+  const keep = new Set<string>()
+  const visit = (id: string) => {
+    if (keep.has(id) || !byId.has(id)) return
+    keep.add(id)
+    for (const d of byId.get(id)!.dependsOn) visit(d)
+  }
+  for (const t of team.tasks) if (!finished(t)) visit(t.id)
+  return team.tasks.filter(t => keep.has(t.id))
+}
 
 const escapeXml = (s: string) =>
   s.replace(/[&<>"]/gu, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c] ?? c)
@@ -232,7 +272,7 @@ function dependencyGraph(tasks: Task[]): { source: string; alt: string; width: n
   })
   const nodes = tasks.map(t => {
     const { x, y } = pos.get(t.id)!
-    const fill = GRAPH_FILL[t.status]
+    const fill = GRAPH_FILL[taskDot(t)]
     const rect = fill
       ? `<rect x="${x}" y="${y}" width="${NODE_W}" height="${NODE_H}" rx="6" fill="${fill}"/>`
       : `<rect x="${x + 0.75}" y="${y + 0.75}" width="${NODE_W - 1.5}" height="${NODE_H - 1.5}" rx="6" fill="none" stroke="${GRAPH_GRAY}" stroke-width="1.5"/>`
@@ -255,6 +295,8 @@ function dependencyGraph(tasks: Task[]): { source: string; alt: string; width: n
 }
 
 const text = (v: unknown): string => (typeof v === 'string' ? v : '')
+// 1行で書く値（問題と対応方針）。改行が入っていたら、空白に置き換えて1行にする。
+const oneLine = (v: unknown): string => text(v).replace(/\s*\r?\n\s*/gu, ' ').trim()
 
 // team.json の値から、表示に使う部分だけを取り出す。欠けた値は空にする。
 function toTeam(data: Record<string, unknown>): Team {
@@ -267,14 +309,33 @@ function toTeam(data: Record<string, unknown>): Team {
     status: text(w.status),
     task: typeof w.task === 'string' && w.task !== '' ? w.task : null,
   }))
-  const tasks: Task[] = list(data.tasks).map(t => ({
-    id: text(t.id),
-    title: text(t.title),
-    status: text(t.status),
-    worker: typeof t.worker === 'string' && t.worker !== '' ? t.worker : null,
-    dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn.filter((d): d is string => typeof d === 'string') : [],
-    note: text(t.note).trim(),
-    summary: [],
+  const parsed = list(data.tasks).map(t => {
+    const status = text(t.status)
+    const delivery = DELIVERIES.find(d => d === t.delivery) ?? null
+    return {
+      id: text(t.id),
+      title: text(t.title),
+      status,
+      worker: typeof t.worker === 'string' && t.worker !== '' ? t.worker : null,
+      dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn.filter((d): d is string => typeof d === 'string') : [],
+      note: text(t.note).trim(),
+      problem: oneLine(t.problem),
+      approach: oneLine(t.approach),
+      delivery,
+      goal: GOALS.find(g => g === t.goal) ?? 'merged',
+      prs: Array.isArray(t.prs) ? t.prs.filter((n): n is number => Number.isInteger(n) && n > 0) : [],
+      closed: t.closed === true,
+      // Doneの節に移した日時（ミリ秒）。無いか、日時として読めなければ null。
+      doneAt: typeof t.doneAt === 'string' && !Number.isNaN(Date.parse(t.doneAt)) ? Date.parse(t.doneAt) : null,
+    }
+  })
+  // どのタスクにも delivery が無い team.json（modの0.4.0までのSkillが書いたもの）は、今までの表示にする（tracked が false）。
+  // 一部のタスクだけにあるとき（modを更新する前に作ったチームに、タスクを足したとき）は、無いタスクを、
+  // status が done なら実装済み、それ以外ならPlan済みとみなす。
+  const tracked = parsed.some(t => t.delivery !== null)
+  const tasks: Task[] = parsed.map(t => ({
+    ...t,
+    delivery: t.delivery ?? (tracked ? (t.status === 'done' ? 'implemented' : 'planned') : null),
   }))
   return {
     teamId: text(data.teamId),
@@ -283,6 +344,7 @@ function toTeam(data: Record<string, unknown>): Team {
     leaderSessionId: text(data.leaderSessionId),
     workers,
     tasks,
+    tracked,
     updatedAt: text(data.updatedAt),
   }
 }
@@ -351,6 +413,8 @@ async function refreshTodos($: EngineInterface, base: string): Promise<void> {
       .map(l => l.trim())
       .filter(l => l !== '')
       .slice(0, TODO_SUMMARY_LINES),
+    problem: oneLine(d.problem),
+    approach: oneLine(d.approach),
     plan: text(d.plan).trim(),
     related: Array.isArray(d.related) ? d.related.filter((r): r is string => typeof r === 'string' && r.trim() !== '') : [],
   }))
@@ -399,26 +463,9 @@ async function refresh($: EngineInterface): Promise<void> {
     return
   }
   const dir = `${base}/${picked.dir}`
-  // 各タスクの要約を、タスクのファイルから読む。読めなかったときは、前に読めた要約を残す（ワーカーが書いている途中のことがあるため）。
-  const previous = current.kind === 'team' && current.team.teamId === text(record.teamId) ? current.team.tasks : []
-  const parsed = toTeam(record)
-  const tasks: Task[] = []
-  for (const t of parsed.tasks) {
-    const result = TASK_ID.test(t.id) ? await readResult($, dir, t.id) : ''
-    const summary = result === null ? (previous.find(p => p.id === t.id)?.summary ?? []) : summaryOf(result)
-    tasks.push({ ...t, summary })
-  }
-  const team: Team = { ...parsed, tasks }
+  // タスクの表示は team.json の値だけで描き、タスクのファイルは読まない（結果の要約は、リーダーが完了の確認で読むもので、ペインには出さない）。
+  const team: Team = toTeam(record)
   await update($, view, () => ({ kind: 'team', team, dir, self }) as View)
-}
-
-// タスクのファイルを読み、「結果」の節を返す。読めなければ null を返す。
-async function readResult($: EngineInterface, dir: string, taskId: string): Promise<string | null> {
-  try {
-    return resultSection(await $.fs.read(`${dir}/tasks/${taskId}.md`))
-  } catch {
-    return null
-  }
 }
 
 
@@ -435,6 +482,7 @@ async function openPane($: EngineInterface): Promise<boolean> {
 
 export const register: Register = (on, options) => {
   const autoOpen = options.autoOpen !== false
+  const doneLimit = limitOf(options.doneLimit)
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -541,7 +589,12 @@ export const register: Register = (on, options) => {
         <Box key="todo" flexDirection="column">
           <Heading>{`ToDo (${todoView.todos.length})`}</Heading>
           {todoView.todos.map(d => {
-            // 1行目：☐、ToDoのIDとタスク名。2行目から：概要（3行まで）。最後に、対応するPlanと、関連するタスク。
+            // 1行目：☐、ToDoのIDとタスク名。2行目から：問題と対応方針。どちらも無いToDo（今までの todo.json）は、概要（3行まで）。
+            // 最後に、対応するPlanと、関連するタスク。
+            const lines =
+              d.problem !== '' || d.approach !== ''
+                ? [d.problem !== '' ? `問題: ${d.problem}` : '', d.approach !== '' ? `方針: ${d.approach}` : ''].filter(l => l !== '')
+                : d.summary.map((line, i) => `${i === 0 ? '↳' : ' '} ${line}`)
             const meta = [d.plan !== '' ? `Plan: ${d.plan}` : '', d.related.length > 0 ? `関連: ${d.related.join(', ')}` : '']
               .filter(s => s !== '')
               .join('   ')
@@ -550,9 +603,9 @@ export const register: Register = (on, options) => {
                 <Line>
                   <Text bold>{`☐ ${d.id}: ${d.title}`}</Text>
                 </Line>
-                {d.summary.map((line, i) => (
-                  <Box key={`todo-summary-${d.id}-${i}`} marginLeft={2}>
-                    <Line dimColor>{`${i === 0 ? '↳' : ' '} ${line}`}</Line>
+                {lines.map((line, i) => (
+                  <Box key={`todo-line-${d.id}-${i}`} marginLeft={2}>
+                    <Line dimColor>{line}</Line>
                   </Box>
                 ))}
                 {meta !== '' && (
@@ -600,7 +653,14 @@ export const register: Register = (on, options) => {
 
     const { team, dir, self } = v
     const total = team.tasks.length
-    const done = team.tasks.filter(t => t.status === 'done').length
+    // Doneの節に移したタスクと、残りのタスク。Taskの節には、残りのタスクだけを並べる。
+    const closedTasks = team.tasks.filter(isClosed)
+    const openTasks = team.tasks.filter(t => !isClosed(t))
+    // 終わったタスクの数。実装状況のあるチームでは、Doneの節に移したタスクを数える（利用者が「終わった」と見るのはDoneの節なので）。
+    // 実装状況の無いチーム（今までの team.json）は、今までと同じく、作業を終えたタスク（status が done）を数える。
+    const done = team.tracked ? closedTasks.length : team.tasks.filter(t => t.status === 'done').length
+    // 作業は終えたが、Doneの節に移っていないタスクの数（コミットかマージが残っているか、利用者の指示を待っている）。
+    const toClose = team.tracked ? openTasks.filter(t => t.status === 'done').length : 0
     const working = team.workers.filter(w => w.status === 'working').length
     const blocked = team.tasks.filter(t => t.status === 'blocked').length
     // チームIDは長くなりやすく、狭い幅では切り詰められる。チームの状態は、次の行の先頭に置いて必ず見えるようにする。
@@ -615,7 +675,7 @@ export const register: Register = (on, options) => {
           <Progress label="Progress:" value={done} max={max} valueText={`${done} / ${total}`} />
           <Line>
             <Label status={state} />
-            {`  Workers ${team.workers.length} (${working} working), Tasks ${done}/${total} done, ${blocked} blocked${todoCount > 0 ? `, ToDo ${todoCount}` : ''}`}
+            {`  Workers ${team.workers.length} (${working} working), Tasks ${done}/${total} done${toClose > 0 ? `, ${toClose} to close` : ''}, ${blocked} blocked${todoCount > 0 ? `, ToDo ${todoCount}` : ''}`}
           </Line>
         </Box>
       )
@@ -623,7 +683,7 @@ export const register: Register = (on, options) => {
 
     // 依存関係の図。Svgはターミナルに無いので、ターミナルでは描かない（依存先はTaskの節で分かる範囲にとどめる）。
     const Svg = e.surface === 'terminal' ? undefined : $.ui.resolve(e).Svg
-    const graph = dependencyGraph(team.tasks)
+    const graph = dependencyGraph(graphTasks(team))
 
     // タブへのジャンプは、VS Code拡張の画面だけで描く（ターミナルには前面に出すタブが無い）。
     // このタブ自身のセッションと、IDの形でない値はボタンにしない。
@@ -681,6 +741,33 @@ export const register: Register = (on, options) => {
       )
     }
 
+    // TaskとDoneの節のタスクの1行目：状態の絵文字、「タスクID: 題名」（と後ろの文字）、右端の文字。状態は絵文字の色だけで示し、語は書かない。
+    // タスクIDと題名を押すと、担当のワーカーのタブを前面に出し、そのタスクの経緯をワーカーのタブで見られるようにする。題名だけを太字にする。
+    const TaskLine = (p: { task: Task; suffix: string; right: string }) => {
+      const heading = `${p.task.id}: ${p.task.title}`
+      const workerSession = sessionOf(p.task.worker)
+      return (
+        <Box flexDirection="row">
+          <Box flexShrink={0}>
+            <Text>{`${DOT_EMOJI[taskDot(p.task)]} `}</Text>
+          </Box>
+          <Box flexGrow={1}>
+            {canJump(workerSession) ? (
+              <JumpLink id={`jump-task-${p.task.id}`} label={heading} sessionId={workerSession} bold suffix={p.suffix} />
+            ) : (
+              <Line>
+                <Text bold>{heading}</Text>
+                {p.suffix}
+              </Line>
+            )}
+          </Box>
+          <Box flexShrink={0} marginLeft={1}>
+            <Text dimColor>{p.right}</Text>
+          </Box>
+        </Box>
+      )
+    }
+
     // どの節も、1列目が項目名かID、2列目が状態。セッション名とタスクの題名は最後の列に置き、幅が足りなければそこから切り詰められる。
     return (
       <Box flexDirection="column">
@@ -712,38 +799,30 @@ export const register: Register = (on, options) => {
             表の罫線と列の位置は画面が描くので、VS Codeで文字の幅がそろわなくても、列がずれない。名前を押すと、そのワーカーのタブを前面に出す。 */}
         {team.workers.length > 0 && <WorkerTable />}
         <Heading>Task</Heading>
-        {team.tasks.map(t => {
-          const heading = `${t.id}: ${t.title}`
-          // 題名の後ろに、担当のワーカーの最後の報告の一言（team.json の note）を「 - 」でつなぐ。題名だけを太字にする。
-          const note = t.note !== '' ? ` - ${t.note}` : ''
-          const workerSession = sessionOf(t.worker)
-          // 1行目：状態の絵文字、「タスクID: 題名 - 一言」、右端に担当のワーカー。2行目から：要約（3行まで）。状態は絵文字の色だけで示し、語は書かない。
+        {openTasks.map(t => {
+          // 実装状況の無いチーム（今までの team.json）では、今までと同じく、題名の後ろに報告の一言（note）を「 - 」でつなぐ。
+          // 実装状況のあるチームでは、一言は対応方針の行に「 → 」でつなぐ。
+          const suffix = !team.tracked && t.note !== '' ? ` - ${t.note}` : ''
+          const note = team.tracked ? t.note : ''
+          // 2行目から：問題、対応方針（と報告の一言）、実装状況。値の無い行は描かない。
+          const approach =
+            t.approach !== '' ? `方針: ${t.approach}${note !== '' ? ` → ${note}` : ''}` : note !== '' ? `報告: ${note}` : ''
+          const situation = situationOf(t)
+          const lines: [string, string][] = [
+            ['problem', t.problem !== '' ? `問題: ${t.problem}` : ''],
+            ['approach', approach],
+            ['delivery', situation !== null ? `状況: ${situation}` : ''],
+          ]
           return (
             <Box key={t.id} flexDirection="column">
-              <Box flexDirection="row">
-                <Box flexShrink={0}>
-                  <Text>{`${DOT_EMOJI[taskDot(t)]} `}</Text>
-                </Box>
-                <Box flexGrow={1}>
-                  {/* タスクIDと題名を押すと、担当のワーカーのタブを前面に出し、そのタスクの経緯をワーカーのタブで見られるようにする。 */}
-                  {canJump(workerSession) ? (
-                    <JumpLink id={`jump-task-${t.id}`} label={heading} sessionId={workerSession} bold suffix={note} />
-                  ) : (
-                    <Line>
-                      <Text bold>{heading}</Text>
-                      {note}
-                    </Line>
-                  )}
-                </Box>
-                <Box flexShrink={0} marginLeft={1}>
-                  <Text dimColor>{workerNameOf(t.worker)}</Text>
-                </Box>
-              </Box>
-              {(t.summary ?? []).map((line, i) => (
-                <Box key={`summary-${t.id}-${i}`} marginLeft={2}>
-                  <Line dimColor>{`${i === 0 ? '↳' : ' '} ${line}`}</Line>
-                </Box>
-              ))}
+              <TaskLine task={t} suffix={suffix} right={workerNameOf(t.worker)} />
+              {lines
+                .filter(([, line]) => line !== '')
+                .map(([kind, line]) => (
+                  <Box key={`${kind}-${t.id}`} marginLeft={2}>
+                    <Line dimColor>{line}</Line>
+                  </Box>
+                ))}
             </Box>
           )
         })}
@@ -755,6 +834,26 @@ export const register: Register = (on, options) => {
           </Box>
         )}
         <TodoSection />
+        {/* Doneの節は、ペインの一番下に置く。終わったタスクが、まだ終わっていないタスクとToDoを下に押し出さないようにするため。
+            1つのタスクを1行にし、右端に実装状況か、保留か完了かを書く（closedLabel関数）。 */}
+        {closedTasks.length > 0 && (
+          <Box key="done" flexDirection="column">
+            <Heading>{`Done (${closedTasks.length})`}</Heading>
+            {/* 新しくDoneに移したものから並べ、上限（doneLimit）の件数だけを描く。超えた分は、最後の1行にまとめる。 */}
+            {byDoneAt(closedTasks)
+              .slice(0, doneLimit)
+              .map(t => (
+                <Box key={`done-${t.id}`} flexDirection="column">
+                  <TaskLine task={t} suffix="" right={closedLabel(t)} />
+                </Box>
+              ))}
+            {closedTasks.length > doneLimit && (
+              <Box key="done-more" marginLeft={2}>
+                <Line dimColor>{`ほか${closedTasks.length - doneLimit}件`}</Line>
+              </Box>
+            )}
+          </Box>
+        )}
       </Box>
     )
   })

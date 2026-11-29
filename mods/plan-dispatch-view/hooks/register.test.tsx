@@ -498,11 +498,12 @@ test('タスクの題名を押すと、担当のワーカーのタブをVS Code�
   // T02の担当はWA01（セッションIDあり）。
   await ui.press({ key: 'jump-task-T02', link: { href: hrefOf(WA01_ID) } })
   expect(runs).toEqual([['code', '--open-url', `vscode://anthropic.claude-code/open?session=${WA01_ID}`]])
-  // T01の担当のWA02はセッションIDが無く、T03は担当がいないので、ボタンにしない。題名と要約はそのまま描く。
+  // T01の担当のWA02はセッションIDが無く、T03は担当がいないので、ボタンにしない。題名はそのまま描く。
   expect(await ui.find({ key: 'jump-task-T01' })).toBeFalsy()
   expect(await ui.find({ key: 'jump-task-T03' })).toBeFalsy()
-  expect((await ui.find({ key: 'T01' }))?.text).toMatch(/^(?:🟢|🟠|🔵|⚪|🔴) T01: 雛形を書く\s*tab-00\s*↳ 雛形を書いた。$/)
-  expect(await ui.find({ text: /雛形を用意する/ }), '「結果」の節のほかの節まで描いている').toBeFalsy()
+  // タスクのファイルの結果の要約は、ペインに描かない（タスクのファイルを読まない）。
+  expect((await ui.find({ key: 'T01' }))?.text).toMatch(/^(?:🟢|🟠|🔵|⚪|🔴) T01: 雛形を書く\s*tab-00$/)
+  expect(await ui.find({ text: /雛形を書いた|雛形を用意する/ }), 'タスクのファイルの中身を描いている').toBeFalsy()
   await ui.unmount()
 })
 
@@ -513,27 +514,6 @@ test('ワーカーのタブでは、自分の担当のタスクをボタンに�
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   expect(await ui.find({ key: 'jump-task-T02' })).toBeFalsy()
   expect((await ui.find({ key: 'T02' }))?.text).toMatch(/^(?:🟢|🟠|🔵|⚪|🔴) T02: テストを書く\s*tab-d3$/)
-  await ui.unmount()
-})
-
-test('要約は、読み直しで新しくなり、読めないときは前の要約を残す', async ($, on) => {
-  const files: Record<string, string> = { [T01_PATH]: T01_FILE }
-  engine(on, one(JSON.stringify(JUMP)), { sessionId: LEADER_ID, files })
-  await $.session.start({ cwd: REPO, surface: 'vscode', isInteractive: true })
-  await submit($, 'plan-dispatch', 'x')
-
-  // ワーカーが結果を書き直した。
-  files[T01_PATH] = T01_FILE.replace('雛形を書いた。', '雛形を書き直した。')
-  await submit($, 'plan-dispatch', 'x')
-  let ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
-  expect((await ui.find({ key: 'summary-T01-0' }))?.text).toBe('↳ 雛形を書き直した。')
-  await ui.unmount()
-
-  // 書いている途中で読めなかった。
-  delete files[T01_PATH]
-  await submit($, 'plan-dispatch', 'x')
-  ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
-  expect((await ui.find({ key: 'summary-T01-0' }))?.text).toBe('↳ 雛形を書き直した。')
   await ui.unmount()
 })
 
@@ -588,33 +568,18 @@ for (const [exitCode, message] of [
   })
 }
 
-test('ターミナルでは、ジャンプのボタンを描かず、要約は描く', async ($, on) => {
-  engine(on, one(JSON.stringify(JUMP)), { sessionId: LEADER_ID, files: { [T01_PATH]: T01_FILE } })
+test('ターミナルでは、ジャンプのボタンを描かず、問題と対応方針と実装状況は描く', async ($, on) => {
+  const team = { ...JUMP, tasks: JUMP.tasks.map(t => (t.id === 'T01' ? { ...t, problem: '雛形が無い', approach: '雛形を書く', delivery: 'implemented' } : t)) }
+  const { paths } = engine(on, one(JSON.stringify(team)), { sessionId: LEADER_ID, files: { [T01_PATH]: T01_FILE } })
   await $.session.start({ cwd: REPO, surface: 'terminal', isInteractive: true })
   await submit($, 'plan-dispatch', 'x')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await workersTable(ui)).not.toContain('plan-dispatch.invalid')
   expect(await ui.find({ key: 'jump-task-T02' })).toBeFalsy()
-  expect((await ui.find({ key: 'summary-T01-0' }))?.text).toBe('↳ 雛形を書いた。')
-  await ui.unmount()
-})
-
-test('要約は、押さなくても題名の下に3行まで描き、まだ書かれていなければ描かない', async ($, on) => {
-  const long = T01_FILE.replace('雛形を書いた。', '1行目の要約。\n- 2行目の要約。\n3行目の要約。\n4行目は描かない。')
-  const blank = '# T02\n\n## 結果\n\n（ワーカーが、完了か進められないときに書く）\n\n### 要約\n\n### 変えたファイル\n\n- （ワーカーが書く）\n'
-  engine(on, one(JSON.stringify(JUMP)), {
-    sessionId: LEADER_ID,
-    files: { [T01_PATH]: long, '20261115_sample/tasks/T02.md': blank },
-  })
-  await $.session.start({ cwd: REPO, surface: 'vscode', isInteractive: true })
-  await submit($, 'plan-dispatch', 'x')
-  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
-  expect((await ui.find({ key: 'T01' }))?.text).toMatch(/^(?:🟢|🟠|🔵|⚪|🔴) T01: 雛形を書く\s*tab-00\s*↳ 1行目の要約。\s*2行目の要約。\s*3行目の要約。$/)
-  expect((await ui.find({ key: 'summary-T01-1' }))?.text, '箇条書きの記号を除いていない').toBe('  2行目の要約。')
-  expect(await ui.find({ text: /4行目/ })).toBeFalsy()
-  // 要約がまだ無いタスクと、タスクのファイルが無いタスクは、題名の行だけ。T02は担当のWA01（tab-d3）へのリンクになる。
-  expect((await ui.find({ key: 'T02' }))?.text).toMatch(/^(?:🟢|🟠|🔵|⚪|🔴) \*\*\[T02: テストを書く\]\(https:\/\/plan-dispatch\.invalid\/session\/[-0-9a-f]+\)\*\*\s*tab-d3$/)
-  expect((await ui.find({ key: 'T03' }))?.text).toMatch(/^(?:🟢|🟠|🔵|⚪|🔴) T03: READMEを書く\s*-$/)
+  expect((await ui.find({ key: 'problem-T01' }))?.text).toBe('問題: 雛形が無い')
+  expect((await ui.find({ key: 'approach-T01' }))?.text).toBe('方針: 雛形を書く')
+  expect((await ui.find({ key: 'delivery-T01' }))?.text).toBe('状況: 実装済み')
+  expect(paths.filter(p => p.includes('/tasks/')), 'タスクのファイルを読んでいる').toEqual([])
   await ui.unmount()
 })
 
@@ -833,3 +798,277 @@ test('狭いとき（プロンプトの上）は、要約の行にToDoの件数�
   )
   await ui.unmount()
 })
+
+// 実装状況（delivery）のあるチーム。T01はマージ済み、T02は作業中、T03は未着手、T04はPRを作ったコミット済み、
+// T05はPlanだけのタスクで最後の段階まで進んだもの、T06は利用者の指示で終えた調査だけのタスク。
+const TRACKED = {
+  ...TEAM,
+  tasks: [
+    { ...TEAM.tasks[0], delivery: 'merged', prs: [33], note: '雛形を3件作成' },
+    { ...TEAM.tasks[1], problem: 'テストが無い', approach: '単体テストを書く', delivery: 'planned' },
+    { ...TEAM.tasks[2], problem: 'READMEが古い', delivery: 'planned' },
+    { id: 'T04', title: '検査の追加', status: 'done', worker: 'WA02', dependsOn: [], problem: '検査が無い', approach: '検査を足す', note: '検査を追加', delivery: 'committed', prs: [33, 34] },
+    { id: 'T05', title: '計画を書く', status: 'done', worker: 'WA02', dependsOn: [], delivery: 'planned', goal: 'planned', note: 'Planを作成' },
+    { id: 'T06', title: '挙動の調査', status: 'done', worker: 'WA02', dependsOn: [], delivery: 'implemented', goal: 'implemented', closed: true },
+  ],
+}
+
+test('タスクの題名の下に、問題、対応方針と報告の一言、実装状況の3行を描く', async ($, on) => {
+  engine(on, one(JSON.stringify(TRACKED)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  // 報告の一言は、題名の後ろではなく、対応方針の後ろに「 → 」でつなぐ。
+  expect((await ui.find({ key: 'T04' }))?.text).toMatch(/^🟠 T04: 検査の追加\s*tab-00問題: 検査が無い方針: 検査を足す → 検査を追加状況: PR #33, #34$/u)
+  expect((await ui.find({ key: 'T02' }))?.text).toMatch(/^🟢 T02: テストを書く\s*tab-d3問題: テストが無い方針: 単体テストを書く状況: 作業中$/u)
+  // 作業が終わっていないタスクは、実装状況ではなく作業の状態を描く（T02は作業中、T03は未着手）。対応方針の無いタスクは、その行を描かない。
+  expect((await ui.find({ key: 'T03' }))?.text).toMatch(/^⚪ T03: READMEを書く\s*-問題: READMEが古い状況: 未着手$/u)
+  // Planだけのタスクは、最後の段階まで進んでも、Taskの節に残る。対応方針が無ければ、一言を「報告:」の行に描く。
+  expect((await ui.find({ key: 'T05' }))?.text).toMatch(/^🟠 T05: 計画を書く\s*tab-00報告: Planを作成状況: Plan済み（最後の段階）$/u)
+  await ui.unmount()
+})
+
+test('マージ済みのタスクと、利用者の指示で終えたタスクは、一番下のDoneの節に1行ずつ移す', async ($, on) => {
+  engine(on, one(JSON.stringify(TRACKED)), { todo: [JSON.stringify(TODO)] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'heading-Done (2)' }))?.text).toBe('▍Done (2)')
+  // Taskの節から外れ、Doneの節に移る。
+  expect(await ui.find({ key: 'T01' })).toBeFalsy()
+  expect(await ui.find({ key: 'T06' })).toBeFalsy()
+  expect((await ui.find({ key: 'done-T01' }))?.text).toMatch(/^🟣 T01: 雛形を書く\s*マージ済み$/u)
+  expect((await ui.find({ key: 'done-T06' }))?.text).toMatch(/^🟣 T06: 挙動の調査\s*実装済み$/u)
+  // Doneの節は、ToDoの節より下（ペインの一番下）に置く。
+  const all = String((await ui.findAll({ type: 'Box' }))[0]?.text)
+  expect(all.indexOf('▍Done (2)')).toBeGreaterThan(all.indexOf('▍ToDo (2)'))
+  // 進み具合は、Doneの節に移したタスクを数える。
+  expect(await ui.find({ text: /2 \/ 6/ })).toBeTruthy()
+  // 依存関係の図では、Doneに移したタスクを紫、作業を終えて残っているタスクをオレンジで塗る。
+  const source = String((await ui.find({ type: 'Svg' }))?.props.source)
+  expect(source).toContain('fill="#8250df"')
+  await ui.unmount()
+})
+
+test('狭いときは、作業を終えてDoneに移っていないタスクの数を to close で示す', async ($, on) => {
+  engine(on, one(JSON.stringify(TRACKED)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({
+    ...PANE,
+    surface: 'vscode',
+    props: { ...PANE.props, placement: 'inline', bodyColumns: 60, scroll: { offset: 0, bodyRows: 12 } },
+  })
+  // T04（PRのマージ待ち）とT05（利用者の指示待ち）。
+  expect((await ui.find({ type: 'Text', text: /Workers 2/ }))?.text).toBe('Active  Workers 2 (1 working), Tasks 2/6 done, 2 to close, 0 blocked')
+  await ui.unmount()
+})
+
+test('実装状況の無いチームは、今までと同じく、題名の後ろに一言を描き、Doneの節を描かない', async ($, on) => {
+  const team = { ...TEAM, tasks: TEAM.tasks.map(t => (t.id === 'T01' ? { ...t, note: '雛形を3件作成', problem: '雛形が無い' } : t)) }
+  engine(on, one(JSON.stringify(team)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'T01' }))?.text).toMatch(/^🟠 T01: 雛形を書く - 雛形を3件作成\s*tab-00問題: 雛形が無い$/u)
+  expect(await ui.find({ key: 'delivery-T01' })).toBeFalsy()
+  expect(await ui.find({ text: /^▍Done/ })).toBeFalsy()
+  expect(await ui.find({ text: /1 \/ 3/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('一部のタスクだけに実装状況があれば、無いタスクを status から決め、知らない値は無いものとして扱う', async ($, on) => {
+  const team = {
+    ...TEAM,
+    tasks: [
+      // 実装状況が無い完了のタスクは、実装済みとみなし、Doneに移さない。
+      TEAM.tasks[0],
+      { ...TEAM.tasks[1], delivery: 'planned' },
+      // 知らない値の delivery は、無いものとみなす。知らない値の goal は merged とみなす。
+      { ...TEAM.tasks[2], delivery: 'shipped', goal: 'released', prs: ['x', 0, 7] },
+    ],
+  }
+  engine(on, one(JSON.stringify(team)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'delivery-T01' }))?.text).toBe('状況: 実装済み')
+  // 作業が終わっていないタスクは、実装状況が無くても、作業の状態を描く（T02は作業中、T03は未着手）。
+  expect((await ui.find({ key: 'delivery-T02' }))?.text).toBe('状況: 作業中')
+  expect((await ui.find({ key: 'delivery-T03' }))?.text).toBe('状況: 未着手')
+  expect(await ui.find({ text: /^▍Done/ })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('ToDoに問題か対応方針があれば、概要の代わりにその行を描く', async ($, on) => {
+  const todo = {
+    ...TODO,
+    todos: [{ ...TODO.todos[0], problem: 'Linuxで試していない', approach: 'CIにLinuxを足す' }, { ...TODO.todos[1], approach: '手順を消す' }],
+  }
+  engine(on, one(JSON.stringify(TEAM)), { todo: [JSON.stringify(todo)] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'todo-TD01' }))?.text).toBe(
+    '☐ TD01: CIにLinuxを足す' + '問題: Linuxで試していない' + '方針: CIにLinuxを足す' + 'Plan: plan/20261127_ci-linux.md   関連: T02, TD02',
+  )
+  expect((await ui.find({ key: 'todo-TD02' }))?.text).toBe('☐ TD02: 古い手順の削除方針: 手順を消す')
+  await ui.unmount()
+})
+test('作業中のタスクは、実装状況が無くても「Plan済み」ではなく作業の状態を描き、進められないタスクはその旨を描く', async ($, on) => {
+  // 利用者が見つけた例：実装状況のあるチームで、作業中（assigned）で delivery の無いタスクが「Plan済み」と出た。
+  const team = {
+    ...TRACKED,
+    tasks: [
+      ...TRACKED.tasks,
+      { id: 'T13', title: '作業中のタスク', status: 'assigned', worker: 'WA01', dependsOn: [] },
+      { id: 'T14', title: '止まったタスク', status: 'blocked', worker: 'WA01', dependsOn: [], delivery: 'planned', note: '仕様の確認待ち' },
+    ],
+  }
+  engine(on, one(JSON.stringify(team)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'delivery-T13' }))?.text).toBe('状況: 作業中')
+  expect((await ui.find({ key: 'delivery-T14' }))?.text).toBe('状況: 進められない')
+  expect(await ui.find({ text: /Plan済み（最後の段階）/ }), '作業を終えたPlanだけのタスク（T05）に、最後の段階の印が無い').toBeTruthy()
+  await ui.unmount()
+})
+
+test('closed のタスクは、作業を終えていなくてもDoneに移し、保留は「保留」、作業を終えずに完了としたタスクは「完了」と描く', async ($, on) => {
+  const team = {
+    ...TRACKED,
+    tasks: [
+      ...TRACKED.tasks,
+      // 利用者が保留を指示した未着手のタスクと、作業中のまま完了を指示したタスク。
+      { id: 'T07', title: '保留のタスク', status: 'pending', worker: null, dependsOn: [], delivery: 'planned', closed: true, note: '保留：優先度が低い' },
+      { id: 'T08', title: '打ち切ったタスク', status: 'assigned', worker: 'WA01', dependsOn: [], delivery: 'planned', closed: true },
+      // closed の無い、作業を終えたPlan済みのタスクは、Taskの節に残る（T05と同じ）。
+    ],
+  }
+  engine(on, one(JSON.stringify(team)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'heading-Done (4)' }))?.text).toBe('▍Done (4)')
+  expect(await ui.find({ key: 'T07' })).toBeFalsy()
+  expect((await ui.find({ key: 'done-T07' }))?.text).toMatch(/^🟣 T07: 保留のタスク\s*保留$/u)
+  expect((await ui.find({ key: 'done-T08' }))?.text).toMatch(/^🟣 \*\*\[T08: 打ち切ったタスク\]\(.*\)\*\*\s*完了$|^🟣 T08: 打ち切ったタスク\s*完了$/u)
+  expect(await ui.find({ key: 'T05' }), 'closed の無いPlan済みのタスクをDoneに移している').toBeTruthy()
+  await ui.unmount()
+})
+// 依存関係の図から外すタスク。D は Done の節に移したタスク（マージ済みか closed）、O は終わっていないタスク。
+const done = (id: string, dependsOn: string[] = []) => ({ id, title: `完了${id}`, status: 'done', worker: null, dependsOn, delivery: 'merged' })
+const open = (id: string, dependsOn: string[] = []) => ({ id, title: `作業${id}`, status: 'pending', worker: null, dependsOn, delivery: 'planned' })
+const nodesOf = (source: string) => [...source.matchAll(/>(T\d+):<\/text>/gu)].map(m => m[1])
+
+test('依存関係の図では、終わっていないタスクが直接にも間接にも依存していない、Doneのタスクを外す', async ($, on) => {
+  const tasks = [
+    // Doneどうしがつながっているだけ（T03 → T04）。どちらも外す。
+    done('T03'),
+    done('T04', ['T03']),
+    // 終わっていない T17 が Done の T16 に依存し、T16 は Done の T15 に依存する。T16 も T15 も残す。
+    done('T15'),
+    done('T16', ['T15']),
+    open('T17', ['T16']),
+    // 終わっていないタスクどうしの依存は、今と同じく描く。
+    open('T18', ['T17']),
+  ]
+  engine(on, one(JSON.stringify({ ...TEAM, tasks })))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const source = String((await ui.find({ type: 'Svg' }))?.props.source)
+  expect(nodesOf(source).sort()).toEqual(['T15', 'T16', 'T17', 'T18'])
+  // 外したタスクへの矢印も描かない。残るのは T15 → T16、T16 → T17、T17 → T18 の3本。
+  expect(source.match(/<path d="M[^"]*" fill="none"[^>]*>/gu)?.length).toBe(3)
+  expect(String((await ui.find({ type: 'Svg' }))?.props.alt)).not.toContain('T04')
+  // Doneの節には、外したタスクも残る。
+  expect(await ui.find({ key: 'done-T04' })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('外した結果、依存の線が1本も無くなれば、依存関係の図を描かない', async ($, on) => {
+  // 依存があるのは Done どうし（T01 → T02）だけ。T03 は終わっていないが、依存が無い。
+  const tasks = [done('T01'), { ...done('T02', ['T01']), delivery: 'planned', goal: 'planned', closed: true }, open('T03')]
+  engine(on, one(JSON.stringify({ ...TEAM, tasks })))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await ui.find({ type: 'Svg' })).toBeFalsy()
+  expect(await ui.find({ type: 'Text', text: /^Dependency$/ })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('実装状況の無いチームでは、作業を終えたタスクを終わったものとして、依存関係の図から外す', async ($, on) => {
+  // T01（作業を終えた）→ T02（作業を終えた）は外し、T01 → T03（未着手）の T01 は残す。
+  const tasks = [
+    { id: 'T01', title: 'a', status: 'done', worker: null, dependsOn: [] },
+    { id: 'T02', title: 'b', status: 'done', worker: null, dependsOn: ['T01'] },
+    { id: 'T03', title: 'c', status: 'pending', worker: null, dependsOn: ['T01'] },
+  ]
+  engine(on, one(JSON.stringify({ ...TEAM, tasks })))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const source = String((await ui.find({ type: 'Svg' }))?.props.source)
+  expect(nodesOf(source).sort()).toEqual(['T01', 'T03'])
+  // Taskの節には、今までと同じく、作業を終えたタスクも残る。
+  expect(await ui.find({ key: 'T02' })).toBeTruthy()
+  await ui.unmount()
+})
+// Doneの節の上限。T01〜T05はマージ済みで、Doneに移した日時が違う。T06とT07は日時の無いDoneのタスク（今までの team.json）。
+const DONE_AT = {
+  ...TEAM,
+  tasks: [
+    { ...done('T01'), doneAt: '2026-11-29T01:00:00Z' },
+    { ...done('T02'), doneAt: '2026-11-29T05:00:00Z' },
+    { ...done('T03'), doneAt: '2026-11-29T03:00:00Z' },
+    { ...done('T04'), doneAt: '2026-11-29T02:00:00Z' },
+    { ...done('T05'), doneAt: 'いつか' },
+    done('T06'),
+    { ...done('T07'), delivery: 'planned', goal: 'planned', closed: true },
+    open('T08'),
+  ],
+}
+const doneRows = async (ui: { findAll: (q: { type: string }) => Promise<{ key?: unknown }[]> }) =>
+  (await ui.findAll({ type: 'Box' })).map(b => String(b.key ?? '')).filter(k => /^done-/u.test(k))
+
+test('Doneの節は、Doneに移した日時の新しい順に並べ、日時の無いタスクはその後ろにタスクIDの大きい順に並べる', async ($, on) => {
+  engine(on, one(JSON.stringify(DONE_AT)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  // T05の日時は読めないので、日時の無いタスクとして扱う。
+  expect(await doneRows(ui)).toEqual(['done-T02', 'done-T03', 'done-T04', 'done-T01', 'done-T07', 'done-T06', 'done-T05'])
+  expect(await ui.find({ key: 'done-more' })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('Doneの節は、上限（doneLimit）を超えた分を「ほか<件数>件」の1行にまとめ、Progressは全件を数える', { options: { doneLimit: 3 } }, async ($, on) => {
+  engine(on, one(JSON.stringify(DONE_AT)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'heading-Done (7)' }))?.text).toBe('▍Done (7)')
+  expect(await doneRows(ui)).toEqual(['done-T02', 'done-T03', 'done-T04', 'done-more'])
+  expect((await ui.find({ key: 'done-more' }))?.text).toBe('ほか4件')
+  expect(await ui.find({ text: /7 \/ 8/ }), 'Progressが隠した分を数えていない').toBeTruthy()
+  await ui.unmount()
+})
+
+// 数でない値（文字列など）は、Claude Codeが設定の検査で受け付けないので、modには届かない。
+for (const doneLimit of [0, -1, 2.5]) {
+  test(`doneLimit が1以上の整数でなければ（${JSON.stringify(doneLimit)}）、既定の20件にする`, { options: { doneLimit } }, async ($, on) => {
+    const tasks = Array.from({ length: 22 }, (_, i) => done(`T${String(i + 1).padStart(2, '0')}`))
+    engine(on, one(JSON.stringify({ ...TEAM, tasks })))
+    await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+    await submit($, 'plan-dispatch', 'x')
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    const rows = await doneRows(ui)
+    expect(rows.length).toBe(21)
+    expect(rows[0]).toBe('done-T22')
+    expect((await ui.find({ key: 'done-more' }))?.text).toBe('ほか2件')
+    await ui.unmount()
+  })
+}
