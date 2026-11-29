@@ -19,6 +19,9 @@ const COLUMNS = [10]
 const NAME_MAX = 16
 // Workerの節は、ワーカーを表の列として横に並べるので、ワーカーの名前はWORKER_NAME_MAX桁で省略する。Taskの行の右端の担当のワーカーも同じ長さにする。
 const WORKER_NAME_MAX = 8
+// Copilotのワーカーの team.json の session の値と、ペインに表示する名前。
+const COPILOT_SESSION = 'copilot'
+const COPILOT_NAME = 'Copilot'
 const width = (c: string) => ((c.codePointAt(0) ?? 0) > 0xff ? 2 : 1)
 function shorten(s: string, max = NAME_MAX): string {
   if ([...s].reduce((n, c) => n + width(c), 0) <= max) return s
@@ -827,7 +830,9 @@ export const register: Register = (on, options) => {
       )
     }
     // ワーカーの表示名。セッション名を省略して使い、まだ無ければ（参加を受け付ける前など）ワーカーIDにする。
-    const workerName = (w: Worker) => shorten(w.session !== '' ? w.session : w.id, WORKER_NAME_MAX)
+    // Copilotのワーカーは、Skillの決まりで session を copilot と書く（Skillと受信箱の仕組みがこの値で見分ける）。表示は製品の名前どおり Copilot にする。
+    const workerName = (w: Worker) =>
+      shorten(w.session === COPILOT_SESSION ? COPILOT_NAME : w.session !== '' ? w.session : w.id, WORKER_NAME_MAX)
     const workerNameOf = (workerId: string | null) => {
       const w = team.workers.find(x => x.id === workerId)
       return w ? workerName(w) : (workerId ?? '-')

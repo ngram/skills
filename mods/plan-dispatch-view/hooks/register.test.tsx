@@ -684,6 +684,22 @@ test('ワーカーは、IDではなくセッション名で表示し、長い名
   await ui.unmount()
 })
 
+test('Copilotのワーカー（session が copilot）は、Workerの表とTaskの行の担当で「Copilot」と表示する', async ($, on) => {
+  // WA02 を、Skillの決まりどおり session を copilot、ref と sessionId を空にしたCopilotのワーカーにする。T01の担当。
+  const team = { ...JUMP, workers: [JUMP.workers[0], { ...JUMP.workers[1], session: 'copilot', ref: '', sessionId: '' }] }
+  engine(on, one(JSON.stringify(team)), { sessionId: LEADER_ID })
+  await $.session.start({ cwd: REPO, surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const table = await workersTable(ui)
+  expect(table).toContain('| 🟠 Copilot |')
+  expect(table).not.toContain('copilot')
+  expect((await ui.find({ key: 'T01' }))?.text).toMatch(/Copilot$/)
+  // ほかのワーカーのセッション名は、今までどおり表示する。
+  expect(table).toContain(`[tab\\-d3](${hrefOf(WA01_ID)})`)
+  await ui.unmount()
+})
+
 test('Workerの表は、どの列も中央そろえにし、セルの左右に改行なしの空白で余白を置く', async ($, on) => {
   engine(on, one(JSON.stringify(TEAM)))
   await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
