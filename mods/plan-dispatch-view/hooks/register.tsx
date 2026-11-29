@@ -590,14 +590,16 @@ export const register: Register = (on, options) => {
           <Heading>{`ToDo (${todoView.todos.length})`}</Heading>
           {todoView.todos.map(d => {
             // 1行目：☐、ToDoのIDとタスク名。2行目から：問題と対応方針。どちらも無いToDo（今までの todo.json）は、概要（3行まで）。
-            // 最後に、対応するPlanと、関連するタスク。
+            // 最後に、対応するPlan（ファイル名だけ）と、関連するタスクを1行ずつ。
             const lines =
               d.problem !== '' || d.approach !== ''
                 ? [d.problem !== '' ? `問題: ${d.problem}` : '', d.approach !== '' ? `方針: ${d.approach}` : ''].filter(l => l !== '')
                 : d.summary.map((line, i) => `${i === 0 ? '↳' : ' '} ${line}`)
-            const meta = [d.plan !== '' ? `Plan: ${d.plan}` : '', d.related.length > 0 ? `関連: ${d.related.join(', ')}` : '']
-              .filter(s => s !== '')
-              .join('   ')
+            // Planと関連は、1行ずつに分ける。1行に並べると、ペインの幅に収まらずに切れるため。Planは、パスの最後のファイル名だけにする。
+            const meta: [string, string][] = [
+              ['plan', d.plan !== '' ? `Plan: ${d.plan.split(/[\\/]/u).filter(s => s !== '').at(-1) ?? d.plan}` : ''],
+              ['related', d.related.length > 0 ? `関連: ${d.related.join(', ')}` : ''],
+            ]
             return (
               <Box key={`todo-${d.id}`} flexDirection="column">
                 <Line>
@@ -608,11 +610,13 @@ export const register: Register = (on, options) => {
                     <Line dimColor>{line}</Line>
                   </Box>
                 ))}
-                {meta !== '' && (
-                  <Box key={`todo-meta-${d.id}`} marginLeft={4}>
-                    <Line dimColor>{meta}</Line>
-                  </Box>
-                )}
+                {meta
+                  .filter(([, line]) => line !== '')
+                  .map(([kind, line]) => (
+                    <Box key={`todo-${kind}-${d.id}`} marginLeft={4}>
+                      <Line dimColor>{line}</Line>
+                    </Box>
+                  ))}
               </Box>
             )
           })}
