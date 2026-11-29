@@ -61,8 +61,24 @@ const DELIVERY_LABEL: Record<Delivery, string> = {
   merged: 'マージ済み',
 }
 // 実装状況の語。コミット済みでPRがあれば、PRの番号を示す。
-const deliveryLabel = (t: Task): string =>
-  t.delivery === 'committed' && t.prs.length > 0 ? `PR ${t.prs.map(n => `#${n}`).join(', ')}` : DELIVERY_LABEL[t.delivery ?? 'planned']
+// 実装済みとマージ済みでPRがあれば、語の後ろにPRの番号を添える（「マージ済み #40」）。Doneの節の行の右端に収めるため、
+// 「PR」の語と括弧を省き、番号は先頭の PR_SHOWN 個までにして、残りは「ほか<件数>件」にまとめる。
+const PR_SHOWN = 2
+// 状況の語のうち、PRの番号の前に置く語と、表示するPRの番号と、省いた数。PRの番号を添えない語なら null。
+// コミット済みは、今までどおり「PR」の語で始め、番号をすべて示す。
+function prParts(t: Task): { head: string; shown: number[]; more: number } | null {
+  if (t.prs.length === 0) return null
+  if (t.delivery === 'committed') return { head: 'PR ', shown: t.prs, more: 0 }
+  if (t.delivery === 'merged' || t.delivery === 'implemented') {
+    return { head: `${DELIVERY_LABEL[t.delivery]} `, shown: t.prs.slice(0, PR_SHOWN), more: Math.max(0, t.prs.length - PR_SHOWN) }
+  }
+  return null
+}
+const moreLabel = (more: number) => (more > 0 ? ` ほか${more}件` : '')
+const deliveryLabel = (t: Task): string => {
+  const pr = prParts(t)
+  return pr ? `${pr.head}${pr.shown.map(n => `#${n}`).join(', ')}${moreLabel(pr.more)}` : DELIVERY_LABEL[t.delivery ?? 'planned']
+}
 // Doneの節に移すタスク。作業が終わり（status が done）マージ済みのものと、closed が付いたもの。
 // closed は、リーダーが、結果をほかのタスクかToDoに引き継いだときと、利用者が完了か保留を指示したときに付ける。
 // 保留は作業を終えていないことがあるので、closed は status を問わずに見る。
@@ -842,9 +858,10 @@ export const register: Register = (on, options) => {
     // リンクは、GitHubのPRのページの本当のURLにし、pressableLinks に入れない。入れないリンクは、画面が自分で開く。
     // VS Code拡張の画面でないとき、GitHubのURLが分からないとき、PRの無いタスクは null（文字で描く）。
     const prMarkdown = (t: Task, prefix: string, rest: string): string | null => {
-      if (!linkable || githubUrl === '' || t.delivery !== 'committed' || t.prs.length === 0) return null
-      const links = t.prs.map(n => `[\\#${n}](${githubUrl}/pull/${n})`).join(', ')
-      return `${escapeMarkdown(prefix)}PR ${links}${escapeMarkdown(rest)}`
+      const pr = prParts(t)
+      if (!linkable || githubUrl === '' || pr === null) return null
+      const links = pr.shown.map(n => `[\\#${n}](${githubUrl}/pull/${n})`).join(', ')
+      return `${escapeMarkdown(`${prefix}${pr.head}`)}${links}${escapeMarkdown(`${moreLabel(pr.more)}${rest}`)}`
     }
     const TaskLine = (p: { task: Task; suffix: string; right: RenderChildren; done?: boolean }) => {
       const heading = `${p.task.id}: ${p.task.title}`
@@ -971,7 +988,7 @@ export const register: Register = (on, options) => {
                     right={(() => {
                       // コミット済みのままDoneに移したタスク（closed）の、右端のPRの番号もリンクにする。
                       const label = closedLabel(t)
-                      const pr = label.startsWith('PR ') ? prMarkdown(t, '', '') : null
+                      const pr = label === deliveryLabel(t) ? prMarkdown(t, '', '') : null
                       return pr !== null ? <Markdown key={`pr-done-${t.id}`} dimColor text={pr} /> : label
                     })()}
                   />

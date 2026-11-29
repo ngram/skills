@@ -853,7 +853,7 @@ test('マージ済みのタスクと、利用者の指示で終えたタスク�
   expect(await ui.find({ key: 'T01' })).toBeFalsy()
   expect(await ui.find({ key: 'T06' })).toBeFalsy()
   // VS Code拡張の画面では、Doneの節の「タスクID: 題名」は、タスクのファイルを開くリンクになる。
-  expect((await ui.find({ key: 'done-T01' }))?.text).toMatch(/^🟣 \*\*\[T01: 雛形を書く\]\([^)]+\)\*\*\s*マージ済み$/u)
+  expect((await ui.find({ key: 'done-T01' }))?.text).toMatch(/^🟣 \*\*\[T01: 雛形を書く\]\([^)]+\)\*\*\s*マージ済み #33$/u)
   expect((await ui.find({ key: 'done-T06' }))?.text).toMatch(/^🟣 \*\*\[T06: 挙動の調査\]\([^)]+\)\*\*\s*実装済み$/u)
   // Doneの節は、ToDoの節より下（ペインの一番下）に置く。
   const all = String((await ui.findAll({ type: 'Box' }))[0]?.text)
@@ -1251,7 +1251,7 @@ test('ターミナルでは、Doneの節のタスクを文字で描く', async (
   await submit($, 'plan-dispatch', 'x')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ key: 'open-task-T01' })).toBeFalsy()
-  expect((await ui.find({ key: 'done-T01' }))?.text).toMatch(/^🟣 T01: 雛形を書く\s*マージ済み$/u)
+  expect((await ui.find({ key: 'done-T01' }))?.text).toMatch(/^🟣 T01: 雛形を書く\s*マージ済み #33$/u)
   await ui.unmount()
 })
 
@@ -1267,5 +1267,49 @@ test('Planのファイルが無ければ、開かずにトーストで知らせ�
   // cmd.exe が解釈する記号や空白を含むパスは、文字で描く。
   expect(await ui.find({ key: 'todo-plan-link-TD02' })).toBeFalsy()
   expect((await ui.find({ key: 'todo-plan-TD02' }))?.text).toBe('Plan: a&b c.md')
+  await ui.unmount()
+})
+// マージ済みと実装済みのタスクにも、PRの番号を添える。T09とT10は作業を終えてPRのあるタスク、T11はPRの無いマージ済みのタスク。
+const WITH_PRS = {
+  ...TRACKED,
+  tasks: [
+    ...TRACKED.tasks,
+    { id: 'T09', title: '三つのPR', status: 'done', worker: null, dependsOn: [], delivery: 'merged', prs: [40, 41, 42] },
+    { id: 'T10', title: '実装済みのPR', status: 'done', worker: null, dependsOn: [], delivery: 'implemented', prs: [43] },
+    { id: 'T11', title: 'PRの無いマージ', status: 'done', worker: null, dependsOn: [], delivery: 'merged', prs: [] },
+  ],
+}
+
+test('マージ済みと実装済みのタスクは、語の後ろにPRの番号を2つまで添え、残りは「ほか<件数>件」にする', async ($, on) => {
+  engine(on, one(JSON.stringify(WITH_PRS)))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // Doneの節の行の右端。
+  expect((await ui.find({ key: 'done-T01' }))?.text).toMatch(/マージ済み #33$/u)
+  expect((await ui.find({ key: 'done-T09' }))?.text).toMatch(/マージ済み #40, #41 ほか1件$/u)
+  expect((await ui.find({ key: 'done-T11' }))?.text).toMatch(/マージ済み$/u)
+  // Taskの節の状況の行。コミット済み（T04）の表示は変えない。
+  expect((await ui.find({ key: 'delivery-T10' }))?.text).toBe('状況: 実装済み #43')
+  expect((await ui.find({ key: 'delivery-T04' }))?.text).toBe('状況: PR #33, #34')
+  // ターミナルでは、リンクにしない。
+  expect(await ui.find({ key: 'pr-done-T09' })).toBeFalsy()
+  expect(await ui.find({ key: 'pr-T10' })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('VS Code拡張の画面では、マージ済みと実装済みに添えたPRの番号も、PRのページへのリンクにする', async ($, on) => {
+  engine(on, one(JSON.stringify(WITH_PRS)), { gitConfig: ORIGIN('git@github.com:owner/repo.git') })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const url = (n: number) => `https://github.com/owner/repo/pull/${n}`
+  expect((await ui.find({ key: 'pr-done-T01' }))?.props.text).toBe(`マージ済み [\\#33](${url(33)})`)
+  expect((await ui.find({ key: 'pr-done-T09' }))?.props.text).toBe(`マージ済み [\\#40](${url(40)}), [\\#41](${url(41)}) ほか1件`)
+  expect((await ui.find({ key: 'pr-T10' }))?.props.text).toBe(`状況: 実装済み [\\#43](${url(43)})`)
+  expect((await ui.find({ key: 'pr-T04' }))?.props.text).toBe(PR_LINKS)
+  // PRの無いタスクは、リンクにせず「マージ済み」だけを描く。
+  expect(await ui.find({ key: 'pr-done-T11' })).toBeFalsy()
+  expect((await ui.find({ key: 'done-T11' }))?.text).toMatch(/マージ済み$/u)
   await ui.unmount()
 })
