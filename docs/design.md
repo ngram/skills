@@ -232,6 +232,24 @@ Claude Codeのエージェントチームは、VS Code拡張では使えない�
 - タブを閉じたセッションには、終了の通知が届かなかった。リーダーは、メッセージか通知を受けて動くたびに、担当中のワーカーが`ListAgents`にいるかを確かめる
 - ワーカーの手順は、`assets/worker.md`をチームのディレクトリにコピーして渡す。Skillは`disable-model-invocation`なので、招待を受けたセッションはSkillを呼べないため
 
+### Copilotのワーカーとファイルでのやり取り
+
+`--copilot`で加えるVS CodeのChat欄のGitHub Copilotとは、`plan/.dispatch/copilot/`の受信箱と送信箱のファイルでやり取りする。Copilotには、Claude Codeのセッション間のメッセージ（`SendMessage`と`ListAgents`）が無いためである。また、Copilotはファイルの変化では動き出さない。自動化（automations）の起動は、手動とスケジュールだけである。そのため、Copilotが受信箱を読むのは、利用者が1行の指示か「続けて」を送ったときに限る。Copilotの手順（`assets/copilot-worker.md`）は、1回の依頼で1つのタスクを処理し、報告を書いたらターンを終える形にした。
+
+Copilotの待ち方は、2026-11-29に手元のVS Code 1.148.0のChat欄（Copilotハーネス）で試した結果で決めた。
+
+- Copilotは、数分かかるコマンドの終わりを待たない。上限を600秒にした待機のスクリプトを、開始の54秒後にはバックグラウンドに回し、次のコマンドに進んだ（スクリプトは裏で600秒まで動いた）。そのため、Copilot側は受信箱を上限30秒の待機で待ち、届かなければ繰り返す
+- Copilotは、目的の分からない同じコマンドを何十回も繰り返す依頼を、安全の判断で止めた（52回目のあと）。そのため、待機の繰り返しは10回までにし、`copilot-worker.md`の冒頭に手順の目的と、待機のコマンドが受信箱を読むだけであることを書いた
+- Copilotは、`.gitignore`で除外した`plan/.dispatch/`の下のファイルを、パスを指定すれば読み書きできた。受信箱と送信箱をチームのファイルと同じ`plan/.dispatch/`の下に置き、`.gitignore`の案内を増やさない
+
+Copilotへの手順の渡し方には、リーダーが示す1行の指示（`worker.md`の絶対パスを含む）を使い、Copilotの指示のファイル（`.github/copilot-instructions.md`、`AGENTS.md`）とエージェントのフック（`.github/hooks/`）は使わない。
+
+- 指示のファイルは、Copilotへのほかの依頼にも読み込まれ、利用者がコミットするファイルに残る。Copilotハーネスでは、指示のファイルがどの依頼に読み込まれるかをドキュメントで確かめられず、読み込みを止める設定も無い
+- フック（`agentStop`で`decision: "block"`を返すと、Copilotのターンを続けさせられる）は、プレビューの機能である。リポジトリの`.github/hooks/`に置くと、Copilotへのほかの依頼にも働く
+- 1行の指示は、Claude Codeのワーカーへの招待（`worker.md`のパスを書いたメッセージ）と同じ形になる
+
+受信箱と送信箱は、チームごとではなくルートに1つ置く。Copilotへの1行の指示に書くパスを、チームが変わっても同じにするためである。そのため、Copilotのワーカーはルートごとに同時に1つまでとし、チームID`copilot`は使わない（`copilot-2`にする）。
+
 ### modをSkillと分けた理由
 
 - 利用者はSkillをclaude.aiの同期で入れている。Skillとmodを1つのプラグインにすると、プラグインで入れたときに同じSkillが2つになる
