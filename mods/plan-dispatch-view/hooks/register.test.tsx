@@ -70,10 +70,16 @@ function engine(
     exitCode?: number | 'throw'
     // plan/.dispatch/todo.json の本文の列。無ければ、ファイルが無いものとする。
     todo?: string[]
+    // メインの作業ツリーの .git/config の本文。無ければ、読めないものとする。
+    gitConfig?: string
+    // ルートからの相対パスで、あることにするファイル（Planのファイルなど）。
+    exists?: string[]
   } = {},
 ) {
   const opened: string[] = []
   const paths: string[] = []
+  // $.fs.read に渡したパスだけ。modがタスクのファイルを読まないことを確かめるために使う。
+  const readPaths: string[] = []
   const runs: string[][] = []
   const toasts: string[] = []
   const counts: Record<string, number> = {}
@@ -112,6 +118,8 @@ function engine(
   on('fs.exists', (_, e) => {
     paths.push(norm(e.path))
     if (norm(e.path) === `${BASE}/todo.json`) return { value: options.todo !== undefined }
+    if ((options.exists ?? []).some(rel => norm(e.path) === `${REPO}/${rel}`)) return { value: true }
+    if (norm(e.path) === `${REPO}/.git/config`) return { value: options.gitConfig !== undefined }
     return { value: teams !== null && norm(e.path) === BASE }
   })
   on('fs.list', (_, e) => {
@@ -125,6 +133,11 @@ function engine(
   }))
   on('fs.read', (_, e) => {
     paths.push(norm(e.path))
+    readPaths.push(norm(e.path))
+    if (norm(e.path) === `${REPO}/.git/config`) {
+      if (options.gitConfig === undefined) throw new Error('ENOENT: .git/config')
+      return { value: options.gitConfig }
+    }
     const rel = norm(e.path).slice(BASE.length + 1)
     if (rel === 'todo.json') {
       const reads = options.todo ?? []
@@ -148,7 +161,7 @@ function engine(
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('command.run', () => ({ text: '' }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  return { opened, paths, runs, toasts }
+  return { opened, paths, readPaths, runs, toasts }
 }
 
 // 1つのチーム（20261115_sample）だけがあるときの teams。
@@ -378,7 +391,8 @@ test('worktreeの中のセッションでも、メインの作業ツリーのル
   await $.session.start({ cwd: WORKTREE, surface: 'vscode', isInteractive: true })
   await submit($, 'plan-dispatch', 'x')
   expect(paths.length).toBeGreaterThan(0)
-  expect(paths.filter(p => !p.startsWith(BASE)), '作業ディレクトリ（worktree）を基準に探している').toEqual([])
+  // チームのファイルと、PRのリンクに使うメインの作業ツリーの .git/config のほかは読まない。
+  expect(paths.filter(p => !p.startsWith(BASE) && p !== `${REPO}/.git/config`), '作業ディレクトリ（worktree）を基準に探している').toEqual([])
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   expect(await ui.find({ type: 'Text', text: /^20261115_sample$/ })).toBeTruthy()
   await ui.unmount()
@@ -736,7 +750,7 @@ test('ToDoは、ペインの最後に、IDとタスク名、概要（3行まで�
       '↳ GitHub ActionsにLinuxのジョブを足す。' +
       '  ランナーの費用を確かめてから。' +
       '  3行目の概要。' +
-      'Plan: 20261127_ci-linux.md' +
+      'Plan: [20261127\\_ci\\-linux\\.md](https://plan-dispatch.invalid/plan/plan%2F20261127_ci-linux.md)' +
       '関連: T02, TD02',
   )
   // 概要もPlanも関連も無いToDoは、1行だけ。
@@ -838,8 +852,9 @@ test('マージ済みのタスクと、利用者の指示で終えたタスク�
   // Taskの節から外れ、Doneの節に移る。
   expect(await ui.find({ key: 'T01' })).toBeFalsy()
   expect(await ui.find({ key: 'T06' })).toBeFalsy()
-  expect((await ui.find({ key: 'done-T01' }))?.text).toMatch(/^🟣 T01: 雛形を書く\s*マージ済み$/u)
-  expect((await ui.find({ key: 'done-T06' }))?.text).toMatch(/^🟣 T06: 挙動の調査\s*実装済み$/u)
+  // VS Code拡張の画面では、Doneの節の「タスクID: 題名」は、タスクのファイルを開くリンクになる。
+  expect((await ui.find({ key: 'done-T01' }))?.text).toMatch(/^🟣 \*\*\[T01: 雛形を書く\]\([^)]+\)\*\*\s*マージ済み$/u)
+  expect((await ui.find({ key: 'done-T06' }))?.text).toMatch(/^🟣 \*\*\[T06: 挙動の調査\]\([^)]+\)\*\*\s*実装済み$/u)
   // Doneの節は、ToDoの節より下（ペインの一番下）に置く。
   const all = String((await ui.findAll({ type: 'Box' }))[0]?.text)
   expect(all.indexOf('▍Done (2)')).toBeGreaterThan(all.indexOf('▍ToDo (2)'))
@@ -911,7 +926,7 @@ test('ToDoに問題か対応方針があれば、概要の代わりにその行�
   await submit($, 'plan-dispatch', 'x')
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   expect((await ui.find({ key: 'todo-TD01' }))?.text).toBe(
-    '☐ TD01: CIにLinuxを足す' + '問題: Linuxで試していない' + '方針: CIにLinuxを足す' + 'Plan: 20261127_ci-linux.md' + '関連: T02, TD02',
+    '☐ TD01: CIにLinuxを足す' + '問題: Linuxで試していない' + '方針: CIにLinuxを足す' + 'Plan: [20261127\\_ci\\-linux\\.md](https://plan-dispatch.invalid/plan/plan%2F20261127_ci-linux.md)' + '関連: T02, TD02',
   )
   expect((await ui.find({ key: 'todo-TD02' }))?.text).toBe('☐ TD02: 古い手順の削除方針: 手順を消す')
   await ui.unmount()
@@ -953,8 +968,9 @@ test('closed のタスクは、作業を終えていなくてもDoneに移し、
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   expect((await ui.find({ key: 'heading-Done (4)' }))?.text).toBe('▍Done (4)')
   expect(await ui.find({ key: 'T07' })).toBeFalsy()
-  expect((await ui.find({ key: 'done-T07' }))?.text).toMatch(/^🟣 T07: 保留のタスク\s*保留$/u)
-  expect((await ui.find({ key: 'done-T08' }))?.text).toMatch(/^🟣 \*\*\[T08: 打ち切ったタスク\]\(.*\)\*\*\s*完了$|^🟣 T08: 打ち切ったタスク\s*完了$/u)
+  // VS Code拡張の画面では、Doneの節の「タスクID: 題名」は、タスクのファイルを開くリンクになる。
+  expect((await ui.find({ key: 'done-T07' }))?.text).toMatch(/^🟣 \*\*\[T07: 保留のタスク\]\([^)]+\)\*\*\s*保留$/u)
+  expect((await ui.find({ key: 'done-T08' }))?.text).toMatch(/^🟣 \*\*\[T08: 打ち切ったタスク\]\([^)]+\)\*\*\s*完了$/u)
   expect(await ui.find({ key: 'T05' }), 'closed の無いPlan済みのタスクをDoneに移している').toBeTruthy()
   await ui.unmount()
 })
@@ -1088,15 +1104,168 @@ test('ToDoのPlanと関連は、別の行に分け、Planはファイル名だ�
   await submit($, 'plan-dispatch', 'x')
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   // 並びは、問題、方針、Plan、関連の順。Planと関連は、今までと同じ字下げ（4桁）。
-  expect((await ui.find({ key: 'todo-plan-TD01' }))?.text).toBe('Plan: 20261127_ci-linux.md')
+  // Planのファイル名は、押すとファイルを開くリンクになる。
+  expect((await ui.find({ key: 'todo-plan-TD01' }))?.text).toBe('Plan: [20261127\\_ci\\-linux\\.md](https://plan-dispatch.invalid/plan/plan%2F20261127_ci-linux.md)')
   expect((await ui.find({ key: 'todo-related-TD01' }))?.text).toBe('関連: T02, TD02')
   expect((await ui.find({ key: 'todo-plan-TD01' }))?.props.marginLeft).toBe(4)
   expect((await ui.find({ key: 'todo-related-TD01' }))?.props.marginLeft).toBe(4)
   expect((await ui.find({ key: 'todo-TD01' }))?.text).toMatch(/問題: .*方針: .*Plan: .*関連: /u)
-  expect((await ui.find({ key: 'todo-TD02' }))?.text).toBe('☐ TD02: 古い手順の削除Plan: 20261129_plan-dispatch-copilot.md')
+  expect((await ui.find({ key: 'todo-TD02' }))?.text).toBe(
+    '☐ TD02: 古い手順の削除Plan: [20261129\\_plan\\-dispatch\\-copilot\\.md](https://plan-dispatch.invalid/plan/plan%5Csub%5C20261129_plan-dispatch-copilot.md)',
+  )
   expect(await ui.find({ key: 'todo-related-TD02' })).toBeFalsy()
   // 問題と方針の無い今までのToDoは、概要、Plan、関連の順。
   expect((await ui.find({ key: 'todo-TD03' }))?.text).toBe('☐ TD03: 関連だけ↳ 概要。関連: T05')
   expect(await ui.find({ key: 'todo-plan-TD03' })).toBeFalsy()
+  await ui.unmount()
+})
+// PRの番号とPlanのファイルのリンク。
+const ORIGIN = (url: string) => `[core]\n\trepositoryformatversion = 0\n[remote "upstream"]\n\turl = https://github.com/other/fork.git\n[remote "origin"]\n\turl = ${url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n`
+const PR_LINKS = '状況: PR [\\#33](https://github.com/owner/repo/pull/33), [\\#34](https://github.com/owner/repo/pull/34)'
+
+for (const url of ['git@github.com:owner/repo.git', 'ssh://git@github.com/owner/repo.git', 'https://github.com/owner/repo.git', 'https://github.com/owner/repo/']) {
+  test(`origin が ${url} なら、状況の行のPRの番号を、PRのページへのリンクにする`, async ($, on) => {
+    engine(on, one(JSON.stringify(TRACKED)), { gitConfig: ORIGIN(url) })
+    await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+    await submit($, 'plan-dispatch', 'x')
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    const pr = await ui.find({ key: 'pr-T04' })
+    expect(pr?.type).toBe('Markdown')
+    expect(pr?.props.text).toBe(PR_LINKS)
+    // GitHubのページは画面が開くので、modが答えるリンク（pressableLinks）にしない。
+    expect(pr?.props.pressableLinks).toBeUndefined()
+    await ui.unmount()
+  })
+}
+
+for (const [name, options] of [
+  ['origin がGitHubでない', { gitConfig: ORIGIN('https://gitlab.com/owner/repo.git') }],
+  ['.git/config が読めない', {}],
+  ['origin が無い', { gitConfig: '[core]\n\tbare = false\n' }],
+] as const) {
+  test(`${name}なら、PRの番号を文字で描く`, async ($, on) => {
+    engine(on, one(JSON.stringify(TRACKED)), options)
+    await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+    await submit($, 'plan-dispatch', 'x')
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    expect(await ui.find({ key: 'pr-T04' })).toBeFalsy()
+    expect((await ui.find({ key: 'delivery-T04' }))?.text).toBe('状況: PR #33, #34')
+    await ui.unmount()
+  })
+}
+
+test('ターミナルでは、PRの番号とPlanのファイルを文字で描く', async ($, on) => {
+  engine(on, one(JSON.stringify(TRACKED)), { gitConfig: ORIGIN('git@github.com:owner/repo.git'), todo: [JSON.stringify(TODO)] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'pr-T04' })).toBeFalsy()
+  expect(await ui.find({ key: 'todo-plan-link-TD01' })).toBeFalsy()
+  expect((await ui.find({ key: 'todo-plan-TD01' }))?.text).toBe('Plan: 20261127_ci-linux.md')
+  await ui.unmount()
+})
+
+test('コミット済みのままDoneに移したタスクの、右端のPRの番号もリンクにする', async ($, on) => {
+  const team = { ...TRACKED, tasks: TRACKED.tasks.map(t => (t.id === 'T04' ? { ...t, closed: true } : t)) }
+  engine(on, one(JSON.stringify(team)), { gitConfig: ORIGIN('git@github.com:owner/repo.git') })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'pr-done-T04' }))?.props.text).toBe(PR_LINKS.replace('状況: ', ''))
+  await ui.unmount()
+})
+
+for (const [root, argv] of [
+  [REPO, ['code', '-r', `${REPO}/plan/20261127_ci-linux.md`]],
+  ['C:/work/repo', ['cmd.exe', '/d', '/c', 'code', '-r', 'C:/work/repo/plan/20261127_ci-linux.md']],
+] as const) {
+  test(`ToDoのPlanのファイル名を押すと、そのファイルをVS Codeのエディタで開く（ルートが${root}）`, async ($, on) => {
+    const { runs } = engine(on, one(JSON.stringify(TEAM)), { todo: [JSON.stringify(TODO)], exists: ['plan/20261127_ci-linux.md'], root })
+    await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+    await submit($, 'plan-dispatch', 'x')
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    const link = await ui.find({ key: 'todo-plan-link-TD01' })
+    const href = 'https://plan-dispatch.invalid/plan/plan%2F20261127_ci-linux.md'
+    expect(link?.props.text).toBe(`Plan: [20261127\\_ci\\-linux\\.md](${href})`)
+    await ui.press({ key: 'todo-plan-link-TD01', link: { href } })
+    expect(runs.length).toBe(1)
+    // Windowsでは、エンジンが作業ディレクトリを前に付けることがあるので、末尾の引数はルートから比べる。
+    expect(runs[0]?.slice(0, -1)).toEqual(argv.slice(0, -1))
+    expect(runs[0]?.at(-1)?.replace(/\\/gu, '/').endsWith('/work/repo/plan/20261127_ci-linux.md')).toBe(true)
+    await ui.unmount()
+  })
+}
+
+// Doneの節のタスクのファイルのリンク（ルートからの相対パスを、URLの部品としてエンコードしたもの）。
+const taskFileHref = (id: string) => `https://plan-dispatch.invalid/plan/${encodeURIComponent(`plan/.dispatch/20261115_sample/tasks/${id}.md`)}`
+
+test('Doneの節のタスクIDと題名を押すと、タブではなくタスクのファイルをVS Codeのエディタで開く', async ($, on) => {
+  // T01の担当のWA02にもセッションIDを付ける。Doneの節では、タブを持つワーカーのタスクも、タスクのファイルを開く。
+  const team = {
+    ...TRACKED,
+    workers: [{ ...TRACKED.workers[0], sessionId: WA01_ID }, { ...TRACKED.workers[1], sessionId: '33333333-3333-4333-8333-333333333333' }],
+    tasks: [...TRACKED.tasks, { id: 'T07', title: '担当なし', status: 'done', worker: null, dependsOn: [], delivery: 'implemented', goal: 'implemented', closed: true }],
+  }
+  const { runs, readPaths } = engine(on, one(JSON.stringify(team)), {
+    exists: ['plan/.dispatch/20261115_sample/tasks/T01.md', 'plan/.dispatch/20261115_sample/tasks/T07.md'],
+    // タスクのファイルの中身も用意しておく。modが読もうとすれば読めるので、読まないことを確かめられる。
+    files: { '20261115_sample/tasks/T01.md': T01_FILE, '20261115_sample/tasks/T02.md': T01_FILE, '20261115_sample/tasks/T07.md': T01_FILE },
+  })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'open-task-T01' }))?.props.text).toBe(`**[T01: 雛形を書く](${taskFileHref('T01')})**`)
+  expect(await ui.find({ key: 'jump-task-T01' }), 'Doneの節のタスクを、タブへのジャンプにしている').toBeFalsy()
+  await ui.press({ key: 'open-task-T01', link: { href: taskFileHref('T01') } })
+  expect(runs.length).toBe(1)
+  expect(runs[0]?.slice(0, 2)).toEqual(['code', '-r'])
+  expect(runs[0]?.at(-1)?.replace(/\\/gu, '/').endsWith('/work/repo/plan/.dispatch/20261115_sample/tasks/T01.md')).toBe(true)
+  // 担当のワーカーがいないタスクも、Doneの節ではタスクのファイルを開ける。
+  await ui.press({ key: 'open-task-T07', link: { href: taskFileHref('T07') } })
+  expect(runs.at(-1)?.at(-1)?.replace(/\\/gu, '/').endsWith('/work/repo/plan/.dispatch/20261115_sample/tasks/T07.md')).toBe(true)
+  // Taskの節のタスク（T02）は、今のとおり担当のワーカーのタブへジャンプする。
+  await ui.press({ key: 'jump-task-T02', link: { href: hrefOf(WA01_ID) } })
+  expect(runs.at(-1)).toEqual(['code', '--open-url', `vscode://anthropic.claude-code/open?session=${WA01_ID}`])
+  expect(await ui.find({ key: 'open-task-T02' })).toBeFalsy()
+  // 描くときも、Doneのタスクのファイルを開くときも、タスクのファイルを読まない（有無は fs.exists で見る）。
+  await submit($, 'plan-dispatch', 'x')
+  expect(readPaths.filter(p => p.includes('/tasks/')), 'modがタスクのファイルを読んでいる').toEqual([])
+  expect(readPaths.some(p => p.endsWith('/team.json')), 'team.json を読んだことを記録できていない').toBe(true)
+  await ui.unmount()
+})
+
+test('Doneの節のタスクのファイルが無ければ、開かずにトーストで知らせる', async ($, on) => {
+  const { runs, toasts } = engine(on, one(JSON.stringify(TRACKED)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await ui.press({ key: 'open-task-T06', link: { href: taskFileHref('T06') } })
+  expect(runs).toEqual([])
+  expect(toasts.at(-1)).toMatch(/タスクのファイルがありません/u)
+  await ui.unmount()
+})
+
+test('ターミナルでは、Doneの節のタスクを文字で描く', async ($, on) => {
+  engine(on, one(JSON.stringify(TRACKED)))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'open-task-T01' })).toBeFalsy()
+  expect((await ui.find({ key: 'done-T01' }))?.text).toMatch(/^🟣 T01: 雛形を書く\s*マージ済み$/u)
+  await ui.unmount()
+})
+
+test('Planのファイルが無ければ、開かずにトーストで知らせ、形の合わないパスはリンクにしない', async ($, on) => {
+  const todo = { ...TODO, todos: [TODO.todos[0], { ...TODO.todos[1], plan: 'plan/a&b c.md' }] }
+  const { runs, toasts } = engine(on, one(JSON.stringify(TEAM)), { todo: [JSON.stringify(todo)] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await ui.press({ key: 'todo-plan-link-TD01', link: { href: 'https://plan-dispatch.invalid/plan/plan%2F20261127_ci-linux.md' } })
+  expect(runs).toEqual([])
+  expect(toasts.at(-1)).toMatch(/Planのファイルがありません/u)
+  // cmd.exe が解釈する記号や空白を含むパスは、文字で描く。
+  expect(await ui.find({ key: 'todo-plan-link-TD02' })).toBeFalsy()
+  expect((await ui.find({ key: 'todo-plan-TD02' }))?.text).toBe('Plan: a&b c.md')
   await ui.unmount()
 })

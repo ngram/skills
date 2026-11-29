@@ -141,10 +141,9 @@ test("ワーカーが done と blocked の2行目に一言を書き、リーダ�
 
 test("結果の要約を3行以内にする決まりが、worker.md と雛形の task.md にある", () => {
   // リーダーが完了の確認で読むため。進捗のペイン（mod）は、要約を表示せず、タスクのファイルを読まない。
+  // modがタスクのファイルを読まないことは、modのテスト（register.test.tsx）で、$.fs.read に渡したパスを見て確かめる。
   assert.match(section(worker, "割り当てられたタスクを実行する"), /要約は3行以内にする/u);
   assert.match(task, /要約は3行以内にする/u);
-  const mod = read(ROOT, "mods", "plan-dispatch-view", "hooks", "register.tsx");
-  assert.doesNotMatch(mod, /\/tasks\//u, "mod がタスクのファイルを読んでいる");
 });
 
 test("mod が、SKILL.md のタスクの実装状況の値と、Doneに移す条件を使う", () => {

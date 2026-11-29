@@ -40,6 +40,8 @@ const view = atom({ plugin: 'plan-dispatch-view', key: 'view' } as const, { kind
 const pinned = atom({ plugin: 'plan-dispatch-view', key: 'teamId' } as const, '', { shape: 'team-id-1' })
 // ToDoの一覧。チームとは別に、plan/.dispatch/todo.json から読む。
 const todos = atom({ plugin: 'plan-dispatch-view', key: 'todos' } as const, { kind: 'none' } as TodoView, { shape: 'todos-1' })
+// リポジトリのGitHubのURL（https://github.com/<owner>/<repo>）。PRの番号をリンクにするために使う。GitHubでないか、読めなければ空。
+const github = atom({ plugin: 'plan-dispatch-view', key: 'github' } as const, '', { shape: 'github-1' })
 // ToDoのファイル（チームのディレクトリと同じ plan/.dispatch に、リポジトリで1つ置く）と、その版。
 const TODO_FILE = 'todo.json'
 const TODO_KNOWN_VERSION = 1
@@ -110,10 +112,10 @@ const sessionOfHref = (href: string) => (href.startsWith(JUMP_PREFIX) ? href.sli
 // リンクの文字（タスクの題名など）に含まれるMarkdownの記号を、そのまま描くようにエスケープする。
 const escapeMarkdown = (s: string) => s.replace(/[\\`*_[\]()#+\-.!|<>~]/gu, c => `\\${c}`)
 
-// URIを、VS CodeのCLI（code --open-url）で開く。ペインのリンクは https: 以外を開けず、explorer.exe 経由では
-// Claude Code の拡張のURIが届かないため。Windows（ルートがドライブ名で始まる）では、code.cmd を cmd.exe で実行する。
-async function openUri($: EngineInterface, uri: string, root: string): Promise<void> {
-  const argv = /^[A-Za-z]:\//u.test(root) ? ['cmd.exe', '/d', '/c', 'code', '--open-url', uri] : ['code', '--open-url', uri]
+// VS CodeのCLI（code）を実行する。Windows（ルートがドライブ名で始まる）では、code.cmd を cmd.exe で実行する。
+// cmd.exe は引数を解釈し直すので、args には、形を確かめた値（SESSION_ID、SAFE_PLAN_PATH）だけを渡す。
+async function runCode($: EngineInterface, args: string[], root: string): Promise<void> {
+  const argv = /^[A-Za-z]:\//u.test(root) ? ['cmd.exe', '/d', '/c', 'code', ...args] : ['code', ...args]
   try {
     const r = await $.process.run(argv, { timeoutMs: 20000 })
     if (r.exitCode !== 0) {
@@ -122,6 +124,66 @@ async function openUri($: EngineInterface, uri: string, root: string): Promise<v
   } catch (err) {
     await $.ui.toast(`VS Codeのコマンドcodeを実行できません。${String(err)}`)
   }
+}
+
+// URIを、VS CodeのCLI（code --open-url）で開く。ペインのリンクは https: 以外を開けず、explorer.exe 経由では
+// Claude Code の拡張のURIが届かないため。
+const openUri = ($: EngineInterface, uri: string, root: string) => runCode($, ['--open-url', uri], root)
+
+// ToDoのPlanのファイルと、Doneの節のタスクのファイルのリンク。押されたら、modがパスを取り出し、VS Codeのエディタで開く
+// （Markdownのリンクは https: でないと描かれないため）。
+const PLAN_PREFIX = 'https://plan-dispatch.invalid/plan/'
+const planHref = (path: string) => `${PLAN_PREFIX}${encodeURIComponent(path)}`
+function planOfHref(href: string): string {
+  if (!href.startsWith(PLAN_PREFIX)) return ''
+  try {
+    return decodeURIComponent(href.slice(PLAN_PREFIX.length))
+  } catch {
+    return ''
+  }
+}
+// パスの最後のファイル名。区切りは「/」と「\」の両方。
+const fileName = (path: string) => path.split(/[\\/]/u).filter(s => s !== '').at(-1) ?? path
+// リンクにするPlanのパスの形。ルートからの相対パスで、文字、数字、「_」「.」「-」と区切り（「/」「\」）だけからなり、「..」の段を含まないもの。
+// cmd.exe に渡すので、空白や「&」などの記号を含むパスはリンクにせず、文字で描く。
+const SAFE_PLAN_PATH = /^(?![\\/])(?![A-Za-z]:)(?!.*(?:^|[\\/])\.\.(?:[\\/]|$))[\p{L}\p{N}_.\-\\/]+$/u
+// ルートからの相対パスのファイル（Planかタスクのファイル）を、VS Codeのエディタで開く（code -r）。
+// ファイルが無ければ、トーストで知らせる。what は、トーストに書くファイルの種類（「Plan」「タスク」）。
+async function openFile($: EngineInterface, path: string, what: string): Promise<void> {
+  if (!SAFE_PLAN_PATH.test(path)) return
+  const root = rootOf(await dispatchDir($))
+  const file = `${root}/${path.replace(/\\/gu, '/')}`
+  if (!(await $.fs.exists(file).catch(() => false))) {
+    await $.ui.toast(`${what}のファイルがありません（${file}）。`)
+    return
+  }
+  await runCode($, ['-r', file], root)
+}
+// タスクIDの形（T01、T001）。この形のものだけを、タスクのファイルのパスに入れる。
+const TASK_ID = /^T\d{2,3}$/u
+// タスクのファイルの、ルートからの相対パス（チームのディレクトリの下の tasks ディレクトリの「<タスクID>.md」）。
+// modはこのパスをエディタに渡すだけで、ファイルの中身は読まない（ペインの表示は team.json の値だけで描く）。
+const taskPath = (teamDir: string, taskId: string) => `${DIR}/${fileName(teamDir)}/tasks/${taskId}.md`
+
+// gitの設定（.git/config）の remote "origin" の url から、GitHubのリポジトリのURLを作る。
+// git@github.com:<owner>/<repo>.git、ssh://git@github.com/<owner>/<repo>.git、https://github.com/<owner>/<repo>(.git) を受け付ける。
+// GitHubでないか、origin が無ければ空にする。
+function githubOf(config: string): string {
+  let inOrigin = false
+  for (const raw of config.split(/\r?\n/u)) {
+    const line = raw.trim()
+    if (line.startsWith('[')) {
+      inOrigin = /^\[remote\s+"origin"\]$/u.test(line)
+      continue
+    }
+    const url = inOrigin ? line.match(/^url\s*=\s*(.+)$/u)?.[1]?.trim() : undefined
+    if (url === undefined) continue
+    const m = url.match(
+      /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/(?:[^@/]+@)?github\.com\/)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/u,
+    )
+    return m ? `https://github.com/${m[1]}/${m[2]}` : ''
+  }
+  return ''
 }
 
 // 状態の表示の語と色。色はテーマの色の名前で指定し、利用者のテーマ（ライトとダーク）に合わせる。
@@ -358,6 +420,15 @@ async function dispatchDir($: EngineInterface): Promise<string> {
   const root = repo?.root ?? (await $.session.root())
   return `${root.replace(/\\/gu, '/').replace(/\/$/u, '')}/${DIR}`
 }
+// チームのディレクトリ（<ルート>/plan/.dispatch）から、ルート（Planのパスの基準）を取り出す。
+const rootOf = (base: string) => base.slice(0, base.length - DIR.length - 1)
+
+// リポジトリのGitHubのURLを、メインの作業ツリーの .git/config から読み直す。読めなければ空にする。
+async function refreshGithub($: EngineInterface, base: string): Promise<void> {
+  const file = `${rootOf(base)}/.git/config`
+  const url = (await $.fs.exists(file).catch(() => false)) ? await $.fs.read(file).then(githubOf).catch(() => '') : ''
+  if ((await read($, github)) !== url) await update($, github, () => url)
+}
 
 type Candidate = { dir: string; record: Record<string, unknown>; mtimeMs: number }
 
@@ -424,6 +495,7 @@ async function refreshTodos($: EngineInterface, base: string): Promise<void> {
 async function refresh($: EngineInterface): Promise<void> {
   const base = await dispatchDir($)
   await refreshTodos($, base)
+  await refreshGithub($, base)
   let entries: { name: string; kind: string }[]
   try {
     entries = (await $.fs.exists(base)) ? await $.fs.list(base) : []
@@ -575,6 +647,9 @@ export const register: Register = (on, options) => {
     // ToDoはチームに属さないので、チームが無いときや、このタブのチームがまだ無いときにも描く。
     const todoView = await read($, todos)
     const todoCount = todoView.kind === 'list' ? todoView.todos.length : 0
+    // PRの番号とPlanのファイルは、VS Code拡張の画面だけでリンクにする（ターミナルでは押せないので、文字で描く）。
+    const linkable = e.surface === 'vscode'
+    const githubUrl = await read($, github)
     const TodoSection = () => {
       if (todoView.kind === 'unknown-version') {
         return (
@@ -597,7 +672,7 @@ export const register: Register = (on, options) => {
                 : d.summary.map((line, i) => `${i === 0 ? '↳' : ' '} ${line}`)
             // Planと関連は、1行ずつに分ける。1行に並べると、ペインの幅に収まらずに切れるため。Planは、パスの最後のファイル名だけにする。
             const meta: [string, string][] = [
-              ['plan', d.plan !== '' ? `Plan: ${d.plan.split(/[\\/]/u).filter(s => s !== '').at(-1) ?? d.plan}` : ''],
+              ['plan', d.plan !== '' ? `Plan: ${fileName(d.plan)}` : ''],
               ['related', d.related.length > 0 ? `関連: ${d.related.join(', ')}` : ''],
             ]
             return (
@@ -614,7 +689,21 @@ export const register: Register = (on, options) => {
                   .filter(([, line]) => line !== '')
                   .map(([kind, line]) => (
                     <Box key={`todo-${kind}-${d.id}`} marginLeft={4}>
-                      <Line dimColor>{line}</Line>
+                      {kind === 'plan' && linkable && SAFE_PLAN_PATH.test(d.plan) ? (
+                        // Planのファイル名を押すと、そのファイルをVS Codeのエディタで開く。
+                        <Markdown
+                          key={`todo-plan-link-${d.id}`}
+                          dimColor
+                          text={`Plan: [${escapeMarkdown(fileName(d.plan))}](${planHref(d.plan)})`}
+                          pressableLinks={[planHref(d.plan)]}
+                          onLinkPress={async pressed => {
+                            const path = planOfHref(pressed.href)
+                            if (path === d.plan) await openFile($, path, 'Plan')
+                          }}
+                        />
+                      ) : (
+                        <Line dimColor>{line}</Line>
+                      )}
                     </Box>
                   ))}
               </Box>
@@ -746,17 +835,40 @@ export const register: Register = (on, options) => {
     }
 
     // TaskとDoneの節のタスクの1行目：状態の絵文字、「タスクID: 題名」（と後ろの文字）、右端の文字。状態は絵文字の色だけで示し、語は書かない。
-    // タスクIDと題名を押すと、担当のワーカーのタブを前面に出し、そのタスクの経緯をワーカーのタブで見られるようにする。題名だけを太字にする。
-    const TaskLine = (p: { task: Task; suffix: string; right: string }) => {
+    // Taskの節では、タスクIDと題名を押すと、担当のワーカーのタブを前面に出し、そのタスクの経緯をワーカーのタブで見られるようにする。
+    // Doneの節では、タスクのファイルをVS Codeのエディタで開く。タブは会話の最後のメッセージを表示し、特定のメッセージへは移れないので、
+    // 終わったタスクの結果は、タスクのファイルの「結果」の節で見せる。担当のワーカーのタブが無いタスクも開ける。題名だけを太字にする。
+    // PRの番号をリンクにした、状況の語のMarkdown。前後の文字（prefix、rest）も同じMarkdownに入れる（Textと横に並べると、次の行に回り込むため）。
+    // リンクは、GitHubのPRのページの本当のURLにし、pressableLinks に入れない。入れないリンクは、画面が自分で開く。
+    // VS Code拡張の画面でないとき、GitHubのURLが分からないとき、PRの無いタスクは null（文字で描く）。
+    const prMarkdown = (t: Task, prefix: string, rest: string): string | null => {
+      if (!linkable || githubUrl === '' || t.delivery !== 'committed' || t.prs.length === 0) return null
+      const links = t.prs.map(n => `[\\#${n}](${githubUrl}/pull/${n})`).join(', ')
+      return `${escapeMarkdown(prefix)}PR ${links}${escapeMarkdown(rest)}`
+    }
+    const TaskLine = (p: { task: Task; suffix: string; right: RenderChildren; done?: boolean }) => {
       const heading = `${p.task.id}: ${p.task.title}`
       const workerSession = sessionOf(p.task.worker)
+      // Doneの節で開くタスクのファイル。VS Code拡張の画面で、タスクIDとパスの形が合うときだけリンクにする（cmd.exe に渡すため）。
+      const file = taskPath(dir, p.task.id)
+      const canOpen = p.done === true && linkable && TASK_ID.test(p.task.id) && SAFE_PLAN_PATH.test(file)
+      const fileLink = planHref(file)
       return (
         <Box flexDirection="row">
           <Box flexShrink={0}>
             <Text>{`${DOT_EMOJI[taskDot(p.task)]} `}</Text>
           </Box>
           <Box flexGrow={1}>
-            {canJump(workerSession) ? (
+            {canOpen ? (
+              <Markdown
+                key={`open-task-${p.task.id}`}
+                text={`**[${escapeMarkdown(heading)}](${fileLink})**${escapeMarkdown(p.suffix)}`}
+                pressableLinks={[fileLink]}
+                onLinkPress={async pressed => {
+                  if (planOfHref(pressed.href) === file) await openFile($, file, 'タスク')
+                }}
+              />
+            ) : p.done !== true && canJump(workerSession) ? (
               <JumpLink id={`jump-task-${p.task.id}`} label={heading} sessionId={workerSession} bold suffix={p.suffix} />
             ) : (
               <Line>
@@ -766,7 +878,7 @@ export const register: Register = (on, options) => {
             )}
           </Box>
           <Box flexShrink={0} marginLeft={1}>
-            <Text dimColor>{p.right}</Text>
+            {typeof p.right === 'string' ? <Text dimColor>{p.right}</Text> : p.right}
           </Box>
         </Box>
       )
@@ -822,11 +934,15 @@ export const register: Register = (on, options) => {
               <TaskLine task={t} suffix={suffix} right={workerNameOf(t.worker)} />
               {lines
                 .filter(([, line]) => line !== '')
-                .map(([kind, line]) => (
-                  <Box key={`${kind}-${t.id}`} marginLeft={2}>
-                    <Line dimColor>{line}</Line>
-                  </Box>
-                ))}
+                .map(([kind, line]) => {
+                  // 状況の行のPRの番号は、押すとPRのページを開くリンクにする。
+                  const pr = kind === 'delivery' && situation !== null ? prMarkdown(t, '状況: ', situation.slice(deliveryLabel(t).length)) : null
+                  return (
+                    <Box key={`${kind}-${t.id}`} marginLeft={2}>
+                      {pr !== null ? <Markdown key={`pr-${t.id}`} dimColor text={pr} /> : <Line dimColor>{line}</Line>}
+                    </Box>
+                  )
+                })}
             </Box>
           )
         })}
@@ -848,7 +964,17 @@ export const register: Register = (on, options) => {
               .slice(0, doneLimit)
               .map(t => (
                 <Box key={`done-${t.id}`} flexDirection="column">
-                  <TaskLine task={t} suffix="" right={closedLabel(t)} />
+                  <TaskLine
+                    task={t}
+                    suffix=""
+                    done
+                    right={(() => {
+                      // コミット済みのままDoneに移したタスク（closed）の、右端のPRの番号もリンクにする。
+                      const label = closedLabel(t)
+                      const pr = label.startsWith('PR ') ? prMarkdown(t, '', '') : null
+                      return pr !== null ? <Markdown key={`pr-done-${t.id}`} dimColor text={pr} /> : label
+                    })()}
+                  />
                 </Box>
               ))}
             {closedTasks.length > doneLimit && (
