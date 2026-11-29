@@ -148,7 +148,7 @@ test("結果の要約を3行以内にする決まりが、worker.md と雛形の
 });
 
 test("雛形のファイルがあり、SKILL.md がその名前で指す", () => {
-  for (const name of ["team.json", "task.md", "worker.md", "todo.json"]) {
+  for (const name of ["team.json", "task.md", "worker.md", "todo.json", "copilot-worker.md"]) {
     assert.ok(existsSync(join(SKILL_DIR, "assets", name)), `assets/${name} が無い`);
     assert.match(skill, new RegExp(`assets/${name.replace(".", "\\.")}`, "u"), `SKILL.md が assets/${name} を指していない`);
   }
@@ -237,4 +237,66 @@ test("todo の引数でToDoを足し、タスクにしない作業と残った�
   assert.match(steps, /今は割り当てない作業は、タスクにせず、捨てずにToDoに足す/u);
   assert.match(steps, /`todo\.json`に残っているToDoがあれば、その一覧もあわせて示す/u);
   assert.match(section(worker, "守ること"), /`team\.json`と`todo\.json`は書かない/u);
+});
+
+const copilotWorker = read(SKILL_DIR, "assets", "copilot-worker.md");
+const COPILOT_KINDS = KINDS.filter((k) => k !== "decline" && k !== "leader");
+
+test("copilot-worker.md が、目的、メッセージのファイル、始め方、種類ごとの処理、作業、守ることの節を持つ", () => {
+  for (const h of ["この手順の目的", "メッセージのファイル", "始めるとき（1行の指示か「続けて」を受けたとき）", "メッセージの種類ごとの処理", "割り当てられたタスクを実行する", "守ること"]) {
+    section(copilotWorker, h);
+  }
+  for (const k of COPILOT_KINDS) assert.match(copilotWorker, new RegExp(`\`${k}\``, "u"), `copilot-worker.md に ${k} が無い`);
+  // 手順が、タスクのファイルの節を同じ名前で参照していること。
+  for (const h of ["編集してよいファイル", "確認の方法", "結果"]) {
+    assert.match(copilotWorker, new RegExp(`「${h}」`, "u"), `copilot-worker.md が「${h}」を参照していない`);
+  }
+});
+
+test("copilot-worker.md で、メッセージを .tmp で書いてから名前を変え、報告の3行目に返信の行を書く", () => {
+  const files = section(copilotWorker, "メッセージのファイル");
+  assert.match(files, /`<名前>\.tmp`で書き終えてから、`\.md`に名前を変える/u);
+  assert.match(files, /YYYYMMDDTHHMMSSmmmZ/u);
+  assert.match(files, /`返信: <受信箱のメッセージのファイル名>`/u);
+  assert.match(files, /`inbox\/done\/`に移す/u);
+});
+
+test("Copilot は受信箱を30秒ずつ最大10回待ち、1回の依頼で1つのタスクを実行して、報告済みの依頼はやり直さない", () => {
+  const start = section(copilotWorker, "始めるとき（1行の指示か「続けて」を受けたとき）");
+  assert.match(start, /wait_message\.mjs <このディレクトリ>\/inbox 30/u);
+  assert.match(start, /続けて10回届かなければ/u);
+  assert.match(start, /作業をやり直さずに`inbox\/done\/`に移す/u);
+  for (const code of ["0", "1", "2"]) assert.match(start, new RegExp(`^   - ${code}`, "mu"), `終了コード${code}の扱いが無い`);
+  const kinds = section(copilotWorker, "メッセージの種類ごとの処理");
+  assert.match(kinds, /`status`が`active`でなければ/u);
+  assert.match(kinds, /1回の依頼で実行するタスクは1つ/u);
+  assert.match(kinds, /報告（`done`か`blocked`）を送信箱に書いたあとに、`assign`を`inbox\/done\/`に移し、ターンを終える/u);
+  assert.match(kinds, /報告を書いたあとに、`answer`を`inbox\/done\/`に移し、ターンを終える/u);
+  assert.match(section(copilotWorker, "守ること"), /`team\.json`と`todo\.json`は書かない/u);
+  assert.match(section(copilotWorker, "守ること"), /gitの操作/u);
+});
+
+test("SKILL.md が --copilot と、Copilotのワーカーの準備、招待、待機、止まったとき、終了を持つ", () => {
+  assert.match(skill, /^argument-hint: .*\[--copilot\]/mu);
+  assert.match(section(skill, "引数"), /`--copilot`/u);
+  const copilot = section(skill, "Copilotのワーカー");
+  assert.match(copilot, /`session`を`copilot`、`ref`と`sessionId`を空/u);
+  assert.match(copilot, /assets\/copilot-worker\.md/u);
+  assert.match(copilot, /scripts\/wait_message\.mjs/u);
+  assert.match(copilot, /`plan\/\.dispatch\/copilot\/team\.json`があれば/u);
+  assert.match(copilot, /上限900秒（15分）/u);
+  assert.match(copilot, /待機は、いつも1つだけ動かす/u);
+  assert.match(copilot, /`outbox\/done\/`に移してから読む/u);
+  assert.match(copilot, /worker\.md を読み、その手順に従って、plan-dispatchのチーム<チームID>のワーカー<ワーカーID>として受信箱を処理してください/u);
+  assert.match(copilot, /「続けて」と送るよう利用者に頼む/u);
+  assert.match(copilot, /受信箱に`stop`/u);
+  for (const code of ["0", "1", "2"]) assert.match(copilot, new RegExp(`終了コード${code}`, "u"));
+  // 既存の手順の、ListAgents による在席の確かめと ref の補完から、Copilot のワーカーを外す。
+  assert.match(section(skill, "リーダーの手順"), /Copilotのワーカー（`session`が`copilot`）は`ListAgents`に出ないので、この確かめから除く/u);
+  assert.match(section(skill, "リーダーの手順"), /開いてもらうタブの数は、ワーカーの数から1を引いた数/u);
+  assert.match(section(skill, "参加の受け付け"), /Copilotのワーカーは、`ref`と`sessionId`を空のままにする/u);
+});
+
+test("チームIDが copilot になるときは、受信箱と送信箱のディレクトリと重ならないよう copilot-2 にする", () => {
+  assert.match(section(skill, "チームのファイル"), /チームIDが`copilot`になるとき.*`copilot-2`から/u);
 });
