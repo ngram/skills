@@ -76,6 +76,8 @@ declare module 'claude-code' {
   interface PluginState {
     'plan-dispatch-view': {
       todos: Shaped<TodoView>
+      // リポジトリのGitHubのURL（https://github.com/<owner>/<repo>）。PRの番号をリンクにするために使う。GitHubでないか、読めなければ空。
+      github: Shaped<string>
       view: Shaped<View>
       // join で参加したタブで表示するチームID。空なら、このタブのセッションのIDで選ぶ。
       teamId: Shaped<string>
