@@ -98,6 +98,30 @@ Skillの内容は[SKILL.md](./SKILL.md)にある。
 
 リーダーは、タスクに切り分けるときに今は割り当てない作業を見つけたら、捨てずにToDoに足す。ワーカーの結果に範囲の外の残作業が書かれていたときは、ToDoに足すかを尋ねる。チームの作業が終わったときには、残っているToDoを示す。
 
+## Copilotをワーカーに加える
+
+VS CodeのChat欄のGitHub Copilotを、ワーカーに1つ加えられる。Copilotとリーダーは、`plan/.dispatch/copilot/`の受信箱と送信箱のファイルでやり取りする。
+
+- Chat欄で、ハーネスがCopilotのエージェントのセッションを使う
+- リーダー（Claude Code）とCopilotの両方のシェルから、`node`（Node.js 18以降）を実行できる必要がある
+- Copilotのワーカーは、リポジトリごとに同時に1つまで
+
+1. リーダーにするタブで、`/plan-dispatch --copilot plan/20261115_my-feature.md`を送る。Copilotはワーカーの数に含まれ、リーダーは残りの数だけ新しいタブを頼む。`--max-agents 1 --copilot`なら、タブを頼まずにCopilotだけで進める
+2. Chat欄で、Copilotのエージェントのセッションを開き、リーダーが示した1行の指示（`plan/.dispatch/copilot/worker.md`の絶対パスを含む）を送る。Copilotが参加を報告し、1つ目の割り当てを処理する
+3. Copilotは、1つのタスクを報告するとターンを終える。リーダーが2つ目以降の割り当てや`blocked`への答えを書くと、Copilotのタブで「続けて」と送るよう案内するので、そのとおりに送る
+4. Copilotのタブで権限の確認が出たら、そのタブで応える
+
+Copilotは、受信箱を待つために、待機のスクリプト（`wait_message.mjs`）を何回か実行する。承認の確認を減らすには、VS Codeのユーザーの設定の`chat.tools.terminal.autoApprove`に、このコマンドを足す。Copilotのセッションでは、ワークスペースの設定（`.vscode/settings.json`）に書いても使われない。
+
+```json
+"chat.tools.terminal.autoApprove": {
+  "/^node\\s[^;&|]*plan[\\\\/]\\.dispatch[\\\\/]copilot[\\\\/]wait_message\\.mjs\"?\\s/": true
+}
+```
+
+- コマンドの照合は、VS Codeのドキュメントでも、確実なものではないとされている。足すのは、待機のスクリプトの行だけにする
+- 進捗のペイン（mod）では、Copilotのワーカーは`copilot`の名前で、リーダーのタブだけに表示される。Copilotのタブへのジャンプはできない
+
 ## 注意
 
 - すべてのタブを、権限の確認を省かないモード（`bypassPermissions`以外）で動かす。省くモードのタブとの間では、メッセージが届かない
