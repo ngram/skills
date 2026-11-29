@@ -20,7 +20,9 @@
 //   - URL の前後（空白を除くと、URL の自動リンクの範囲が変わる）
 //   - 行頭の引用、箇条書き、番号、見出しの記号の後ろ
 //   - 表の区切り（|）と強調の記号（* _ ~）の隣（空白を除くと、Markdown の解釈が変わることがある）
-//   - HTML のコメントの区切り（<!-- と -->）の隣
+//   - HTML のコメント（<!-- から --> まで。複数行にまたがるものを含む）の中と、区切りの隣。コメントは表示されない注記や、
+//     機械が読む印（sync-skills.mjs が生成するブロックのマーカーなど）なので、コードブロックと同じく検査しない。
+//     インラインコードの中の <!-- は、コメントの始まりとして扱わない
 //
 // 空白が残っていれば、その箇所を示して終了コード1で終わる。--fix のときは、除いた後に残った箇所を示す。
 // 改行（LF か CRLF）と先頭の BOM は、読み込んだときのまま書き戻す。
@@ -41,9 +43,11 @@ const GAP = /[ \t]+/gu;
 const ASCII = /^[!-~]$/u;
 // 隣の空白を --fix で除く半角の文字。英数字と、インラインコードの端のバッククォート。
 const FIXABLE = /^[A-Za-z0-9`]$/u;
-// 隣の空白を変えない半角の記号と語。
+// 隣の空白を変えない半角の記号。
 const KEEP_NEXT_TO = new Set(["|", "*", "_", "~"]);
-const KEEP_NEXT_TO_WORDS = new Set(["<!--", "-->"]);
+// HTML のコメントの区切り。
+const COMMENT_OPEN = "<!--";
+const COMMENT_CLOSE = "-->";
 
 // East Asian Width が W（全角）または F（Fullwidth）の範囲。git-commit スキルの check_message.mjs と同じ表である。
 const WIDE_RANGES = [
@@ -107,34 +111,57 @@ function charBefore(s, i) {
   return String.fromCodePoint(cp);
 }
 
-// 1行の中の、全角文字と半角の語の間の空白を探す。
-function findGaps(line) {
+// 1行の中の HTML のコメントの範囲（区切りを含む、[始まり, 終わり) の列）を求める。inComment は、前の行から
+// コメントが続いているか。インラインコードの中身を伏せた行で探すので、インラインコードの中の <!-- は数えない。
+// 返す open は、この行の終わりでコメントが続いているか。
+function commentRanges(line, inComment) {
+  const masked = maskCode(line);
+  const ranges = [];
+  let pos = 0;
+  let open = inComment;
+  while (pos <= masked.length) {
+    const start = open ? pos : masked.indexOf(COMMENT_OPEN, pos);
+    if (start === -1) break;
+    const close = masked.indexOf(COMMENT_CLOSE, open ? start : start + COMMENT_OPEN.length);
+    if (close === -1) {
+      ranges.push([start, masked.length]);
+      return { ranges, open: true };
+    }
+    ranges.push([start, close + COMMENT_CLOSE.length]);
+    pos = close + COMMENT_CLOSE.length;
+    open = false;
+  }
+  return { ranges, open: false };
+}
+
+// 1行の中の、全角文字と半角の語の間の空白を探す。comments は、その行の HTML のコメントの範囲。
+// 空白の左右の隣の文字のどちらかがコメントの中（区切りを含む）なら、その空白は検査しない。
+function findGaps(line, comments = []) {
   const masked = maskCode(line);
   const start = masked.match(MARKER)[0].length;
   const urls = [...masked.matchAll(URL)].map((m) => [m.index, m.index + m[0].length]);
   const inUrl = (i) => urls.some(([s, e]) => s <= i && i < e);
+  const inComment = (i) => comments.some(([s, e]) => s <= i && i < e);
   const gaps = [];
   for (const m of masked.slice(start).matchAll(GAP)) {
     const i = start + m.index;
     const j = i + m[0].length;
     if (i === 0 || j >= masked.length) continue; // 行頭の字下げと行末の空白
+    if (inComment(i - 1) || inComment(j)) continue; // コメントの中と、区切りの隣
     const left = charBefore(masked, i);
     const right = String.fromCodePoint(masked.codePointAt(j));
     let half;
     let at;
-    let word;
     if (isJapanese(left) && ASCII.test(right)) {
       half = right;
       at = j;
-      word = masked.slice(j).match(/^[!-~]+/u)[0];
     } else if (ASCII.test(left) && isJapanese(right)) {
       half = left;
       at = i - 1;
-      word = masked.slice(0, i).match(/[!-~]+$/u)[0];
     } else {
       continue;
     }
-    if (KEEP_NEXT_TO.has(half) || KEEP_NEXT_TO_WORDS.has(word) || inUrl(at)) continue;
+    if (KEEP_NEXT_TO.has(half) || inUrl(at)) continue;
     gaps.push({ start: i, end: j, fixable: FIXABLE.test(half) });
   }
   return gaps;
@@ -156,13 +183,15 @@ function processText(text, fix) {
   let fixed = 0;
   let inFrontmatter = lines[0] === "---";
   let fence = null;
+  // 前の行から HTML のコメントが続いているか。コメントの中の行は、コードブロックの始まりとしても扱わない。
+  let inComment = false;
   for (let n = 0; n < lines.length; n++) {
     const line = lines[n];
     if (inFrontmatter) {
       if (n > 0 && (line === "---" || line === "...")) inFrontmatter = false;
       continue;
     }
-    const f = line.match(FENCE);
+    const f = inComment ? null : line.match(FENCE);
     if (fence) {
       if (f && f[1][0] === fence[0] && f[1].length >= fence.length) fence = null;
       continue;
@@ -171,8 +200,10 @@ function processText(text, fix) {
       fence = f[1];
       continue;
     }
+    const comments = commentRanges(line, inComment);
+    inComment = comments.open;
     let out = line;
-    const gaps = findGaps(line);
+    const gaps = findGaps(line, comments.ranges);
     for (const g of [...gaps].reverse()) {
       if (fix && g.fixable) {
         out = out.slice(0, g.start) + out.slice(g.end);

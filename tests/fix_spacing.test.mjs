@@ -51,9 +51,33 @@ test("URLの前後、表の区切り、強調の記号の隣の空白は変え�
   assert.equal(r.status, 0, r.stdout);
 });
 
-test("HTMLのコメントの区切りの隣の空白は変えず、コメントの中の英数字の前後は除く", () => {
-  const r = fix("<!-- ここから下は ngram/skills で足した節 -->\n");
-  assert.equal(r.after, "<!-- ここから下はngram/skillsで足した節 -->\n");
+test("1行のHTMLのコメントの中と区切りの隣の空白は、検査せず、--fix でも変えない", () => {
+  // sync-skills.mjs が生成するブロックのマーカーのような、機械が読むコメント。
+  const text = "<!-- ここから下は ngram/skills で足した節 -->\n<!-- skills:readme:begin（scripts/sync-skills.mjs が生成する） -->\n";
+  const r = fix(text);
+  assert.equal(r.after, text);
+  assert.equal(r.status, 0, r.stdout);
+  assert.equal(run(text).status, 0, "--fix を付けない検査で、コメントの中を指摘している");
+});
+
+test("複数行にまたがるHTMLのコメントの中は、検査せず、--fix でも変えない", () => {
+  const text = "<!--\n注記の 1 行目と API\n```\n日本 abc\n-->\nコメントの後の API の行\n";
+  const r = fix(text);
+  // コメントの中（中のコードブロックの区切りのような行を含む）は変えず、コメントの後の行は直す。
+  assert.equal(r.after, "<!--\n注記の 1 行目と API\n```\n日本 abc\n-->\nコメントの後のAPIの行\n");
+  assert.equal(r.status, 0, r.stdout);
+});
+
+test("HTMLのコメントの外の空白は、同じ行でも今までどおり除く", () => {
+  const r = fix("前の API の説明 <!-- 注記の abc --> 後の API の説明\n");
+  // コメントの区切りの隣の空白は、コメントの外でも変えない。
+  assert.equal(r.after, "前のAPIの説明 <!-- 注記の abc --> 後のAPIの説明\n");
+  assert.equal(r.status, 0, r.stdout);
+});
+
+test("インラインコードの中の <!-- は、コメントの始まりとして扱わない", () => {
+  const r = fix("記号の `<!--` は HTML のコメントの始まりで、次の API の行も直す。\n次の API の行\n");
+  assert.equal(r.after, "記号の`<!--`はHTMLのコメントの始まりで、次のAPIの行も直す。\n次のAPIの行\n");
   assert.equal(r.status, 0, r.stdout);
 });
 
