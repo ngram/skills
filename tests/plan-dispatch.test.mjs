@@ -333,6 +333,9 @@ test("Copilot は受信箱を30秒ずつ最大10回待ち、1回の依頼で1つ
   for (const code of ["0", "1", "2"]) assert.match(start, new RegExp(`^   - ${code}`, "mu"), `終了コード${code}の扱いが無い`);
   const kinds = section(copilotWorker, "メッセージの種類ごとの処理");
   assert.match(kinds, /`status`が`active`でなければ/u);
+  // リーダーは status を done にしてから stop を書くので、stop だけは status によらず処理する。
+  assert.match(kinds, /`stop`は、`status`によらず下のとおり処理する/u);
+  assert.match(kinds, /^- `stop`：チームの`status`によらず、`inbox\/done\/`に移し、利用者に「チームが終わった」と伝えて、ターンを終える/mu);
   assert.match(kinds, /1回の依頼で実行するタスクは1つ/u);
   assert.match(kinds, /報告（`done`か`blocked`）を送信箱に書いたあとに、`assign`を`inbox\/done\/`に移し、ターンを終える/u);
   assert.match(kinds, /報告を書いたあとに、`answer`を`inbox\/done\/`に移し、ターンを終える/u);
