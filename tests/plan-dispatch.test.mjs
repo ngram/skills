@@ -365,6 +365,15 @@ test("SKILL.md が --copilot と、Copilotのワーカーの準備、招待、�
   assert.match(copilot, /`session`を`copilot`、`ref`と`sessionId`を空/u);
   assert.match(copilot, /assets\/copilot-worker\.md/u);
   assert.match(copilot, /scripts\/wait_message\.mjs/u);
+  // 任意のフックのスクリプトも、準備でコピーを置く。設定は利用者が行い、リーダーの手順は変えない。
+  assert.match(copilot, /scripts\/stop_hook\.mjs/u);
+  assert.match(copilot, /`worker\.md`、`wait_message\.mjs`、`stop_hook\.mjs`のコピーを置く/u);
+  assert.match(copilot, /手順を変えずに「続けて」の案内を出す/u);
+  assert.match(section(copilotWorker, "始めるとき（1行の指示か「続けて」を受けたとき）"), /フックから「受信箱を処理してください」と頼まれて/u);
+  const readme = read(SKILL_DIR, "README.md");
+  assert.match(readme, /### 任意：「続けて」を送らずに次のタスクへ進める/u);
+  assert.match(readme, /"agentStop"/u);
+  assert.match(readme, /plan-dispatch-stop-hook\.mjs 900", "timeoutSec": 900/u);
   assert.match(copilot, /`plan\/\.dispatch\/copilot\/team\.json`があれば/u);
   assert.match(copilot, /上限900秒（15分）/u);
   assert.match(copilot, /待機は、いつも1つだけ動かす/u);

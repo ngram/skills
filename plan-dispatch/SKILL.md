@@ -334,6 +334,7 @@ Copilotのワーカーがいるときは、`leader`のメッセージを送ら�
 <ルート>/plan/.dispatch/copilot/
 ├── worker.md          ← Copilotの手順（assets/copilot-worker.mdのコピー）
 ├── wait_message.mjs   ← 待機のスクリプト（scripts/wait_message.mjsのコピー）
+├── stop_hook.mjs      ← 任意のフックのスクリプト（scripts/stop_hook.mjsのコピー）
 ├── inbox/             ← リーダーからCopilotへ（invite、assign、answer、stop）
 │   └── done/
 └── outbox/            ← Copilotからリーダーへ（join、done、blocked）
@@ -345,17 +346,18 @@ Copilotのワーカーがいるときは、`leader`のメッセージを送ら�
 - Copilotのワーカーは、`team.json`の`workers[]`に、`id`をこのチームの続きの番号（`WA03`など）、`session`を`copilot`、`ref`と`sessionId`を空にして書く。`lastRequest`は、Claude Codeのワーカーと同じく書く
 - Copilotのワーカーは、ルートごとに同時に1つまでとする
 - 待機のスクリプトは、`node <ルート>/plan/.dispatch/copilot/wait_message.mjs <待つディレクトリ> <上限の秒数>`で実行する。待つディレクトリに`.md`のファイルが届いたら（既にあれば待たずに）、名前の順で最も古いファイルのパスを出力して終了コード0で終わる。上限までに届かなければ終了コード2で、ディレクトリが無いとき（待っている途中で消されたときを含む）と、引数が誤っているときは終了コード1で終わる
+- 任意のフックのスクリプト（`stop_hook.mjs`）は、利用者が自分でCopilotの`agentStop`のフック（ユーザーの`~/.copilot/hooks/`）に設定したときだけ使われる。設定の仕方は、READMEの「Copilotをワーカーに加える」にある。設定されていると、Copilotがターンを終えたあと、フックが受信箱を待ち、メッセージが届けばCopilotにターンを続けさせる。リーダーは、設定されているかを知らないので、手順を変えずに「続けて」の案内を出す
 
 リーダーは、次の順に行う。
 
-1. 準備：`plan/.dispatch/copilot/team.json`があれば、チームID`copilot`のチームが、この決まりより前に作られている。そのチームの状態によらず、何も書かずに`--copilot`をやめ、そのチームを終えてからディレクトリを別の名前に移すよう利用者に頼む。上書きすると、そのチームの`worker.md`とタスクのファイルが壊れるため。ほかの進行中のチームが、`session`が`copilot`のワーカーを使っていれば、`--copilot`を断る。どちらでもなければ、`inbox/`、`outbox/`と、それぞれの`done/`を作り、`worker.md`と`wait_message.mjs`のコピーを置く。`inbox/`と`outbox/`に残っている前のチームのメッセージは、それぞれの`done/`に移す
+1. 準備：`plan/.dispatch/copilot/team.json`があれば、チームID`copilot`のチームが、この決まりより前に作られている。そのチームの状態によらず、何も書かずに`--copilot`をやめ、そのチームを終えてからディレクトリを別の名前に移すよう利用者に頼む。上書きすると、そのチームの`worker.md`とタスクのファイルが壊れるため。ほかの進行中のチームが、`session`が`copilot`のワーカーを使っていれば、`--copilot`を断る。どちらでもなければ、`inbox/`、`outbox/`と、それぞれの`done/`を作り、`worker.md`、`wait_message.mjs`、`stop_hook.mjs`のコピーを置く。`inbox/`と`outbox/`に残っている前のチームのメッセージは、それぞれの`done/`に移す
 2. 招待：`team.json`にCopilotのワーカー（`status`は`invited`、`lastRequest`は`invite`で`answered`は`false`）を書き、受信箱に`invite`（対象はワーカーID、2行目は`worker.md`の絶対パス）を書く。利用者に、Chat欄でCopilotのエージェントのセッションを開き、次の1行の指示を送るよう案内する。送ったあとは、利用者が何も送らなくても、Copilotが参加の報告を書き、割り当てを待つ
    ```text
    <ルート>/plan/.dispatch/copilot/worker.md を読み、その手順に従って、plan-dispatchのチーム<チームID>のワーカー<ワーカーID>として受信箱を処理してください。
    ```
 3. 待機：送信箱の待機（`wait_message.mjs`で`outbox/`を、上限900秒（15分）で待つ）を、バックグラウンドのコマンドとして実行する。バックグラウンドのコマンドが終わると、リーダーのセッションが呼び出される。待機は、いつも1つだけ動かす。受信箱に書いたあとと、`lastRequest.answered`が`false`のまま報告を処理し終えたあとに、動いている待機が無ければ始める
 4. 報告の処理：待機が終了コード0で終わったら、出力されたファイルを`outbox/done/`に移してから読む。1行目のチームIDが自分のチームでない報告と、Copilotの`lastRequest`に対応しない報告（`invite`への`join`、`assign`か`answer`のタスクへの`done`か`blocked`のどれでもないもの。終わったタスクの報告の重複など）は、処理せずに3に戻る。対応する報告は、Claude Codeのワーカーのメッセージと同じく、リーダーの手順の10〜12で処理する。ただし、`assign`と`answer`は、`SendMessage`の代わりに受信箱に書き、`notify_when_idle`は使わない
-5. 2つ目以降の割り当てと`answer`：Copilotは、`done`か`blocked`を書くとターンを終える。そのため、`assign`か`answer`を受信箱に書いたら、Copilotのタブで「続けて」と送るよう利用者に頼む
+5. 2つ目以降の割り当てと`answer`：Copilotは、`done`か`blocked`を書くとターンを終える。そのため、`assign`か`answer`を受信箱に書いたら、Copilotのタブで「続けて」と送るよう利用者に頼む。案内には、Copilotが既に動き出していれば（任意のフックを設定しているとき）、送らなくてよいことを添える
 6. 止まったとき：待機が終了コード2で終わり、`lastRequest.answered`が`false`なら、Copilotのタブを見るよう利用者に頼み、待機をやり直す。上限を過ぎてもCopilotがタスクを実行中のことがあるので、案内には、Copilotが動いていれば何も送らなくてよいこと、止まっていれば「続けて」と送ることを書く。`outbox/`に、上限の時間より古い`.tmp`のファイル（Copilotの書きかけ）があれば、あわせて示す。終了コード1で終わったら、`plan/.dispatch/copilot/`が消されたことを利用者に示し、準備をやり直すかを尋ねる
 7. 終了：チームを終えるとき（リーダーの手順の14と15）は、受信箱に`stop`（対象は`all`）を書く。Copilotはターンを終えているので、`stop`は、次に「続けて」と送られたときに読まれる。利用者には、Copilotのタブに「続けて」と送るか、そのセッションを閉じてよいことを伝える
 
