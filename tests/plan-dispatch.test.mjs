@@ -300,6 +300,30 @@ test("リーダーが実装状況を書く時点と判断を「実装状況の�
   assert.match(section(skill, "進行中のチームへのタスクの追加"), /「実装状況の記録」の1/u);
 });
 
+test("すべてのタスクが終わってもチームを閉じず、利用者に頼まれたときだけ閉じる", () => {
+  const steps = section(skill, "リーダーの手順");
+  const step14 = steps.split("\n").find((l) => l.startsWith("14. "));
+  // 14では、status を active のままにし、stop を送らず、閉じ方と中止の仕方を添える。
+  assert.match(step14, /チームは閉じない。`team\.json`の`status`は`active`のままにし、ワーカーに`stop`を送らず、`idle`のまま残す/u);
+  assert.doesNotMatch(step14, /`status`を`done`にし/u, "14でチームを閉じている");
+  assert.match(step14, /「チームを閉じて」のように頼むこと（17）/u);
+  assert.match(step14, /`<呼ばれた名前> stop`を入力すること（15）/u);
+  // 17では、利用者に頼まれたら、残っているタスクを示して確かめてから閉じる。Copilotには受信箱に stop を書く。
+  const step17 = steps.split("\n").find((l) => l.startsWith("17. "));
+  assert.ok(step17, "リーダーの手順に、チームを閉じる17が無い");
+  assert.match(step17, /「チームを閉じて」「チームを終えて」のように頼まれたら/u);
+  assert.match(step17, /それを示して閉じてよいかを確かめる/u);
+  assert.match(step17, /`status`を`done`にし、各ワーカーに`stop`を送る（Copilotのワーカーには、受信箱に`stop`を書く/u);
+  // 閉じずに残す理由と、残したチームのせいで起きる3つのこと。
+  assert.match(steps, /閉じない既定にしている/u);
+  for (const s of ["ほかのチームに招待できない", "ほかのチームで`--copilot`を使えない", "`active`のまま残り続ける"]) assert.ok(steps.includes(s), `「${s}」の説明が無い`);
+  assert.match(section(skill, "Copilotのワーカー"), /チームを閉じるときと中止するとき（リーダーの手順の17と15）/u);
+  // READMEの使い方に、チームが残ることと閉じ方を書く。
+  const readme = read(SKILL_DIR, "README.md");
+  assert.match(readme, /チームは閉じずに残る/u);
+  assert.match(readme, /「チームを閉じて」と頼む/u);
+});
+
 test("ToDoも問題と対応方針を持ち、概要を残し、タスクにするときに写す", () => {
   const todo = section(skill, "ToDoの管理");
   for (const key of ["problem", "approach"]) assert.match(todo, new RegExp(`- \`${key}\`：`, "u"), `SKILL.md に todos[].${key} の説明が無い`);
