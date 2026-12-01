@@ -71,7 +71,7 @@ license: MIT
 - `sessionsAtStart`：チームを作った時点の`ListAgents`のセッション名の一覧
 - `baselineStatus`：チームを作った時点の`git status --porcelain`の行（gitのリポジトリでなければ空）
 - `teamLetter`：チームの文字（`A`など）
-- `workers[]`：`id`（`WA01`…）、`session`（セッション名）、`ref`（セッションの参照）、`sessionId`（セッションのID。`join`のメッセージの2行目から取る。無ければ空）、`status`（`invited`、`working`、`idle`、`gone`）、`task`（担当中のタスクID）、`lastRequest`（最後の依頼。`kind`、`task`、`answered`）
+- `workers[]`：`id`（`WA01`…）、`session`（セッション名）、`ref`（セッションの参照）、`sessionId`（セッションのID。`join`のメッセージの2行目から取る。無ければ空）、`status`（`invited`、`working`、`idle`、`gone`）、`task`（担当中のタスクID）、`lastRequest`（最後の依頼。`kind`、`task`、`answered`）、`copilotSession`（Copilotのワーカーだけ。CopilotのセッションのID。「Copilotのワーカー」の状態のスクリプトが見つけたもの。Claude Codeのワーカーには書かない）
 - `tasks[]`：`id`（`T01`…）、`title`（18文字以内。リーダーの手順の3）、`status`（`pending`、`assigned`、`done`、`blocked`）、`worker`、`dependsOn`、`note`（担当のワーカーの最後の報告（`done`か`blocked`）の2行目の一言。まだ報告が無ければ書かない。進捗のペインが、対応方針の後ろに表示する。ペインの方針の行（`方針: <approach> → <note>`）の、ラベルを除いた中身（`approach`、` → `、`note`）を38文字以内に収める。超えるときは、リーダーが一言を縮めて書く）。次の6つは、進捗のペインがタスクの問題、対応方針、実装状況を表示し、終わったタスクをDoneの節に移すための値で、書き方は「実装状況の記録」にある
   - `problem`：問題。そのタスクが解決する、今の状態と困ること。1行で、38文字以内（進捗のペインの1行に収めるため）
   - `approach`：対応方針。そのタスクで何をどう変えるか。1行で、30文字以内（ペインで後ろに`note`を添えるので、問題より短くする）
@@ -342,6 +342,7 @@ Copilotのワーカーがいるときは、`leader`のメッセージを送ら�
 ├── worker.md          ← Copilotの手順（assets/copilot-worker.mdのコピー）
 ├── wait_message.mjs   ← 待機のスクリプト（scripts/wait_message.mjsのコピー）
 ├── stop_hook.mjs      ← 任意のフックのスクリプト（scripts/stop_hook.mjsのコピー）
+├── copilot_status.mjs ← 状態のスクリプト（scripts/copilot_status.mjsのコピー）
 ├── inbox/             ← リーダーからCopilotへ（invite、assign、answer、stop）
 │   └── done/
 └── outbox/            ← Copilotからリーダーへ（join、done、blocked）
@@ -352,21 +353,53 @@ Copilotのワーカーがいるときは、`leader`のメッセージを送ら�
 - 種類は、「メッセージの形式」の表のうち、`decline`と`leader`を除いたものを使う。Copilotの報告の3行目の「返信」は、どの依頼への報告かを示す
 - Copilotのワーカーは、`team.json`の`workers[]`に、`id`をこのチームの続きの番号（`WA03`など）、`session`を`copilot`、`ref`と`sessionId`を空にして書く。`lastRequest`は、Claude Codeのワーカーと同じく書く
 - Copilotのワーカーは、ルートごとに同時に1つまでとする
-- 待機のスクリプトは、`node <ルート>/plan/.dispatch/copilot/wait_message.mjs <待つディレクトリ> <上限の秒数>`で実行する。待つディレクトリに`.md`のファイルが届いたら（既にあれば待たずに）、名前の順で最も古いファイルのパスを出力して終了コード0で終わる。上限までに届かなければ終了コード2で、ディレクトリが無いとき（待っている途中で消されたときを含む）と、引数が誤っているときは終了コード1で終わる
+- 待機のスクリプトは、`node <ルート>/plan/.dispatch/copilot/wait_message.mjs <待つディレクトリ> <上限の秒数> [--mark]`で実行する。待つディレクトリに`.md`のファイルが届いたら（既にあれば待たずに）、名前の順で最も古いファイルのパスを出力して終了コード0で終わる。上限までに届かなければ終了コード2で、ディレクトリが無いとき（待っている途中で消されたときを含む）と、引数が誤っているときは終了コード1で終わる。`--mark`を付けると、待っている間だけ、待つディレクトリに印のファイル`.waiting.json`を置く。リーダーは、送信箱を待つときに`--mark`を付ける。VS Codeの再起動などで待機が止まったことを、状態のスクリプトで見分けるためである
+- 状態のスクリプトは、`node <ルート>/plan/.dispatch/copilot/copilot_status.mjs <ルート> <チームID> <ワーカーID> [--session <copilotSession>]`で実行する。送信箱の待機の状態（`wait`：`running`か`stopped`）と、Copilotのセッションの状態（`session`：`running`、`shutdown`、`missing`、`unknown`）を、1行のJSONで出力する。ほかに、`copilotSession`（セッションのID）、`name`（セッションの名前）、`sessions`（見つかったセッションの数）を出力する。セッションの状態は、Copilotの実行環境が保存するセッションの記録（`~/.copilot/session-state/`）から読む。記録の形式は公開されていない内部の形式なので、形式が変わると`unknown`になる。使い方は「Copilotのセッションが切れたとき」にある
 - 任意のフックのスクリプト（`stop_hook.mjs`）は、利用者が自分でCopilotの`agentStop`のフック（ユーザーの`~/.copilot/hooks/`）に設定したときだけ使われる。設定の仕方は、READMEの「Copilotをワーカーに加える」にある。設定されていると、Copilotがターンを終えたあと、フックが受信箱を待ち、メッセージが届けばCopilotにターンを続けさせる。リーダーは、設定されているかを知らないので、手順を変えずに「続けて」の案内を出す
 
 リーダーは、次の順に行う。
 
-1. 準備：`plan/.dispatch/copilot/team.json`があれば、チームID`copilot`のチームが、この決まりより前に作られている。そのチームの状態によらず、何も書かずに`--copilot`をやめ、そのチームを終えてからディレクトリを別の名前に移すよう利用者に頼む。上書きすると、そのチームの`worker.md`とタスクのファイルが壊れるため。ほかの進行中のチームが、`session`が`copilot`のワーカーを使っていれば、`--copilot`を断る。どちらでもなければ、`inbox/`、`outbox/`と、それぞれの`done/`を作り、`worker.md`、`wait_message.mjs`、`stop_hook.mjs`のコピーを置く。`inbox/`と`outbox/`に残っている前のチームのメッセージは、それぞれの`done/`に移す
+1. 準備：`plan/.dispatch/copilot/team.json`があれば、チームID`copilot`のチームが、この決まりより前に作られている。そのチームの状態によらず、何も書かずに`--copilot`をやめ、そのチームを終えてからディレクトリを別の名前に移すよう利用者に頼む。上書きすると、そのチームの`worker.md`とタスクのファイルが壊れるため。ほかの進行中のチームが、`session`が`copilot`のワーカーを使っていれば、`--copilot`を断る。どちらでもなければ、`inbox/`、`outbox/`と、それぞれの`done/`を作り、`worker.md`、`wait_message.mjs`、`stop_hook.mjs`、`copilot_status.mjs`のコピーを置く。`inbox/`と`outbox/`に残っている前のチームのメッセージは、それぞれの`done/`に移す
 2. 招待：`team.json`にCopilotのワーカー（`status`は`invited`、`lastRequest`は`invite`で`answered`は`false`）を書き、受信箱に`invite`（対象はワーカーID、2行目は`worker.md`の絶対パス）を書く。利用者に、Chat欄でCopilotのエージェントのセッションを開き、次の1行の指示を送るよう案内する。送ったあとは、利用者が何も送らなくても、Copilotが参加の報告を書き、割り当てを待つ
    ```text
    <ルート>/plan/.dispatch/copilot/worker.md を読み、その手順に従って、plan-dispatchのチーム<チームID>のワーカー<ワーカーID>として受信箱を処理してください。
    ```
-3. 待機：送信箱の待機（`wait_message.mjs`で`outbox/`を、上限900秒（15分）で待つ）を、バックグラウンドのコマンドとして実行する。バックグラウンドのコマンドが終わると、リーダーのセッションが呼び出される。待機は、いつも1つだけ動かす。受信箱に書いたあとと、`lastRequest.answered`が`false`のまま報告を処理し終えたあとに、動いている待機が無ければ始める
-4. 報告の処理：待機が終了コード0で終わったら、出力されたファイルを`outbox/done/`に移してから読む。1行目のチームIDが自分のチームでない報告と、Copilotの`lastRequest`に対応しない報告（`invite`への`join`、`assign`か`answer`のタスクへの`done`か`blocked`のどれでもないもの。終わったタスクの報告の重複など）は、処理せずに3に戻る。対応する報告は、Claude Codeのワーカーのメッセージと同じく、リーダーの手順の10〜12で処理する。ただし、`assign`と`answer`は、`SendMessage`の代わりに受信箱に書き、`notify_when_idle`は使わない
+3. 待機：送信箱の待機（`wait_message.mjs`で`outbox/`を、上限900秒（15分）で、`--mark`を付けて待つ）を、バックグラウンドのコマンドとして実行する。バックグラウンドのコマンドが終わると、リーダーのセッションが呼び出される。待機は、いつも1つだけ動かす。受信箱に書いたあとと、`lastRequest.answered`が`false`のまま報告を処理し終えたあとに、動いている待機が無ければ始める
+4. 報告の処理：待機が終了コード0で終わったら、出力されたファイルを`outbox/done/`に移してから読む。1行目のチームIDが自分のチームでない報告と、Copilotの`lastRequest`に対応しない報告（`invite`への`join`、`assign`か`answer`のタスクへの`done`か`blocked`のどれでもないもの。終わったタスクの報告の重複など）は、処理せずに3に戻る。対応する報告は、Claude Codeのワーカーのメッセージと同じく、リーダーの手順の10〜12で処理する。ただし、`assign`と`answer`は、`SendMessage`の代わりに受信箱に書き、`notify_when_idle`は使わない。`join`を処理したときは、状態のスクリプトを`--session`無しで実行し、見つかった`copilotSession`をワーカーに書く
 5. 2つ目以降の割り当てと`answer`：Copilotは、`done`か`blocked`を書くとターンを終える。そのため、`assign`か`answer`を受信箱に書いたら、Copilotのタブで「続けて」と送るよう利用者に頼む。案内には、Copilotが既に動き出していれば（任意のフックを設定しているとき）、送らなくてよいことを添える
 6. 止まったとき：待機が終了コード2で終わり、`lastRequest.answered`が`false`なら、Copilotのタブを見るよう利用者に頼み、待機をやり直す。上限を過ぎてもCopilotがタスクを実行中のことがあるので、案内には、Copilotが動いていれば何も送らなくてよいこと、止まっていれば「続けて」と送ることを書く。`outbox/`に、上限の時間より古い`.tmp`のファイル（Copilotの書きかけ）があれば、あわせて示す。終了コード1で終わったら、`plan/.dispatch/copilot/`が消されたことを利用者に示し、準備をやり直すかを尋ねる
 7. 終了：チームを閉じるときと中止するとき（リーダーの手順の17と15）は、受信箱に`stop`（対象は`all`）を書く。Copilotはターンを終えているので、`stop`は、次に「続けて」と送られたときに読まれる。利用者には、Copilotのタブに「続けて」と送るか、そのセッションを閉じてよいことを伝える
+
+### Copilotのセッションが切れたとき
+
+VS Codeを再起動すると、Copilotのセッションは終わり、リーダーの送信箱の待機（バックグラウンドのコマンド）も止まる。利用者がChat欄のセッションを閉じたり消したりしても、Copilotのセッションは切れる。どちらでも、`team.json`ではCopilotのワーカーが動けるように見えるので、リーダーは、次の時機に状態のスクリプトを実行して確かめる。`copilotSession`が書かれていれば、`--session`に渡す。リーダーは自分から動けないので、切れたことに気付くのは、次のどれかでリーダーが動いたときになる。
+
+- リーダーの手順の10〜13の冒頭（Claude Codeのワーカーの`ListAgents`の確かめと同じ時機）
+- `/plan-dispatch`で続きから進めるとき（リーダーの手順の2）と、「状況を確かめて」と頼まれたとき
+- `assign`か`answer`を受信箱に書く前と、待機が上限で終わったとき（上の6）
+
+`wait`が`stopped`で、Copilotの`lastRequest.answered`が`false`なら、送信箱の待機を始め直す（上の3）。報告が既に届いていれば、待機はすぐに終わってそれを渡す。`session`の値で、次の場面を見分ける。
+
+| 場面 | 見分け方 | リーダーの対処 |
+| --- | --- | --- |
+| 動いている | `session`が`running` | 今のとおり。ターンを終えて止まっているセッションも、これに当たる |
+| 開き直せる | `session`が`shutdown` | ワーカーの`status`を`gone`にし、開き直すよう案内する |
+| 開き直せない | `session`が`missing`か、開き直す案内のあとに利用者が「一覧に無い」「開けない」と答えた | 同じワーカーIDで招待し直す |
+
+- 開き直す案内：Chat欄のセッションの一覧で、名前が「`…/plan/.dispatch/copilot/worker.md を読み`」で始まり、チームIDとワーカーIDの入ったセッション（状態のスクリプトの`name`）を開き、「続けて」と送るよう利用者に頼む。開き直したセッションは、同じセッションのIDのまま、前のやり取りを覚えて受信箱の処理を続ける。一覧に無いか開けなければ、そう答えるよう添える。担当中のタスクは戻さない。受信箱に残った`assign`と`answer`は、開き直したセッションが処理する
+- `gone`からの戻し方：`gone`のCopilotのワーカーから報告が届くか、`session`が`running`に戻ったら、`status`を戻す（担当中のタスクがあれば`working`、無ければ`idle`）。進捗のペインは、`gone`のCopilotのワーカーに「要再接続」と表示する
+- `unknown`のとき：セッションの記録が読めないか、形式が分からない。今のとおり、Copilotのタブを見るよう利用者に頼み、開き直して動けば「動いている」、開けなければ「開き直せない」として扱う。待機の確かめと始め直しは、`session`の値によらず行う
+- `sessions`が2以上のとき：同じチームとワーカーIDのセッションが複数ある。最も新しいものを使い、2つのセッションが同じ受信箱を処理するおそれがあることを利用者に示す
+
+開き直せないときは、同じワーカーIDで、次の順に招待し直す。新しいセッションは、前のセッションの会話を覚えていないが、`worker.md`の「始めるとき」から受信箱の処理を続けられる。
+
+1. 送信箱に報告が届いていれば、先に処理する（上の4）。処理済みの`assign`は、あとで書き直さない
+2. 受信箱に残った`assign`と`answer`（前のセッションが処理していないもの）を、`inbox/done/`に移す。新しいセッションは名前の順に処理するので、残したまま`invite`を書くと、参加より先に割り当てを処理するためである
+3. `team.json`のそのワーカーを、`status`を`invited`、`lastRequest`を`invite`（`answered`は`false`）にし、`copilotSession`を空にする。担当中のタスクは`assigned`のまま残す
+4. 受信箱に`invite`（対象は同じワーカーID）を書き、新しいセッションに1行の指示（上の2）を送るよう利用者に案内する。待機が止まっていれば始め直す
+5. `join`を受けたら、状態のスクリプトを`--session`無しで実行して`copilotSession`を書き、2で移したメッセージと同じ中身の`assign`か`answer`を、新しい名前（今の日時）で受信箱に書き直す。前のセッションがタスクの途中まで作業していたときは、書き直す`assign`の2行目のあとに、「前のセッションが途中まで作業した。結果の節とファイルの今の状態を確かめてから続けること」と添える
+
+招待し直したあとに、利用者が前のセッションも開き直すと、2つのセッションが同じ受信箱を処理するおそれがある。前のセッションからの報告（3行目の「返信」が、2で移したメッセージか、招待し直す前の依頼を指すもの）は、処理せずに`outbox/done/`に移し、前のセッションを閉じるよう利用者に頼む。利用者が案内を待たずに新しいセッションで1行の指示を送り、そのセッションが受信箱に残った`assign`を先に処理したときは、その報告を処理して`copilotSession`を書き直す（2〜4を省いた形）。あとから`join`が届けば、参加し直しとして受け付ける。
 
 ## 守る決まり
 

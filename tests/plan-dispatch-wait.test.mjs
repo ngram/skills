@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -89,6 +89,49 @@ test("引数が足りないか、上限が数でなければ、使い方を示�
   for (const args of [[], [box()], [box(), "ten"]]) {
     const r = run(...args);
     assert.equal(r.status, 1);
-    assert.match(r.stderr, /使い方: node wait_message\.mjs/u);
+    assert.match(r.stderr, /使い方: node wait_message\.mjs .* \[--mark\]/u);
   }
+});
+
+test("--mark を付けると、待っている間だけ印 .waiting.json を置き、届いたら消す。印はメッセージとして数えない", async () => {
+  const dir = box();
+  const mark = join(dir, ".waiting.json");
+  const { done } = start(dir, "20", "--mark");
+  await sleep(1000);
+  const record = JSON.parse(readFileSync(mark, "utf8"));
+  assert.equal(typeof record.pid, "number");
+  assert.equal(record.limitSeconds, 20);
+  assert.ok(!Number.isNaN(Date.parse(record.startedAt)) && !Number.isNaN(Date.parse(record.heartbeatAt)));
+  writeFileSync(join(dir, "20261129T010203000Z-done-T01.md"), "plan-dispatch t done T01\n");
+  const r = await done;
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), join(dir, "20261129T010203000Z-done-T01.md"));
+  assert.ok(!existsSync(mark), "終わったのに印が残っている");
+});
+
+test("--mark の印は、上限で終わったときと、ディレクトリが消されたときにも残さない", async () => {
+  const dir = box();
+  const r = run(dir, "1", "--mark");
+  assert.equal(r.status, 2);
+  assert.ok(!existsSync(join(dir, ".waiting.json")));
+  const gone = box();
+  const { done } = start(gone, "20", "--mark");
+  await sleep(1000);
+  rmSync(gone, { recursive: true, force: true });
+  assert.equal((await done).status, 1);
+});
+
+test("--mark の印は、ほかの待機が書き直していれば消さない。--mark が無ければ印を置かない", async () => {
+  const dir = box();
+  const { done } = start(dir, "3", "--mark");
+  await sleep(1000);
+  const other = { pid: 999999, startedAt: new Date().toISOString(), heartbeatAt: new Date().toISOString(), limitSeconds: 900 };
+  writeFileSync(join(dir, ".waiting.json"), JSON.stringify(other));
+  assert.equal((await done).status, 2);
+  assert.equal(JSON.parse(readFileSync(join(dir, ".waiting.json"), "utf8")).pid, 999999, "ほかの待機の印を消した");
+  const plain = box();
+  const p = start(plain, "3");
+  await sleep(1000);
+  assert.ok(!existsSync(join(plain, ".waiting.json")), "--mark が無いのに印を置いた");
+  await p.done;
 });

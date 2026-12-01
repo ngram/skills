@@ -391,7 +391,7 @@ test("SKILL.md が --copilot と、Copilotのワーカーの準備、招待、�
   assert.match(copilot, /scripts\/wait_message\.mjs/u);
   // 任意のフックのスクリプトも、準備でコピーを置く。設定は利用者が行い、リーダーの手順は変えない。
   assert.match(copilot, /scripts\/stop_hook\.mjs/u);
-  assert.match(copilot, /`worker\.md`、`wait_message\.mjs`、`stop_hook\.mjs`のコピーを置く/u);
+  assert.match(copilot, /`worker\.md`、`wait_message\.mjs`、`stop_hook\.mjs`、`copilot_status\.mjs`のコピーを置く/u);
   assert.match(copilot, /手順を変えずに「続けて」の案内を出す/u);
   assert.match(section(copilotWorker, "始めるとき（1行の指示か「続けて」を受けたとき）"), /フックから「受信箱を処理してください」と頼まれて/u);
   const readme = read(SKILL_DIR, "README.md");
@@ -410,6 +410,38 @@ test("SKILL.md が --copilot と、Copilotのワーカーの準備、招待、�
   assert.match(section(skill, "リーダーの手順"), /Copilotのワーカー（`session`が`copilot`）は`ListAgents`に出ないので、この確かめから除く/u);
   assert.match(section(skill, "リーダーの手順"), /開いてもらうタブの数は、ワーカーの数から1を引いた数/u);
   assert.match(section(skill, "参加の受け付け"), /Copilotのワーカーは、`ref`と`sessionId`を空のままにする/u);
+});
+
+test("Copilot のセッションが切れたとき、状態のスクリプトで確かめ、待機を始め直し、場面ごとに対処する", () => {
+  assert.match(section(skill, "チームのファイル"), /`copilotSession`（Copilotのワーカーだけ。CopilotのセッションのID/u);
+  const copilot = section(skill, "Copilotのワーカー");
+  assert.match(copilot, /scripts\/copilot_status\.mjs/u);
+  // リーダーは、送信箱の待機に --mark を付け、状態のスクリプトが待機の停止を見分けられるようにする。
+  assert.match(copilot, /wait_message\.mjs <待つディレクトリ> <上限の秒数> \[--mark\]/u);
+  assert.match(copilot, /上限900秒（15分）で、`--mark`を付けて待つ/u);
+  assert.match(copilot, /copilot_status\.mjs <ルート> <チームID> <ワーカーID> \[--session <copilotSession>\]/u);
+  assert.match(copilot, /`join`を処理したときは、状態のスクリプトを`--session`無しで実行し、見つかった`copilotSession`をワーカーに書く/u);
+  const lost = section(skill, "Copilotのセッションが切れたとき");
+  // 確かめる時機。
+  for (const when of [/リーダーの手順の10〜13の冒頭/u, /`\/plan-dispatch`で続きから進めるとき/u, /「状況を確かめて」と頼まれたとき/u, /`assign`か`answer`を受信箱に書く前/u]) {
+    assert.match(lost, when);
+  }
+  assert.match(lost, /`wait`が`stopped`で、Copilotの`lastRequest\.answered`が`false`なら、送信箱の待機を始め直す/u);
+  // 3つの場面と、unknown の扱い。
+  assert.match(lost, /\| 動いている \| `session`が`running` \|/u);
+  assert.match(lost, /\| 開き直せる \| `session`が`shutdown` \| ワーカーの`status`を`gone`にし/u);
+  assert.match(lost, /\| 開き直せない \| `session`が`missing`か/u);
+  assert.match(lost, /`unknown`のとき：/u);
+  assert.match(lost, /進捗のペインは、`gone`のCopilotのワーカーに「要再接続」と表示する/u);
+  // 招待し直すときは、残った assign と answer を移してから invite を書き、join のあとに書き直す。
+  const reinvite = lost.slice(lost.indexOf("開き直せないときは、同じワーカーIDで"));
+  const order = ["送信箱に報告が届いていれば、先に処理する", "`inbox/done/`に移す", "`copilotSession`を空にする", "受信箱に`invite`（対象は同じワーカーID）", "新しい名前（今の日時）で受信箱に書き直す"];
+  const at = order.map((s) => reinvite.indexOf(s));
+  assert.ok(at.every((i) => i >= 0), `招待し直しの手順に無いものがある: ${order.filter((_, i) => at[i] < 0).join("、")}`);
+  assert.deepEqual([...at].sort((a, b) => a - b), at, "招待し直しの手順の順序が違う");
+  const readme = read(SKILL_DIR, "README.md");
+  assert.match(readme, /### Copilotのセッションが切れたとき/u);
+  assert.match(readme, /「要再接続」/u);
 });
 
 test("チームIDが copilot になるときは、受信箱と送信箱のディレクトリと重ならないよう copilot-2 にする", () => {
