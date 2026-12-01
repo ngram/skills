@@ -22,6 +22,16 @@ const WORKER_NAME_MAX = 8
 // Copilotのワーカーの team.json の session の値と、ペインに表示する名前。
 const COPILOT_SESSION = 'copilot'
 const COPILOT_NAME = 'Copilot'
+// セッションが切れたCopilotのワーカー（session が copilot で status が gone）の、Workerの表の2行目の語。
+// Copilotは、利用者がChat欄でセッションを開き直すか、新しいセッションに1行の指示を送るまで動かないので、空いているワーカーと見分ける。
+const COPILOT_GONE_LABEL = '要再接続'
+// Workerの表の2行目（担当中のタスク）。切れたCopilotのワーカーには「要再接続」を、担当中のタスクがあれば「要再接続（T44）」の形で書く。
+// 状態を先に、タスクを括弧の中に書く。「T44：要再接続」の形では、再接続というタスクがあるように読めるため。
+// Claude Codeのワーカーは、gone でも今までどおり担当中のタスクか「-」にする（タブを閉じたワーカーで、参加し直しを待つだけのため）。
+const workerTaskCell = (w: Worker): string => {
+  if (w.session === COPILOT_SESSION && w.status === 'gone') return w.task ? `${COPILOT_GONE_LABEL}（${w.task}）` : COPILOT_GONE_LABEL
+  return w.task ?? '-'
+}
 const width = (c: string) => ((c.codePointAt(0) ?? 0) > 0xff ? 2 : 1)
 function shorten(s: string, max = NAME_MAX): string {
   if ([...s].reduce((n, c) => n + width(c), 0) <= max) return s
@@ -852,7 +862,7 @@ export const register: Register = (on, options) => {
         const name = escapeMarkdown(workerName(w))
         return `${DOT_EMOJI[workerDot(w, team.tasks)]} ${canJump(w.sessionId) ? `[${name}](${jumpHref(w.sessionId)})` : name}`
       })
-      const tasks = team.workers.map(w => escapeMarkdown(w.task ?? '-'))
+      const tasks = team.workers.map(w => escapeMarkdown(workerTaskCell(w)))
       // どの列も中央そろえにし、セルの中身の前後に改行なしの空白（U+00A0）を置いて、左右に余白を作る。ふつうの空白は、Markdownで消えるため。
       const pad = (cell: string) => `${CELL_PAD}${cell}${CELL_PAD}`
       const row = (cells: string[]) => `| ${cells.map(pad).join(' | ')} |`

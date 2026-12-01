@@ -736,6 +736,45 @@ test('Copilotのワーカー（session が copilot）は、Workerの表とTask�
   await ui.unmount()
 })
 
+// Workerの表の2行目（担当中のタスクの行）。
+const taskRow = (table: string) => table.split('\n')[2] ?? ''
+
+test('セッションが切れたCopilotのワーカー（gone）は、Workerの表の2行目に「要再接続」と描き、Claude Codeの gone は今までどおり', async ($, on) => {
+  // WA01 は担当中のタスクのある、いなくなったClaude Codeのワーカー。WA02 は T01 を担当中の、切れたCopilotのワーカー。
+  const team = {
+    ...TEAM,
+    workers: [
+      { ...TEAM.workers[0], status: 'gone' },
+      { ...TEAM.workers[1], session: 'copilot', ref: '', sessionId: '', status: 'gone', task: 'T01' },
+    ],
+  }
+  engine(on, one(JSON.stringify(team)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const table = await workersTable(ui)
+  expect(table).toMatch(/^\| 🔴 tab\\-d3 \| 🔴 Copilot \|$/mu)
+  // 状態を先に、担当中のタスクを括弧の中に書く（「T01：要再接続」の形にしない）。
+  expect(taskRow(table)).toBe('| T02 | 要再接続（T01） |')
+  await ui.unmount()
+})
+
+for (const [status, task, cell] of [
+  ['gone', null, '要再接続'],
+  ['invited', null, '-'],
+  ['idle', null, '-'],
+] as const) {
+  test(`Copilotのワーカーの status が ${status} で担当が無ければ、Workerの表の2行目を「${cell}」にする`, async ($, on) => {
+    const team = { ...TEAM, workers: [TEAM.workers[0], { ...TEAM.workers[1], session: 'copilot', ref: '', sessionId: '', status, task }] }
+    engine(on, one(JSON.stringify(team)))
+    await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+    await submit($, 'plan-dispatch', 'x')
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    expect(taskRow(await workersTable(ui))).toBe(`| T02 | ${cell === '-' ? '\\-' : cell} |`)
+    await ui.unmount()
+  })
+}
+
 test('Workerの表は、どの列も中央そろえにし、セルの左右に改行なしの空白で余白を置く', async ($, on) => {
   engine(on, one(JSON.stringify(TEAM)))
   await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
