@@ -167,6 +167,14 @@ function engine(
 // 1つのチーム（20261115_sample）だけがあるときの teams。
 const one = (...reads: string[]) => ({ '20261115_sample': reads })
 
+// 利用者が /plan-dispatch-view と入力したときの、コマンドの実行。
+const VIEW_COMMAND = {
+  command: 'plan-dispatch-view',
+  args: '',
+  origin: { kind: 'composer' },
+  presentation: { isFullscreen: false, columns: 80 },
+} as const
+
 async function submit($: Engine, name: string, args: string) {
   await $.prompt.submit({ ...TYPED, text: `/${name} ${args}`, command: { name, args } })
 }
@@ -458,6 +466,24 @@ test('このタブのチームが作られたら、未作成の表示から、�
   await ui.unmount()
 })
 
+for (const autoOpen of [true, false]) {
+  test(`join で参加したタブでは、ペインを自動で開かず、/plan-dispatch-view で開くとそのチームを表示する（autoOpen が${autoOpen}）`, { options: { autoOpen } }, async ($, on) => {
+    const target = { ...TEAM, teamId: '202611181000', leaderSessionId: 'other' }
+    const newer = { ...TEAM, teamId: '202611181100', leaderSessionId: 'other' }
+    const { opened } = engine(on, { '202611181000': [JSON.stringify(target)], '202611181100': [JSON.stringify(newer)] }, {
+      mtimes: { '202611181000': 1, '202611181100': 2 },
+    })
+    await $.session.start({ cwd: REPO, surface: 'vscode', isInteractive: true })
+    await submit($, 'plan-dispatch', 'join 202611181000 WA03 skills-e1')
+    expect(opened, 'join でペインを開いている').toEqual([])
+    await $.command.run(VIEW_COMMAND)
+    expect(opened).toEqual(['plan-dispatch-view'])
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    expect(await ui.find({ type: 'Text', text: /^202611181000$/ }), '参加したチームを表示していない').toBeTruthy()
+    await ui.unmount()
+  })
+}
+
 test('join で参加したタブは、そのチームを表示する', async ($, on) => {
   const target = { ...TEAM, teamId: '202611181000', leaderSessionId: 'other' }
   const newer = { ...TEAM, teamId: '202611181100', leaderSessionId: 'other' }
@@ -466,6 +492,8 @@ test('join で参加したタブは、そのチームを表示する', async ($,
   })
   await $.session.start({ cwd: REPO, surface: 'vscode', isInteractive: true })
   await submit($, 'plan-dispatch', 'join 202611181000 WA03 skills-e1')
+  // join ではペインを自動で開かないので、利用者が /plan-dispatch-view で開く。
+  await $.command.run(VIEW_COMMAND)
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   expect(await ui.find({ type: 'Text', text: /^202611181000$/ })).toBeTruthy()
   await ui.unmount()
