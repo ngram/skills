@@ -631,12 +631,16 @@ export const register: Register = (on, options) => {
   // Skill を呼んだプロンプトでペインを開く。プロンプトは、そのまま次に渡す。
   on('prompt.submit', async ($, e, next) => {
     const name = e.command?.name
-    if (autoOpen && name !== undefined && SKILL_NAMES.has(name)) {
+    if (name !== undefined && SKILL_NAMES.has(name)) {
       try {
         const words = (e.command?.args ?? '').trim().split(/\s+/u)
-        // join <チームID> … で参加したタブは、そのチームを表示する。
-        if (words[0] === 'join' && words[1] !== undefined && words[1] !== '') await update($, pinned, () => words[1])
-        await openPane($)
+        if (words[0] === 'join') {
+          // join <チームID> … で参加したワーカーのタブでは、ペインを自動で開かない（利用者は、ワーカーのタブでは開かないことを選んだ）。
+          // 表示するチームだけを覚え、利用者が /plan-dispatch-view で開いたときに、そのチームを表示する。
+          if (words[1] !== undefined && words[1] !== '') await update($, pinned, () => words[1])
+        } else if (autoOpen) {
+          await openPane($)
+        }
       } catch {
         // ペインを開けなくても、プロンプトは止めない。
       }

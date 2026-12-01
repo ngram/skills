@@ -31,8 +31,8 @@ modは、利用者の権限で動くコードである。入れる前に中身�
 ## 使い方
 
 - `/plan-dispatch-view`で、ペインを開く
-- 自動で開く設定（`autoOpen`）が有効なら、`/plan-dispatch`（`/plan-dispatch:plan-dispatch`、`/anthropic-skills:plan-dispatch`も同じ）を呼んだタブで、ペインが自動で開く。参加のコマンド（`/plan-dispatch join <チームID> …`）で参加したタブでは、そのチームを表示する
-- 招待で参加したワーカーのタブでは、Skillを呼ばないので自動では開かない。`/plan-dispatch-view`で開く
+- 自動で開く設定（`autoOpen`）が有効なら、リーダーとして`/plan-dispatch`（`/plan-dispatch:plan-dispatch`、`/anthropic-skills:plan-dispatch`も同じ）を呼んだタブで、ペインが自動で開く
+- ワーカーのタブでは、自動では開かない。参加のコマンド（`/plan-dispatch join <チームID> …`）で参加したタブでも開かないが、そのチームを覚えておき、`/plan-dispatch-view`で開いたときに表示する。招待で参加したタブも、`/plan-dispatch-view`で開く
 
 VS Code拡張では、チャットパネルの幅が800ピクセル以上ならペインが会話の横に、それより狭ければプロンプトの上に出る。狭いときは、要約（ワーカーの数、完了したタスクの数など）だけを表示する。要約の`to close`は、作業を終えたが、まだDoneの節に移っていないタスク（コミットかマージが残っているタスクと、利用者の指示を待っているタスク）の数である。
 
