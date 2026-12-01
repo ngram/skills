@@ -109,8 +109,8 @@ const WORK_LABEL: Record<string, string> = { pending: '未着手', assigned: '�
 function situationOf(t: Task): string | null {
   if (t.delivery === null) return null
   if (t.status !== 'done') return WORK_LABEL[t.status] ?? t.status
-  // コミットの対象が無いタスクが最後の段階まで進んだら、Doneの節へはリーダーが closed を付けて移すことを示す。
-  const last = t.delivery === t.goal && t.goal !== 'merged' ? '（最後の段階）' : ''
+  // コミットの対象が無いタスクが最後の段階まで進んだら、利用者が結果を読んで、Doneに移すか続きの作業を足すかを決めるのを待っていることを示す。
+  const last = t.delivery === t.goal && t.goal !== 'merged' ? '（結果の確認待ち）' : ''
   return `${deliveryLabel(t)}${last}`
 }
 // Doneの節の行の右端の語。保留は「保留」、作業を終えたタスクは実装状況、作業を終えずに完了とされたタスクは「完了」。

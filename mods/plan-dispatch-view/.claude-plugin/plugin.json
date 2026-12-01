@@ -1,6 +1,6 @@
 {
   "name": "plan-dispatch-view",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "description": "plan-dispatchのチームの進捗（ワーカーとタスクの状態、タスクの問題・対応方針・実装状況、全体の進み具合）と、ToDoと、終わったタスク（Done）を表示するペイン。plan/.dispatch/のteam.jsonとtodo.jsonを数秒ごとに読み、表示だけを行う。",
   "author": { "name": "ngram" },
   "license": "MIT",
