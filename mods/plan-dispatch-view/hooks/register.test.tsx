@@ -64,6 +64,9 @@ function engine(
     sessionId?: string
     repo?: boolean
     root?: string
+    // gitのファイル（worktreeの .git と、gitdir の下の commondir など）。キーは「/work/repo」から始まるパス、値は本文か、ディレクトリなら 'dir'。
+    // ここに無い .git は、無いものとする。
+    git?: Record<string, string>
     // チームのディレクトリからの相対パス（「<チームのディレクトリ>/tasks/T01.md」）から、本文への対応。無いパスは読めない。
     files?: Record<string, string>
     // process.run の終了コード。'throw' なら起動できなかったことにする。
@@ -128,12 +131,17 @@ function engine(
       value: Object.keys(teams ?? {}).map(name => ({ name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })),
     }
   })
-  on('fs.stat', (_, e) => ({
-    value: { kind: 'file', size: 100, mtimeMs: options.mtimes?.[nameOf(e.path)] ?? 1, isLink: false },
-  }))
+  on('fs.stat', (_, e) => {
+    const git = options.git?.[norm(e.path)]
+    if (git !== undefined) return { value: { kind: git === 'dir' ? 'dir' : 'file', size: 100, mtimeMs: 1, isLink: false } }
+    if (norm(e.path).endsWith('/.git')) throw new Error(`ENOENT: ${e.path}`)
+    return { value: { kind: 'file', size: 100, mtimeMs: options.mtimes?.[nameOf(e.path)] ?? 1, isLink: false } }
+  })
   on('fs.read', (_, e) => {
     paths.push(norm(e.path))
     readPaths.push(norm(e.path))
+    const git = options.git?.[norm(e.path)]
+    if (git !== undefined && git !== 'dir') return { value: git }
     if (norm(e.path) === `${REPO}/.git/config`) {
       if (options.gitConfig === undefined) throw new Error('ENOENT: .git/config')
       return { value: options.gitConfig }
@@ -1327,5 +1335,68 @@ test('VS Code拡張の画面では、マージ済みと実装済みに添えたP
   // PRの無いタスクは、リンクにせず「マージ済み」だけを描く。
   expect(await ui.find({ key: 'pr-done-T11' })).toBeFalsy()
   expect((await ui.find({ key: 'done-T11' }))?.text).toMatch(/マージ済み$/u)
+  await ui.unmount()
+})
+// エンジンがリポジトリを答えない（session.repo が null）worktree のセッション。セッションのプロジェクトのルートは WORKTREE。
+for (const [name, gitdir, commondir] of [
+  ['絶対パスの gitdir', 'gitdir: /work/repo/.git/worktrees/fix', '../..'],
+  ['相対パスの gitdir', 'gitdir: ../../../.git/worktrees/fix', '../..'],
+  ['Windowsの区切りとドライブ名の gitdir', 'gitdir: C:\\work\\repo\\.git\\worktrees\\fix', '../..\n'],
+  ['絶対パスの commondir', 'gitdir: /work/repo/.git/worktrees/fix', '/work/repo/.git'],
+] as const) {
+  test(`session.repo が null の worktree では、.git（${name}）からメインの作業ツリーのチームを読む`, async ($, on) => {
+    const { paths } = engine(on, one(JSON.stringify(TEAM)), {
+      repo: false,
+      git: { [`${WORKTREE}/.git`]: `${gitdir}\n`, [`${REPO}/.git/worktrees/fix/commondir`]: commondir },
+    })
+    await $.session.start({ cwd: WORKTREE, surface: 'vscode', isInteractive: true })
+    await submit($, 'plan-dispatch', 'x')
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    expect(await ui.find({ type: 'Text', text: /^20261115_sample$/ }), 'メインの作業ツリーのチームを表示していない').toBeTruthy()
+    expect(paths.filter(p => p.startsWith(`${WORKTREE}/plan`)), 'worktree の plan/.dispatch を探している').toEqual([])
+    await ui.unmount()
+  })
+}
+
+for (const [name, git] of [
+  ['.git がディレクトリ（メインの作業ツリー）', { [`${WORKTREE}/.git`]: 'dir' }],
+  ['.git が無い', {}],
+  ['.git に gitdir の行が無い', { [`${WORKTREE}/.git`]: 'これは worktree ではない\n' }],
+  ['commondir が読めない', { [`${WORKTREE}/.git`]: 'gitdir: /work/repo/.git/worktrees/fix\n' }],
+] as const) {
+  test(`session.repo が null で、${name}ときは、セッションのプロジェクトのルートを使う`, async ($, on) => {
+    engine(on, null, { repo: false, git })
+    await $.session.start({ cwd: WORKTREE, surface: 'vscode', isInteractive: true })
+    await submit($, 'plan-dispatch', 'x')
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    expect((await ui.find({ type: 'Text', text: /チームがありません/ }))?.text).toContain(`${WORKTREE}/plan/.dispatch`)
+    await ui.unmount()
+  })
+}
+
+test('session.repo がメインの作業ツリーのルートを返すときは、その root を使い、セッションのフォルダーの .git は読まない', async ($, on) => {
+  const { readPaths } = engine(on, one(JSON.stringify(TEAM)), {
+    git: { [`${WORKTREE}/.git`]: 'gitdir: /elsewhere/.git/worktrees/fix\n', [`${REPO}/.git`]: 'dir' },
+  })
+  await $.session.start({ cwd: WORKTREE, surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await ui.find({ type: 'Text', text: /^20261115_sample$/ })).toBeTruthy()
+  expect(readPaths.filter(p => p.endsWith('/.git') || p.endsWith('/commondir'))).toEqual([])
+  await ui.unmount()
+})
+
+// Claude Code 2.1.332 のVS Code拡張で、リポジトリのフォルダーの外に作ったworktreeのセッションでは、session.repo が
+// worktreeのフォルダーを root として返した（型定義では、メインの作業ツリーのルートを返すはずのもの）。
+test('session.repo が worktree のフォルダーを返すときも、その .git をたどってメインの作業ツリーのチームを読む', async ($, on) => {
+  const { paths } = engine(on, one(JSON.stringify(TEAM)), {
+    root: WORKTREE,
+    git: { [`${WORKTREE}/.git`]: 'gitdir: /work/repo/.git/worktrees/fix\n', [`${REPO}/.git/worktrees/fix/commondir`]: '../..\n' },
+  })
+  await $.session.start({ cwd: WORKTREE, surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await ui.find({ type: 'Text', text: /^20261115_sample$/ }), 'メインの作業ツリーのチームを表示していない').toBeTruthy()
+  expect(paths.filter(p => p.startsWith(`${WORKTREE}/plan`)), 'worktree の plan/.dispatch を探している').toEqual([])
   await ui.unmount()
 })

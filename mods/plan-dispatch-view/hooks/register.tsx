@@ -434,10 +434,48 @@ function toTeam(data: Record<string, unknown>): Team {
 let timer: { cancel: () => void } | undefined
 
 // チームのディレクトリの絶対パス。worktreeの中のセッションでも、メインの作業ツリーのものを使う（リーダーもそこに書く）。
+// gitのメインの作業ツリーのルートは、エンジンが答えたリポジトリのルート（$.session.repo()）か、答えないときはセッションの
+// プロジェクトのルートから、.git をたどって求める。$.session.repo() の root は、型定義ではworktreeの中でもメインの作業ツリーの
+// ルートだが、Claude Code 2.1.332 のVS Code拡張で、リポジトリのフォルダーの外に作ったworktreeのセッションでは、worktreeの
+// フォルダーを返した。Skillは、ルートを git worktree list --porcelain の最初の行と決めているので、同じ結果にする。
 async function dispatchDir($: EngineInterface): Promise<string> {
   const repo = await $.session.repo().catch(() => null)
-  const root = repo?.root ?? (await $.session.root())
-  return `${root.replace(/\\/gu, '/').replace(/\/$/u, '')}/${DIR}`
+  const root = await mainRootOf($, repo?.root ?? (await $.session.root()))
+  return `${toSlash(root).replace(/\/$/u, '')}/${DIR}`
+}
+
+const toSlash = (p: string) => p.replace(/\\/gu, '/')
+const isAbsolute = (p: string) => p.startsWith('/') || /^[A-Za-z]:\//u.test(p)
+// パスの「.」と「..」の段を除く。区切りは「/」にそろえてから渡す。
+function normalize(p: string): string {
+  const head = p.startsWith('/') ? '/' : (p.match(/^[A-Za-z]:\//u)?.[0] ?? '')
+  const parts: string[] = []
+  for (const part of p.slice(head.length).split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') parts.pop()
+    else parts.push(part)
+  }
+  return `${head}${parts.join('/')}`
+}
+const resolvePath = (base: string, p: string) => normalize(isAbsolute(p) ? p : `${base}/${p}`)
+const parentOf = (p: string) => normalize(`${p}/..`)
+
+// gitのメインの作業ツリーのルート。root の .git がファイル（worktree）なら、その gitdir の commondir（メインの .git）の
+// 親のフォルダーにする。.git がディレクトリ（メインの作業ツリー）のとき、読めないとき、worktree の形でないときは root のまま。
+async function mainRootOf($: EngineInterface, root: string): Promise<string> {
+  const top = toSlash(root).replace(/\/$/u, '')
+  try {
+    const stat = await $.fs.stat(`${top}/.git`)
+    if (stat.kind !== 'file') return root
+    const gitdir = (await $.fs.read(`${top}/.git`)).match(/^gitdir:\s*(.+?)\s*$/mu)?.[1]
+    if (gitdir === undefined) return root
+    const worktreeGit = resolvePath(top, toSlash(gitdir))
+    const commondir = (await $.fs.read(`${worktreeGit}/commondir`)).trim()
+    if (commondir === '') return root
+    return parentOf(resolvePath(worktreeGit, toSlash(commondir)))
+  } catch {
+    return root
+  }
 }
 // チームのディレクトリ（<ルート>/plan/.dispatch）から、ルート（Planのパスの基準）を取り出す。
 const rootOf = (base: string) => base.slice(0, base.length - DIR.length - 1)
