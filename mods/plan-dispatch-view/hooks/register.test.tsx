@@ -854,8 +854,8 @@ test('タスクの題名の下に、問題、対応方針と報告の一言、�
   expect((await ui.find({ key: 'T02' }))?.text).toMatch(/^🟢 T02: テストを書く\s*tab-d3問題: テストが無い方針: 単体テストを書く状況: 作業中$/u)
   // 作業が終わっていないタスクは、実装状況ではなく作業の状態を描く（T02は作業中、T03は未着手）。対応方針の無いタスクは、その行を描かない。
   expect((await ui.find({ key: 'T03' }))?.text).toMatch(/^⚪ T03: READMEを書く\s*-問題: READMEが古い状況: 未着手$/u)
-  // Planだけのタスクは、最後の段階まで進んでも、Taskの節に残る。対応方針が無ければ、一言を「報告:」の行に描く。
-  expect((await ui.find({ key: 'T05' }))?.text).toMatch(/^🟠 T05: 計画を書く\s*tab-00報告: Planを作成状況: Plan済み（最後の段階）$/u)
+  // Planだけのタスクは、最後の段階まで進んでも、Taskの節に残り、利用者の結果の確認を待つ。対応方針が無ければ、一言を「報告:」の行に描く。
+  expect((await ui.find({ key: 'T05' }))?.text).toMatch(/^🟠 T05: 計画を書く\s*tab-00報告: Planを作成状況: Plan済み（結果の確認待ち）$/u)
   await ui.unmount()
 })
 
@@ -963,7 +963,7 @@ test('作業中のタスクは、実装状況が無くても「Plan済み」で�
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   expect((await ui.find({ key: 'delivery-T13' }))?.text).toBe('状況: 作業中')
   expect((await ui.find({ key: 'delivery-T14' }))?.text).toBe('状況: 進められない')
-  expect(await ui.find({ text: /Plan済み（最後の段階）/ }), '作業を終えたPlanだけのタスク（T05）に、最後の段階の印が無い').toBeTruthy()
+  expect(await ui.find({ text: /Plan済み（結果の確認待ち）/ }), '作業を終えたPlanだけのタスク（T05）に、結果の確認待ちの印が無い').toBeTruthy()
   await ui.unmount()
 })
 
