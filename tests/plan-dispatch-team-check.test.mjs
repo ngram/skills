@@ -1,0 +1,209 @@
+// plan-dispatch/scripts/team_check.mjs の動作確認。node --test tests/*.test.mjs で実行する。
+// 一時的なディレクトリに、ルート（plan/.dispatch/<チームID>/team.json と tasks/）を作り、スクリプトを子プロセスで動かす。
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "plan-dispatch", "scripts", "team_check.mjs");
+const TEAM_ID = "202611290003";
+
+const EMPTY_RESULT = "## 結果\n\n（ワーカーが、完了か進められないときに書く）\n\n### 要約\n\n### 変えたファイル\n\n- （ワーカーが、変えたファイルを1行に1つずつ書く）\n";
+const DONE_RESULT = "## 結果\n\n### 要約\n\n雛形を直した。\n\n### 変えたファイル\n\n- a.md\n";
+const taskMd = (id, result = EMPTY_RESULT) => `# ${id}：題名\n\n## 目的\n\n- 問題：x\n\n${result}`;
+
+// チームを作る。files はタスクIDから、結果の節（文字列）か、{ result, mtime }（更新日時をずらすとき）への対応。
+function setup(team, files = {}) {
+  const root = mkdtempSync(join(tmpdir(), "plan-dispatch-team-check-"));
+  const dir = join(root, "plan", ".dispatch", TEAM_ID);
+  mkdirSync(join(dir, "tasks"), { recursive: true });
+  writeFileSync(join(dir, "team.json"), JSON.stringify({ version: 1, teamId: TEAM_ID, status: "active", ...team }));
+  for (const [id, spec] of Object.entries(files)) {
+    const { result, mtime } = typeof spec === "string" ? { result: spec } : spec;
+    const path = join(dir, "tasks", `${id}.md`);
+    writeFileSync(path, taskMd(id, result));
+    if (mtime !== undefined) utimesSync(path, mtime, mtime);
+  }
+  return root;
+}
+
+const run = (root, ...extra) => {
+  const r = spawnSync(process.execPath, [SCRIPT, root, TEAM_ID, ...extra], { encoding: "utf8", env: { ...process.env, ...(extra.env ?? {}) } });
+  return { ...r, lines: r.status === 0 ? r.stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l)) : null };
+};
+const runGh = (root, ghScript) =>
+  (() => {
+    const r = spawnSync(process.execPath, [SCRIPT, root, TEAM_ID, "--gh"], { encoding: "utf8", env: { ...process.env, PLAN_DISPATCH_GH: ghScript } });
+    return { ...r, lines: r.stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l)) };
+  })();
+const kinds = (lines) => lines.map((l) => `${l.kind}:${l.task ?? "-"}:${l.worker ?? "-"}`).sort();
+
+const HOUR = 3600 * 1000;
+const iso = (ms) => new Date(ms).toISOString();
+// 作業中の正常なワーカーとタスク（担当中のタスクが1つ、報告待ち、結果の節はまだ無い）。
+const working = (sentAt = iso(Date.now() - HOUR)) => ({
+  workers: [{ id: "WA01", session: "WA01", status: "working", task: "T01", lastRequest: { kind: "assign", task: "T01", answered: false, sentAt } }],
+  tasks: [{ id: "T01", title: "t", status: "assigned", worker: "WA01", dependsOn: [], delivery: "planned", goal: "merged" }],
+});
+
+test("ずれの無いチームでは何も出力せずに0で終わる。雛形のままの結果の節は、書かれていないとみなす", () => {
+  const root = setup(working(), { T01: EMPTY_RESULT });
+  const r = run(root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "");
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("unprocessed-result：依頼のあとに結果の節が書かれていて、報告を処理していない", () => {
+  const root = setup(working(iso(Date.now() - HOUR)), { T01: DONE_RESULT });
+  const r = run(root);
+  assert.deepEqual(kinds(r.lines), ["unprocessed-result:T01:WA01"]);
+  assert.match(r.lines[0].detail, /要約の1行目: 雛形を直した。/u);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("依頼より前に書かれた結果の節（前の依頼のもの）は、ずれとみなさない", () => {
+  const root = setup(working(iso(Date.now())), { T01: { result: DONE_RESULT, mtime: new Date(Date.now() - 2 * HOUR) } });
+  assert.deepEqual(run(root).lines, []);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("sentAt が無い、今より先、読めないときは、要約の有無だけで判定して detail に書く", () => {
+  for (const [sentAt, why] of [[undefined, /sentAt が無い/u], [iso(Date.now() + 24 * HOUR), /が無効/u], ["きのう", /が無効/u]]) {
+    const team = working();
+    team.workers[0].lastRequest.sentAt = sentAt;
+    const root = setup(team, { T01: { result: DONE_RESULT, mtime: new Date(Date.now() - 48 * HOUR) } });
+    const r = run(root);
+    assert.deepEqual(kinds(r.lines), ["unprocessed-result:T01:WA01"], String(sentAt));
+    assert.match(r.lines[0].detail, why);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("blocked のタスクと、closed のタスクは、unprocessed-result にしない", () => {
+  const blocked = working();
+  blocked.tasks[0].status = "blocked";
+  blocked.workers[0].lastRequest.answered = true;
+  let root = setup(blocked, { T01: DONE_RESULT });
+  assert.deepEqual(run(root).lines, []);
+  rmSync(root, { recursive: true, force: true });
+
+  const closed = working();
+  closed.tasks[0].closed = true;
+  closed.workers[0] = { ...closed.workers[0], status: "idle", task: "", lastRequest: { ...closed.workers[0].lastRequest, answered: true } };
+  root = setup(closed, { T01: DONE_RESULT });
+  assert.deepEqual(run(root).lines, []);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("unchecked-done：done を記録したまま、delivery が planned（goal が planned のタスクと closed は除く）", () => {
+  const team = {
+    workers: [{ id: "WA01", status: "idle", task: "", lastRequest: { kind: "assign", task: "T01", answered: true } }],
+    tasks: [
+      { id: "T01", status: "done", worker: "WA01", delivery: "planned", goal: "merged" },
+      { id: "T02", status: "done", worker: "WA01", delivery: "planned" },
+      { id: "T03", status: "done", worker: "WA01", delivery: "planned", goal: "planned" },
+      { id: "T04", status: "done", worker: "WA01", delivery: "planned", goal: "implemented", closed: true },
+      { id: "T05", status: "done", worker: "WA01", delivery: "implemented", goal: "merged" },
+    ],
+  };
+  const root = setup(team);
+  assert.deepEqual(kinds(run(root).lines), ["unchecked-done:T01:WA01", "unchecked-done:T02:WA01"]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("前のタスクの done を処理しないまま、同じワーカーに次のタスクを割り当てた（worker-mismatch と worker-overlap）", () => {
+  const team = {
+    workers: [{ id: "WA01", status: "working", task: "T02", lastRequest: { kind: "assign", task: "T02", answered: false, sentAt: iso(Date.now()) } }],
+    tasks: [
+      { id: "T01", status: "assigned", worker: "WA01" },
+      { id: "T02", status: "assigned", worker: "WA01" },
+    ],
+  };
+  const root = setup(team, { T01: { result: DONE_RESULT, mtime: new Date(Date.now() - HOUR) }, T02: EMPTY_RESULT });
+  const r = run(root);
+  assert.deepEqual(kinds(r.lines), ["worker-mismatch:T01:WA01", "worker-overlap:T01:WA01"], "今作業している T02 には出さない");
+  for (const l of r.lines) assert.match(l.detail, /結果の節あり/u);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("worker-gone は、Copilot のワーカーには出さない。担当のワーカーが team.json に無ければ worker-mismatch", () => {
+  const team = {
+    workers: [
+      { id: "WA01", session: "WA01", status: "gone", task: "T01", lastRequest: { kind: "assign", task: "T01", answered: false } },
+      { id: "WA03", session: "copilot", status: "gone", task: "T02", lastRequest: { kind: "assign", task: "T02", answered: false } },
+    ],
+    tasks: [
+      { id: "T01", status: "assigned", worker: "WA01" },
+      { id: "T02", status: "assigned", worker: "WA03" },
+      { id: "T03", status: "assigned", worker: "WA09" },
+    ],
+  };
+  const root = setup(team, { T01: EMPTY_RESULT, T02: EMPTY_RESULT, T03: EMPTY_RESULT });
+  const r = run(root);
+  assert.deepEqual(kinds(r.lines), ["worker-gone:T01:WA01", "worker-mismatch:T03:WA09"]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("idle-busy：working なのに task が無いか、そのタスクが担当中でない", () => {
+  const team = {
+    workers: [
+      { id: "WA01", status: "working", task: "", lastRequest: {} },
+      { id: "WA02", status: "working", task: "T01", lastRequest: {} },
+    ],
+    tasks: [{ id: "T01", status: "done", worker: "WA02", delivery: "implemented" }],
+  };
+  const root = setup(team);
+  assert.deepEqual(kinds(run(root).lines), ["idle-busy:-:WA01", "idle-busy:T01:WA02"]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("unreadable：担当中のタスクのファイルが無い", () => {
+  const root = setup(working());
+  assert.deepEqual(kinds(run(root).lines), ["unreadable:T01:WA01"]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("--gh：すべて MERGED なら pr-merged、CLOSED があれば pr-closed、gh を使えなければ gh-unavailable だけを出す", () => {
+  const team = {
+    workers: [],
+    tasks: [
+      { id: "T01", status: "done", delivery: "committed", prs: [40, 41] },
+      { id: "T02", status: "done", delivery: "committed", prs: [42] },
+      { id: "T03", status: "done", delivery: "committed", prs: [43] },
+      { id: "T04", status: "done", delivery: "merged", prs: [44] },
+    ],
+  };
+  const root = setup(team);
+  const gh = join(root, "fake-gh.mjs");
+  writeFileSync(
+    gh,
+    'const n = Number(process.argv[4]); const s = { 40: "MERGED", 41: "MERGED", 42: "CLOSED", 43: "OPEN" }[n];\n' +
+      'if (!s) process.exit(1); console.log(JSON.stringify({ state: s }));\n',
+  );
+  let r = runGh(root, gh);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(kinds(r.lines), ["pr-closed:T02:-", "pr-merged:T01:-"]);
+
+  writeFileSync(gh, "process.exit(1);\n");
+  r = runGh(root, gh);
+  assert.deepEqual(kinds(r.lines), ["gh-unavailable:-:-"]);
+  // --gh が無ければ、PR は確かめない。
+  assert.deepEqual(run(root).lines, []);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("引数が誤っているか、team.json が読めなければ、1で終わる", () => {
+  for (const args of [[], ["only-root"], ["a", "b", "--other"]]) {
+    const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8" });
+    assert.equal(r.status, 1, args.join(" "));
+    assert.match(r.stderr, /使い方: node team_check\.mjs/u);
+  }
+  const r = spawnSync(process.execPath, [SCRIPT, mkdtempSync(join(tmpdir(), "plan-dispatch-team-check-")), TEAM_ID], { encoding: "utf8" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /team\.json を読めない/u);
+});
