@@ -50,8 +50,9 @@ while [ $# -gt 0 ]; do
 done
 echo "model: fake-codex-model" >&2
 echo "reasoning effort: fake-effort" >&2
-printf '%s\\n' "\${FAKE_OUTPUT:-指摘なし。}" > "$OUT"
-exit "\${FAKE_STATUS:-0}"
+printf '%s\\n' "\${FAKE_CODEX_OUTPUT:-\${FAKE_OUTPUT:-指摘なし。}}" > "$OUT"
+# FAKE_CODEX_STATUS は codex だけの終了コード（Claude への切り替えを確かめるため）。無ければ FAKE_STATUS を使う。
+exit "\${FAKE_CODEX_STATUS:-\${FAKE_STATUS:-0}}"
 `;
 const FAKE_CLAUDE = `#!/bin/bash
 printf '%s\\n' "$@" > "$FAKE_DIR/claude.args"
@@ -99,7 +100,8 @@ function runBlock(dir, script, { vars = {}, env = {} } = {}) {
   const file = join(dir, "run.sh");
   writeFileSync(file, body);
   const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("PLAN_REVIEW_")));
-  return spawnSync(BASH, ["run.sh"], { cwd: dir, encoding: "utf8", env: { ...clean, OS: "", ...env } });
+  // Codexが使えなかった記録は、テストごとの一時的なディレクトリに置く（利用者の ~/.cache を使わない）。
+  return spawnSync(BASH, ["run.sh"], { cwd: dir, encoding: "utf8", env: { ...clean, OS: "", PLAN_REVIEW_CACHE_DIR: join(dir, "cache"), ...env } });
 }
 
 const read = (dir, path) => readFileSync(join(dir, path), "utf8");
@@ -112,8 +114,12 @@ function substitute(text, args) {
 }
 
 // レビューする側を決めるコードブロックを、引数を置き換えて実行する。
-function choose(args, { commands = ["codex", "claude"], env = {} } = {}) {
+function choose(args, { commands = ["codex", "claude"], env = {}, cache = null } = {}) {
   const dir = workspace(commands);
+  if (cache !== null) {
+    mkdirSync(join(dir, "cache"), { recursive: true });
+    writeFileSync(join(dir, "cache", "codex-unavailable"), cache);
+  }
   const script = `${substitute(block("レビューする側を決める"), args)}\necho "RESULT=$REVIEWER|$PLAN_ARG"`;
   const r = runBlock(dir, script, { env });
   const result = r.stdout.match(/^RESULT=(.*)\|(.*)$/mu);
@@ -236,8 +242,8 @@ test("必須の節は、新しい2つの節と前の版の「保証の水準」�
 });
 
 // レビューさせるコードブロックを、plan/sample.md を対象にして実行する。
-function review(reviewer, { round = "01", env = {}, files = {}, plan = "" } = {}) {
-  const dir = workspace(["codex", "claude"]);
+function review(reviewer, { round = "01", env = {}, files = {}, plan = "", commands = ["codex", "claude"] } = {}) {
+  const dir = workspace(commands);
   const reviewDir = "plan/.reviews/sample";
   mkdirSync(join(dir, reviewDir), { recursive: true });
   writeFileSync(join(dir, "plan", "sample.md"), `# sample\n\n## 実現すること・しないこと\n\n- 実現すること：Planの本文\n${plan}`);
@@ -324,14 +330,15 @@ const TOOL_FAILURE_LOG = [
 ].join("\n");
 
 test("Codex がコマンドを起動できなかった跡があれば、実行ログに印を書き、注意を出す", { skip }, () => {
-  let r = review("codex", { env: { OS: "Windows_NT", FAKE_STDERR: TOOL_FAILURE_LOG, FAKE_OUTPUT: "読めなかった。\nVERDICT: APPROVED" } });
+  // claude が無いので、Claude に切り替えずに Codex の応答を残す（切り替えは別のテスト）。
+  let r = review("codex", { commands: ["codex"], env: { OS: "Windows_NT", FAKE_STDERR: TOOL_FAILURE_LOG, FAKE_OUTPUT: "読めなかった。\nVERDICT: APPROVED" } });
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.ok(existsSync(r.out), "応答は残す");
   assert.match(r.log, /^plan-review tool-failure: Failed to create unified exec process: helper_unknown_error: setup refresh had errors$/mu);
   assert.match(r.stdout, /注意: Codexがコマンドを起動できず、リポジトリを読めていません/u);
   assert.match(r.stdout, /PLAN_REVIEW_CODEX_WINDOWS_SANDBOX: （未設定。Windowsではunelevatedを使った）/u);
 
-  r = review("codex", { env: { FAKE_STDERR: TOOL_FAILURE_LOG.split("\n").at(-1) } });
+  r = review("codex", { commands: ["codex"], env: { FAKE_STDERR: TOOL_FAILURE_LOG.split("\n").at(-1) } });
   assert.match(r.log, /^plan-review tool-failure: ERROR codex_core::tools::router: error=exec_command failed/mu, "ERROR の行だけでも見つける");
 
   r = review("codex", {
@@ -366,7 +373,8 @@ test("判定は APPROVED、REVISE、UNVERIFIED を読み、実行ログに印が
 
 test("レビューする側が0以外で終わると、応答を残さず、出力を実行ログに移す", { skip }, () => {
   for (const reviewer of ["claude", "codex"]) {
-    const r = review(reviewer, { env: { FAKE_STATUS: "1", FAKE_OUTPUT: "You've hit your monthly spend limit" } });
+    // codex は、claude が無いとき（Claude に切り替えないとき）の動き。
+    const r = review(reviewer, { commands: [reviewer], env: { FAKE_STATUS: "1", FAKE_OUTPUT: "You've hit your monthly spend limit" } });
     assert.ok(!existsSync(r.out), `${reviewer}: 失敗したのに応答が残った`);
     assert.ok(!existsSync(`${r.out}.tmp`), `${reviewer}: 一時ファイルが残った`);
     assert.match(r.log, /終了コード1。0以外で終わったか、応答が空のため、レビュー結果として扱わない）\nYou've hit your monthly spend limit/u, reviewer);
@@ -398,4 +406,61 @@ test("2回目以降は前の回の応答を添付し、rNN_review.md が無け�
 
   r = review("claude");
   assert.doesNotMatch(read(r.dir, "fake/claude.stdin"), /【前回のレビュー結果】/u);
+});
+
+// Codex が使えなかったときの、Claude への切り替えと、その日の記録。
+const today = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+
+test("Codex が0以外で終わると、今日は使えないと記録し、同じ回のまま Claude でレビューし直し、Codex の実行ログを残す", { skip }, () => {
+  const r = review("codex", { env: { FAKE_CODEX_STATUS: "1", FAKE_CODEX_OUTPUT: "You've hit your usage limit", FAKE_OUTPUT: "1. 指摘\nVERDICT: APPROVED" } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(readFileSync(r.out, "utf8"), "1. 指摘\nVERDICT: APPROVED\n", "Claude の応答が残る");
+  assert.match(r.stdout, /=== Codexが使えなかったので（終了コード1）、Claudeでレビューし直します（Codexの実行ログ: plan\/\.reviews\/sample\/r01_review\.codex\.log） ===/u);
+  assert.match(r.stdout, /=== レビュー結果（r01、claude） ===/u);
+  assert.match(r.log, /^plan-review reviewer: claude\n/u, "rNN_review.log は Claude の実行ログになる");
+  assert.match(r.log, /^plan-review fallback: codexが使えなかった（終了コード1）ので、claudeでレビューし直した。/mu);
+  const codexLog = read(r.dir, "plan/.reviews/sample/r01_review.codex.log");
+  assert.match(codexLog, /^plan-review reviewer: codex\n/u);
+  assert.match(codexLog, /You've hit your usage limit/u);
+  assert.equal(read(r.dir, "cache/codex-unavailable"), `${today()}\t終了コード1\n`);
+});
+
+test("Codex がコマンドを起動できなかったときも、応答を採らずに Claude でレビューし直す", { skip }, () => {
+  const r = review("codex", { env: { FAKE_STDERR: TOOL_FAILURE_LOG.split("\n").at(-1), FAKE_CODEX_OUTPUT: "読めなかった。\nVERDICT: APPROVED", FAKE_OUTPUT: "1. 指摘\nVERDICT: REVISE" } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(readFileSync(r.out, "utf8"), "1. 指摘\nVERDICT: REVISE\n");
+  assert.doesNotMatch(r.log, /^plan-review tool-failure:/mu, "Claude の実行ログには印を書かない（判定が UNVERIFIED にならない）");
+  const codexLog = read(r.dir, "plan/.reviews/sample/r01_review.codex.log");
+  assert.match(codexLog, /^plan-review tool-failure:/mu);
+  assert.match(codexLog, /---- 応答（Codexがコマンドを起動できなかったため、レビュー結果として扱わない）\n読めなかった。/u);
+  assert.match(read(r.dir, "cache/codex-unavailable"), /\tコマンドを起動できず、リポジトリを読めなかった\n$/u);
+});
+
+test("Codex が成功すれば切り替えず、記録も書かない", { skip }, () => {
+  const r = review("codex", { env: { FAKE_OUTPUT: "VERDICT: APPROVED" } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout, /Claudeでレビューし直します/u);
+  assert.ok(!existsSync(join(r.dir, "cache", "codex-unavailable")));
+  assert.ok(!existsSync(join(r.dir, "plan/.reviews/sample/r01_review.codex.log")));
+});
+
+test("auto は、今日 Codex が使えなかった記録があれば、Codex を呼ばずに Claude を選ぶ。日付が違えば記録を使わない", { skip }, () => {
+  let r = choose("", { cache: `${today()}\t終了コード1\n` });
+  assert.equal(r.reviewer, "claude");
+  assert.match(r.stdout, /既定のauto（今日はcodexが使えなかった: 終了コード1。確かめ直すときは--recheckを付ける）/u);
+  r = choose("", { cache: "2000-01-01\t終了コード1\n" });
+  assert.equal(r.reviewer, "codex", "前の日の記録は使わない");
+});
+
+test("--recheck は記録を消して確かめ直し、明示した codex は記録があっても試す", { skip }, () => {
+  let r = choose("--recheck 20250621_x", { cache: `${today()}\t終了コード1\n` });
+  assert.equal(r.reviewer, "codex");
+  assert.equal(r.planArg, "20250621_x", "--recheck を Plan の名前と取り違えない");
+  assert.ok(!existsSync(join(r.dir, "cache", "codex-unavailable")), "記録を消していない");
+  r = choose("--reviewer codex", { cache: `${today()}\t終了コード1\n` });
+  assert.equal(r.reviewer, "codex");
+  assert.match(r.stdout, /注意: 今日はcodexが使えなかった記録があります（終了コード1）。明示して選んだので試し/u);
 });

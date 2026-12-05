@@ -1,7 +1,7 @@
 <!-- skills:readme:begin（scripts/sync-skills.mjs が生成する。このブロックは手で編集しない） -->
 # plan-review
 
-> CodexかClaudeによる、plan/配下のPlanファイルのレビュー。レビューする側は引数か環境変数で選び、既定ではcodexにログイン済みならCodex、そうでなければClaude（claude -p）を使う。履歴をplan/.reviews/に残し、差分を表示する。Planの「外部との入出力」と「実現すること・しないこと」を前提に、レビューする側に指摘を重大度で分けさせ、「重大」の指摘が無くなった時点で終える。ユーザーが/plan-reviewと明示的に指示したときだけ使う。
+> CodexかClaudeによる、plan/配下のPlanファイルのレビュー。レビューする側は引数か環境変数で選び、既定ではcodexにログイン済みならCodex、そうでなければClaude（claude -p）を使う。Codexが使えなければ、同じ回のままClaudeに切り替え、その日はClaudeを選ぶ。履歴をplan/.reviews/に残し、差分を表示する。Planの「外部との入出力」と「実現すること・しないこと」を前提に、レビューする側に指摘を重大度で分けさせ、「重大」の指摘が無くなった時点で終える。ユーザーが/plan-reviewと明示的に指示したときだけ使う。
 
 必要なもの：Claude Code（手元とクラウドセッション）向け（引数の置換とdisable-model-invocationを使う）。bashと、codex CLIかclaude CLIが必要。claude.aiのチャットは対象外
 
@@ -80,6 +80,7 @@ Skillの内容は[SKILL.md](./SKILL.md)にある。
 - 手元のClaude Code：`/plan-review`（プラグインとして入れたときは`/plan-review:plan-review`）
 - クラウドセッション（claude.aiに入れたSkill）：`/anthropic-skills:plan-review`
 - レビューする側の指定：`/plan-review --reviewer claude 20250621_my-feature`。指定しないときは、`codex`にログイン済みならCodex、そうでなければClaude
+- Codexが使えないとき（利用上限、使えないモデル、認証の失敗など）：同じ回のままClaudeでレビューし直す。その日（手元の日付）のうちは、指定しなければCodexを呼ばずにClaudeを選ぶ。`/plan-review --recheck`で、Codexを確かめ直す。Codexの実行ログは`plan/.reviews/<Plan>/rNN_review.codex.log`に残る
 
 モデルと推論の強さを変える環境変数は、[SKILL.md](./SKILL.md)の「レビューする側とモデルの選び方」にある。
 
@@ -108,7 +109,7 @@ Codexのデスクトップアプリが動いていて、サンドボックスの
 
 - `plan-review`は、Windowsでは既定でサンドボックスを`unelevated`（`-c windows.sandbox="unelevated"`）にしてCodexを呼ぶ。`-s read-only`による書き込みの禁止は保たれる
 - `config.toml`の設定に従わせるときは、環境変数`PLAN_REVIEW_CODEX_WINDOWS_SANDBOX`を`config`にする。`elevated`などのほかの値を書くと、その値を渡す
-- 実行ログ（`rNN_review.log`）にコマンドを起動できなかった跡（`exec_command failed`か`Failed to create unified exec process`の行）があると、応答の判定を採らず、`UNVERIFIED`としてユーザーに確かめる
+- 実行ログにコマンドを起動できなかった跡（`exec_command failed`か`Failed to create unified exec process`の行）があると、Codexの応答を採らず、同じ回のままClaudeでレビューし直す。Codexの実行ログは`rNN_review.codex.log`に残る。`claude`が無ければ、`UNVERIFIED`としてユーザーに確かめる
 - 原因は`~/.codex/.sandbox/sandbox.<日付>.log`で確かめられる。`setup refresh had errors`の行の前に、準備に失敗したファイルと理由（「別のプロセスが使用中」など）が出る
 - `elevated`のまま使うときは、Codexのデスクトップアプリを終了してから試す（確かめていない）
 
