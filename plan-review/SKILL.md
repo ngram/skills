@@ -1,13 +1,13 @@
 ---
 name: plan-review
-description: CodexかClaudeによる、plan/配下のPlanファイルのレビュー。レビューする側は引数か環境変数で選び、既定ではcodexにログイン済みならCodex、そうでなければClaude（claude -p）を使う。Codexが使えなければ、同じ回のままClaudeに切り替え、その日はClaudeを選ぶ。履歴をplan/.reviews/に残し、差分を表示する。Planの「外部との入出力」と「実現すること・しないこと」を前提に、レビューする側に指摘を重大度で分けさせ、「重大」の指摘が無くなった時点で終える。ユーザーが/plan-reviewと明示的に指示したときだけ使う。
-argument-hint: "[--reviewer codex|claude|auto] [--recheck] [plan-file-name]"
+description: Codex、Claude、Copilotによる、plan/配下のPlanファイルのレビュー。レビューする側は引数か環境変数で選び、既定ではcodexにログイン済みならCodex、そうでなければClaude（claude -p）を使う。Codexが使えなければ、同じ回のままClaudeに切り替え、その日はClaudeを選ぶ。履歴をplan/.reviews/に残し、差分を表示する。Planの「外部との入出力」と「実現すること・しないこと」を前提に、レビューする側に指摘を重大度で分けさせ、「重大」の指摘が無くなった時点で終える。ユーザーが/plan-reviewと明示的に指示したときだけ使う。
+argument-hint: "[--reviewer codex|claude|copilot|auto] [--recheck] [plan-file-name]"
 disable-model-invocation: true
-compatibility: Claude Code（手元とクラウドセッション）向け（引数の置換とdisable-model-invocationを使う）。bashと、codex CLIかclaude CLIが必要。claude.aiのチャットは対象外
+compatibility: Claude Code（手元とクラウドセッション）向け（引数の置換とdisable-model-invocationを使う）。bashと、codex CLI、claude CLI、copilot CLIのどれかが必要。claude.aiのチャットは対象外
 license: MIT
 ---
 
-# /plan-review：PlanをCodexかClaudeでレビューし、差分を表示する
+# /plan-review：PlanをCodex、Claude、Copilotでレビューし、差分を表示する
 
 ## 概要
 
@@ -92,7 +92,7 @@ fi
 ```
 
 次に、レビューする側を決める。引数（`$ARGUMENTS`）から`--reviewer`の値と`--recheck`を取り出し、残りをPlanのファイル名（`PLAN_ARG`）にする。
-値は、引数、環境変数`PLAN_REVIEW_REVIEWER`、既定の`auto`の順に決める。`auto`は、`codex`が`PATH`にあってログイン済みならCodex、そうでなければClaudeにする。ただし、今日（手元の日付）のうちにCodexが使えなかった記録（ステップ4で書く）があれば、Codexを呼ばずにClaudeにする。`--recheck`を付けると、その記録を消して確かめ直す。
+値は、引数、環境変数`PLAN_REVIEW_REVIEWER`、既定の`auto`の順に決める。`auto`は、`codex`が`PATH`にあってログイン済みならCodex、そうでなければClaudeにする。ただし、今日（手元の日付）のうちにCodexが使えなかった記録（ステップ4で書く）があれば、Codexを呼ばずにClaudeにする。`--recheck`を付けると、その記録を消して確かめ直す。Copilot（`copilot`）は、明示したときだけ使い、`auto`では選ばない。
 
 ```bash
 # レビューする側を決める
@@ -118,7 +118,7 @@ for WORD in $ARGS; do
 done
 set +f
 if [ -n "$WANT_VALUE" ] || { [ -z "$REVIEWER_ARG" ] && [[ " $ARGS " == *" --reviewer= "* ]]; }; then
-  echo "エラー: --reviewerの後に、codex、claude、autoのどれかを書いてください。"
+  echo "エラー: --reviewerの後に、codex、claude、copilot、autoのどれかを書いてください。"
   exit 1
 fi
 
@@ -130,9 +130,9 @@ else
   REVIEWER="auto"; HOW="既定"
 fi
 case "$REVIEWER" in
-  codex|claude|auto) ;;
+  codex|claude|copilot|auto) ;;
   *)
-    echo "エラー: レビューする側「${REVIEWER}」（${HOW}）は使えません。codex、claude、autoのどれかにしてください。"
+    echo "エラー: レビューする側「${REVIEWER}」（${HOW}）は使えません。codex、claude、copilot、autoのどれかにしてください。"
     exit 1 ;;
 esac
 
@@ -206,6 +206,8 @@ echo "Planの指定    : ${PLAN_ARG:-（なし）}"
 - クラウドセッションでは、環境の設定（環境変数、Setup script、Network access）が要る。手順はこのSkillの`README.md`の「クラウドセッションでCodexを使う」にある
 - `--reviewer claude`を付ければ、Claudeでレビューできる
 - `auto`は`codex login status`でログインを確かめる。環境変数のAPIキーだけでCodexを使っていて、`auto`がClaudeを選ぶときは、`--reviewer codex`か`PLAN_REVIEW_REVIEWER=codex`で明示する
+
+`--reviewer copilot`で`copilot`が無くて中断したときは、Copilot CLIを`npm install -g @github/copilot`で入れ、`copilot login`でGitHubにログインすることと、`--reviewer claude`でClaudeを使えることを伝える。
 
 Codexでレビューするときに、今のフォルダがgitのリポジトリでなければ、`git init -b main`でリポジトリを作る。Codexは、gitのリポジトリの外では「Not inside a trusted directory」と示して止まるためである。作ったことは、その旨の表示でユーザーに伝わる。Claudeでレビューするときは、リポジトリを作らない。
 
@@ -285,6 +287,9 @@ REVIEW_LOG="${REVIEW_DIR}/r${ROUND}_review.log"
 # 応答はいったん一時ファイルに書き、成功したときだけrNN_review.mdにする。
 # 途中で止まったときに、途中までの応答がrNN_review.mdとして残り、次の回に添付されないようにするため。
 REVIEW_TMP="${REVIEW_OUT}.tmp"
+# Copilotに読ませるプロンプトの写しと、Copilotが書く利用量のJSON（Copilotでレビューするときだけ使う）。
+PROMPT_COPY="${REVIEW_DIR}/r${ROUND}_prompt.copilot.md"
+USAGE_FILE="${REVIEW_DIR}/r${ROUND}_usage.copilot.json"
 
 # 前の回の応答を探す。失敗した回（応答の無い回）は飛ばしてさかのぼる。
 # 前の版のplan-reviewで作った履歴（rNN_codex.md）からも続けられるようにする。
@@ -304,7 +309,7 @@ done
 # プロンプトは引数ではなく、一時ファイルを通して標準入力で渡す。
 # 引数で渡すと、長いPlanでWindowsのコマンドラインの長さの上限を超える。
 PROMPT_FILE="$(mktemp)" || exit 1
-trap 'rm -f "$PROMPT_FILE" "$REVIEW_TMP"' EXIT
+trap 'rm -f "$PROMPT_FILE" "$REVIEW_TMP" "$PROMPT_COPY"' EXIT
 
 # 区切りを'EOF'と引用符で囲み、文面の$やバッククォートを展開させない。
 {
@@ -382,7 +387,8 @@ EOF
 } > "$PROMPT_FILE"
 
 # モデルと推論の強さは、レビューする側ごとの環境変数で指定する。
-# 既定は、Codexがgpt-6.1-solとhigh、Claudeがopusとhigh。
+# 既定は、Codexがgpt-6.1-solとhigh、Claudeがopusとhigh。Copilotは、指定しなければ渡さず、Copilotの自動の選択に任せる
+# （今の契約では、モデルを名前で選べないため）。
 # Codex CLIの既定に任せると、CLIが古ければ古いモデルになり、推論の強さもgpt-6.1-solの既定のlowになるので、明示して渡す。
 set_review_args() {
   if [ "$REVIEWER" = "codex" ]; then
@@ -400,6 +406,21 @@ set_review_args() {
           REVIEW_ARGS+=(-c "windows.sandbox=\"$SANDBOX\"")
         fi ;;
     esac
+  elif [ "$REVIEWER" = "copilot" ]; then
+    MODEL="${PLAN_REVIEW_COPILOT_MODEL:-}"
+    EFFORT="${PLAN_REVIEW_COPILOT_EFFORT:-}"
+    # Copilot CLIは、-pと標準入力を一緒に使うと、標準入力をプロンプトとして読まない。そのため、プロンプトを
+    # リポジトリの中のファイルに書き、そのパスを-pで渡して読ませる。リポジトリの中に置くのは、--disallow-temp-dirで
+    # 一時ディレクトリを読ませなくても読めるようにするため。
+    # ツールは読むもの（view、grep、glob）だけにし、シェルと書き込みは--deny-toolで禁止する（禁止はどの許可より優先される）。
+    # --no-custom-instructionsは、リポジトリのAGENTS.mdなどを読み込ませない。--disable-builtin-mcpsは、GitHubのMCPサーバーを
+    # 読み込ませない。--no-auto-updateは、レビューの途中でCLIの更新をダウンロードさせない。
+    REVIEW_ARGS=(-p "次のファイルを読み、その指示に従ってください: ${PROMPT_COPY}" -C "$PWD" -s
+      --no-custom-instructions --no-auto-update --disallow-temp-dir --disable-builtin-mcps
+      --available-tools view grep glob --deny-tool shell --deny-tool write
+      --usage-output-file "$USAGE_FILE")
+    if [ -n "$MODEL" ]; then REVIEW_ARGS+=(--model "$MODEL"); fi
+    if [ -n "$EFFORT" ]; then REVIEW_ARGS+=(--reasoning-effort "$EFFORT"); fi
   else
     MODEL="${PLAN_REVIEW_CLAUDE_MODEL:-opus}"
     EFFORT="${PLAN_REVIEW_CLAUDE_EFFORT:-high}"
@@ -414,14 +435,14 @@ set_review_args() {
 run_review() {
   set_review_args
 
-  # 実行ログの先頭に、レビューする側と指定したモデルを書く。Claudeに切り替えたときは、その理由とCodexの実行ログの場所も書く。
+  # 実行ログの先頭に、レビューする側と指定したモデルを書く。Claudeに切り替えたときは、その理由と元の側の実行ログの場所も書く。
   {
     echo "plan-review reviewer: ${REVIEWER}"
     echo "plan-review model: ${MODEL}"
     echo "plan-review effort: ${EFFORT}"
     echo "plan-review args: ${REVIEW_ARGS[*]}"
     if [ -n "$FALLBACK_REASON" ]; then
-      echo "plan-review fallback: codexが使えなかった（${FALLBACK_REASON}）ので、claudeでレビューし直した。codexの実行ログ: ${CODEX_LOG}"
+      echo "plan-review fallback: ${FALLBACK_FROM}が使えなかった（${FALLBACK_REASON}）ので、claudeでレビューし直した。${FALLBACK_FROM}の実行ログ: ${FALLBACK_LOG}"
     fi
     echo "----"
   } > "$REVIEW_LOG"
@@ -431,10 +452,17 @@ run_review() {
   rm -f "$REVIEW_TMP"
   if [ "$REVIEWER" = "codex" ]; then
     codex "${REVIEW_ARGS[@]}" -o "$REVIEW_TMP" - < "$PROMPT_FILE" >> "$REVIEW_LOG" 2>&1
+    REVIEW_STATUS=$?
+  elif [ "$REVIEWER" = "copilot" ]; then
+    rm -f "$USAGE_FILE"
+    cp "$PROMPT_FILE" "$PROMPT_COPY"
+    copilot "${REVIEW_ARGS[@]}" > "$REVIEW_TMP" 2>> "$REVIEW_LOG"
+    REVIEW_STATUS=$?
+    rm -f "$PROMPT_COPY"
   else
     claude "${REVIEW_ARGS[@]}" < "$PROMPT_FILE" > "$REVIEW_TMP" 2>> "$REVIEW_LOG"
+    REVIEW_STATUS=$?
   fi
-  REVIEW_STATUS=$?
 
   # 0で終わり、応答が空でなければ、rNN_review.mdにする。そうでなければ、出力をレビュー結果として扱わない。
   # claudeはエラーの文も標準出力に書くので、一時ファイルの中身を実行ログに移して消す。
@@ -463,13 +491,15 @@ run_review() {
 }
 
 FALLBACK_REASON=""
-CODEX_LOG=""
+FALLBACK_FROM=""
+FALLBACK_LOG=""
 run_review
 
-# Codexが使えなかったら（0以外で終わった、応答が空、コマンドを起動できなかった）、今日はCodexが使えないと記録し、
-# 同じ回のままClaudeでレビューし直す。autoでも、明示してCodexを選んだときも切り替え、切り替えたことを表示する。
-# Codexの実行ログはrNN_review.codex.logに移して残す。同じ回のrNN_review.logは、Claudeの実行ログになる。
-if [ "$REVIEWER" = "codex" ]; then
+# CodexかCopilotが使えなかったら（0以外で終わった、応答が空、Codexがコマンドを起動できなかった）、同じ回のまま
+# Claudeでレビューし直す。autoでも、明示して選んだときも切り替え、切り替えたことを表示する。
+# 元の側の実行ログはrNN_review.<codexかcopilot>.logに移して残す。同じ回のrNN_review.logは、Claudeの実行ログになる。
+# Codexのときだけ、今日はCodexが使えないと記録する（autoがCodexを選ばないように）。Copilotはautoで選ばないので記録しない。
+if [ "$REVIEWER" = "codex" ] || [ "$REVIEWER" = "copilot" ]; then
   if [ "$REVIEW_STATUS" -ne 0 ]; then
     FALLBACK_REASON="終了コード${REVIEW_STATUS}"
   elif [ ! -f "$REVIEW_OUT" ]; then
@@ -479,28 +509,39 @@ if [ "$REVIEWER" = "codex" ]; then
   fi
 fi
 if [ -n "$FALLBACK_REASON" ]; then
-  CACHE_DIR="${PLAN_REVIEW_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/plan-review}"
-  if mkdir -p "$CACHE_DIR" 2>/dev/null; then
-    printf '%s\t%s\n' "$(date +%F)" "$FALLBACK_REASON" > "$CACHE_DIR/codex-unavailable" 2>/dev/null || true
+  FALLBACK_FROM="$REVIEWER"
+  if [ "$REVIEWER" = "codex" ]; then
+    LABEL="Codex"
+    CACHE_DIR="${PLAN_REVIEW_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/plan-review}"
+    if mkdir -p "$CACHE_DIR" 2>/dev/null; then
+      printf '%s\t%s\n' "$(date +%F)" "$FALLBACK_REASON" > "$CACHE_DIR/codex-unavailable" 2>/dev/null || true
+    fi
+  else
+    LABEL="Copilot"
   fi
   if command -v claude >/dev/null 2>&1; then
-    CODEX_LOG="${REVIEW_DIR}/r${ROUND}_review.codex.log"
-    mv "$REVIEW_LOG" "$CODEX_LOG"
+    FALLBACK_LOG="${REVIEW_DIR}/r${ROUND}_review.${REVIEWER}.log"
+    mv "$REVIEW_LOG" "$FALLBACK_LOG"
     if [ -f "$REVIEW_OUT" ]; then
       {
-        echo "---- 応答（Codexがコマンドを起動できなかったため、レビュー結果として扱わない）"
+        echo "---- 応答（${LABEL}がコマンドを起動できなかったため、レビュー結果として扱わない）"
         cat "$REVIEW_OUT"
-      } >> "$CODEX_LOG"
+      } >> "$FALLBACK_LOG"
       rm -f "$REVIEW_OUT"
     fi
-    echo "=== Codexが使えなかったので（${FALLBACK_REASON}）、Claudeでレビューし直します（Codexの実行ログ: ${CODEX_LOG}） ==="
-    echo "PLAN_REVIEW_CODEX_MODEL : ${PLAN_REVIEW_CODEX_MODEL:-（未設定。gpt-6.1-solを使った）}"
-    echo "PLAN_REVIEW_CODEX_EFFORT: ${PLAN_REVIEW_CODEX_EFFORT:-（未設定。highを使った）}"
-    echo "今日はCodexが使えないと記録しました。今日のうちは、autoでClaudeを選びます（確かめ直すときは--recheckを付けます）。"
+    echo "=== ${LABEL}が使えなかったので（${FALLBACK_REASON}）、Claudeでレビューし直します（${LABEL}の実行ログ: ${FALLBACK_LOG}） ==="
+    if [ "$REVIEWER" = "codex" ]; then
+      echo "PLAN_REVIEW_CODEX_MODEL : ${PLAN_REVIEW_CODEX_MODEL:-（未設定。gpt-6.1-solを使った）}"
+      echo "PLAN_REVIEW_CODEX_EFFORT: ${PLAN_REVIEW_CODEX_EFFORT:-（未設定。highを使った）}"
+      echo "今日はCodexが使えないと記録しました。今日のうちは、autoでClaudeを選びます（確かめ直すときは--recheckを付けます）。"
+    else
+      echo "PLAN_REVIEW_COPILOT_MODEL : ${PLAN_REVIEW_COPILOT_MODEL:-（未設定。Copilotの自動の選択）}"
+      echo "PLAN_REVIEW_COPILOT_EFFORT: ${PLAN_REVIEW_COPILOT_EFFORT:-（未設定）}"
+    fi
     REVIEWER="claude"
     run_review
   else
-    echo "注意: Codexが使えませんでした（${FALLBACK_REASON}）。claudeコマンドが見つからないので、Claudeに切り替えられません。"
+    echo "注意: ${LABEL}が使えませんでした（${FALLBACK_REASON}）。claudeコマンドが見つからないので、Claudeに切り替えられません。"
   fi
 fi
 
@@ -516,6 +557,20 @@ echo "=== 使ったモデル ==="
 if [ "$REVIEWER" = "codex" ]; then
   # 実際に使ったモデルと推論の強さは、codexが標準エラー出力に書く見出しから取り出す。
   grep -m 2 -E '^(model|reasoning effort): ' "$REVIEW_LOG" || echo "（見出しにモデルの行がありません）"
+elif [ "$REVIEWER" = "copilot" ]; then
+  # 実際に使ったモデルとプレミアムリクエストの数は、copilotが書く利用量のJSONから取り出し、実行ログにも書く。
+  if [ -f "$USAGE_FILE" ]; then
+    USED_MODEL=$(tr -d '\r\n' < "$USAGE_FILE" | grep -o '"currentModel"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/')
+    PREMIUM=$(tr -d '\r\n' < "$USAGE_FILE" | grep -o '"totalPremiumRequestCost"[[:space:]]*:[[:space:]]*[0-9.]*' | sed 's/.*:[[:space:]]*//')
+    echo "model: ${USED_MODEL:-（利用量のファイルにモデルがありません）}"
+    echo "premium requests: ${PREMIUM:-（利用量のファイルに数がありません）}"
+    {
+      echo "plan-review copilot model: ${USED_MODEL:-unknown}"
+      echo "plan-review copilot premium requests: ${PREMIUM:-unknown}"
+    } >> "$REVIEW_LOG"
+  else
+    echo "（利用量のファイルがありません: ${USAGE_FILE}）"
+  fi
 else
   echo "model: ${MODEL}"
   echo "effort: ${EFFORT}"
@@ -534,6 +589,9 @@ if [ "$REVIEW_STATUS" -ne 0 ]; then
     echo "PLAN_REVIEW_CODEX_MODEL : ${PLAN_REVIEW_CODEX_MODEL:-（未設定。gpt-6.1-solを使った）}"
     echo "PLAN_REVIEW_CODEX_EFFORT: ${PLAN_REVIEW_CODEX_EFFORT:-（未設定。highを使った）}"
     echo "PLAN_REVIEW_CODEX_WINDOWS_SANDBOX: ${PLAN_REVIEW_CODEX_WINDOWS_SANDBOX:-（未設定。Windowsではunelevatedを使った）}"
+  elif [ "$REVIEWER" = "copilot" ]; then
+    echo "PLAN_REVIEW_COPILOT_MODEL : ${PLAN_REVIEW_COPILOT_MODEL:-（未設定。Copilotの自動の選択）}"
+    echo "PLAN_REVIEW_COPILOT_EFFORT: ${PLAN_REVIEW_COPILOT_EFFORT:-（未設定）}"
   else
     echo "PLAN_REVIEW_CLAUDE_MODEL : ${PLAN_REVIEW_CLAUDE_MODEL:-（未設定。opusを使った）}"
     echo "PLAN_REVIEW_CLAUDE_EFFORT: ${PLAN_REVIEW_CLAUDE_EFFORT:-（未設定。highを使った）}"
@@ -547,6 +605,8 @@ fi
 ```
 
 Codexでレビューして使えなかったとき（0以外で終わった、応答が空、コマンドを起動できなかった）は、このコードブロックの中で、同じ回のままClaudeでレビューし直す。`auto`で選んだときも、`--reviewer codex`か`PLAN_REVIEW_REVIEWER=codex`で明示したときも切り替える。明示したときも、レビューを止めるより、別の側で続けるほうが利用者の目的に合うためである。切り替えたことと理由は、表示と、Claudeの実行ログ（`rNN_review.log`）の先頭の`plan-review fallback:`の行に残る。Codexの実行ログは、`rNN_review.codex.log`に移して残す。`claude`コマンドが無ければ、切り替えずに、下のとおりユーザーに委ねる。
+
+Copilotでレビューして使えなかったとき（0以外で終わった、応答が空）も、同じくClaudeでレビューし直し、Copilotの実行ログを`rNN_review.copilot.log`に移して残す。Copilotは`auto`で選ばないので、Codexのような使えなかった日の記録は書かない。Copilotには、プロンプトの写しを`rNN_prompt.copilot.md`に書いて読ませ、実行のあとに消す。Copilotが書く利用量（`rNN_usage.copilot.json`）から、使ったモデルとプレミアムリクエストの数を表示し、実行ログにも書く。
 
 Codexが使えなかったときは、今日（手元の日付）のうちはCodexが使えないと、利用者ごとの場所（`PLAN_REVIEW_CACHE_DIR`、無ければ`${XDG_CACHE_HOME:-~/.cache}/plan-review/`）の`codex-unavailable`に記録する。ステップ1は、記録が今日の日付なら、`auto`でCodexを呼ばずにClaudeを選ぶ。日付が変われば、記録は使われない。使えたことは記録しない。使えたあとでも、利用上限などで同じ日に使えなくなることがあり、そのときはステップ4の失敗で記録されるためである。
 
@@ -696,6 +756,7 @@ Planを変えなかった場合（1回目でAPPROVEDだった場合）は、そ�
 # レビューする側を指定する
 /plan-review --reviewer claude 20250621_my-feature
 /plan-review --reviewer codex
+/plan-review --reviewer copilot
 
 # 今日Codexが使えなかった記録を消して、Codexを確かめ直す
 /plan-review --recheck
@@ -715,12 +776,23 @@ Codexが使えなかったときの扱いは、次のとおり（ステップ4�
 - 「1日」は、手元の日付（`date +%F`）で区切る。日付が変われば、Codexを確かめ直す。`--recheck`を付けると、記録を消して今すぐ確かめ直す
 - 記録は`${PLAN_REVIEW_CACHE_DIR}`、無ければ`${XDG_CACHE_HOME:-~/.cache}/plan-review/`の`codex-unavailable`に、「日付<タブ>理由」の1行で置く。リポジトリには置かない
 
+Copilot（GitHub Copilot CLI）は、`--reviewer copilot`か`PLAN_REVIEW_REVIEWER=copilot`で明示したときだけ使う。
+
+- 前提：Copilot CLIを`npm install -g @github/copilot`で入れ、`copilot login`でGitHubにログインしておく。Copilotの契約が要る
+- 1回のレビューで、プレミアムリクエストを使う（2026-12-05に短い質問で試したときは、1回の実行で1回だった）。使った数は、レビューのたびに「使ったモデル」として表示される
+- `auto`に入れないのは、今の契約ではモデルが自動で選ばれ（試したときは`mai-code-2-flash`）、レビューの質と費用を予測しにくいためである
+- モデルは、`PLAN_REVIEW_COPILOT_MODEL`で指定できる。指定しなければ、`--model`を渡さず、Copilotの自動の選択（Copilot Fusion）に任せる。契約で使えないモデルを指定すると、Copilotが失敗し、Claudeでレビューし直す（試したときは、`gpt-6-luna`も名前では選べなかった）
+- 読むツール（`view`、`grep`、`glob`）だけを渡し、シェルのコマンドと書き込みを`--deny-tool`で禁止する。リポジトリの`AGENTS.md`などと、GitHubのMCPサーバーは読み込ませない
+- Copilot CLIは、`-p`と標準入力を一緒に使うと、標準入力をプロンプトとして読まない。そのため、プロンプトをレビューのディレクトリのファイル（`rNN_prompt.copilot.md`）に書き、そのパスを`-p`で渡して読ませ、実行のあとに消す
+
 モデルと推論の強さは、レビューする側ごとの環境変数で指定する。空の値は、設定しないのと同じに扱う。
 
 | 環境変数 | 渡し方 | 設定しないとき |
 |---|---|---|
-| `PLAN_REVIEW_REVIEWER` | `codex`、`claude`、`auto`のどれか | `auto` |
+| `PLAN_REVIEW_REVIEWER` | `codex`、`claude`、`copilot`、`auto`のどれか | `auto` |
 | `PLAN_REVIEW_CACHE_DIR` | Codexが使えなかった記録を置くディレクトリ | `${XDG_CACHE_HOME:-~/.cache}/plan-review` |
+| `PLAN_REVIEW_COPILOT_MODEL` | `copilot -p --model <値>` | 渡さない（Copilotの自動の選択） |
+| `PLAN_REVIEW_COPILOT_EFFORT` | `copilot -p --reasoning-effort <値>` | 渡さない |
 | `PLAN_REVIEW_CODEX_MODEL` | `codex exec -m <値>` | `gpt-6.1-sol` |
 | `PLAN_REVIEW_CODEX_EFFORT` | `codex exec -c model_reasoning_effort=<値>` | `high` |
 | `PLAN_REVIEW_CODEX_WINDOWS_SANDBOX` | Windowsでの`codex exec -c windows.sandbox="<値>"`（`config`のときは渡さず、`config.toml`の設定） | `unelevated` |
