@@ -444,6 +444,19 @@ test("Copilot のセッションが切れたとき、状態のスクリプトで
   assert.match(readme, /「要再接続」/u);
 });
 
+test("Copilot が報告を outbox/done/ に置いても、リーダーが待機の上限と始め直しの前に確かめて拾う", () => {
+  // Copilot の手順：報告は outbox/ の直下に置き、自分で outbox/done/ に移さない。
+  const files = section(copilotWorker, "メッセージのファイル");
+  assert.match(files, /報告は、必ず送信箱（`outbox\/`）の直下に置く。`outbox\/done\/`には置かない/u);
+  assert.match(files, /移し先は、たとえば`<このディレクトリ>\/outbox\/20261129T153000123Z-done-T02\.md`/u);
+  assert.match(files, /自分の報告は、`outbox\/done\/`に移さない/u);
+  // リーダーの手順：待機が上限で終わったときと、待機を始め直す前に、outbox/done/ の最後の依頼への返信を探す。
+  const copilot = section(skill, "Copilotのワーカー");
+  assert.match(copilot, /6\. 止まったとき：待機が終了コード2で終わり、`lastRequest\.answered`が`false`なら、まず`outbox\/done\/`を確かめる/u);
+  assert.match(copilot, /3行目の「返信」が、最後の依頼のファイル.*の名前になっている報告があれば、4と同じく処理し/u);
+  assert.match(section(skill, "Copilotのセッションが切れたとき"), /始め直す前に、上の6と同じく`outbox\/done\/`も確かめる/u);
+});
+
 test("チームIDが copilot になるときは、受信箱と送信箱のディレクトリと重ならないよう copilot-2 にする", () => {
   assert.match(section(skill, "チームのファイル"), /チームIDが`copilot`になるとき.*`copilot-2`から/u);
 });
