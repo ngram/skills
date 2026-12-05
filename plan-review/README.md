@@ -1,9 +1,9 @@
 <!-- skills:readme:begin（scripts/sync-skills.mjs が生成する。このブロックは手で編集しない） -->
 # plan-review
 
-> CodexかClaudeによる、plan/配下のPlanファイルのレビュー。レビューする側は引数か環境変数で選び、既定ではcodexにログイン済みならCodex、そうでなければClaude（claude -p）を使う。Codexが使えなければ、同じ回のままClaudeに切り替え、その日はClaudeを選ぶ。履歴をplan/.reviews/に残し、差分を表示する。Planの「外部との入出力」と「実現すること・しないこと」を前提に、レビューする側に指摘を重大度で分けさせ、「重大」の指摘が無くなった時点で終える。ユーザーが/plan-reviewと明示的に指示したときだけ使う。
+> Codex、Claude、Copilotによる、plan/配下のPlanファイルのレビュー。レビューする側は引数か環境変数で選び、既定ではcodexにログイン済みならCodex、そうでなければClaude（claude -p）を使う。Codexが使えなければ、同じ回のままClaudeに切り替え、その日はClaudeを選ぶ。履歴をplan/.reviews/に残し、差分を表示する。Planの「外部との入出力」と「実現すること・しないこと」を前提に、レビューする側に指摘を重大度で分けさせ、「重大」の指摘が無くなった時点で終える。ユーザーが/plan-reviewと明示的に指示したときだけ使う。
 
-必要なもの：Claude Code（手元とクラウドセッション）向け（引数の置換とdisable-model-invocationを使う）。bashと、codex CLIかclaude CLIが必要。claude.aiのチャットは対象外
+必要なもの：Claude Code（手元とクラウドセッション）向け（引数の置換とdisable-model-invocationを使う）。bashと、codex CLI、claude CLI、copilot CLIのどれかが必要。claude.aiのチャットは対象外
 
 ## インストール
 
@@ -80,6 +80,7 @@ Skillの内容は[SKILL.md](./SKILL.md)にある。
 - 手元のClaude Code：`/plan-review`（プラグインとして入れたときは`/plan-review:plan-review`）
 - クラウドセッション（claude.aiに入れたSkill）：`/anthropic-skills:plan-review`
 - レビューする側の指定：`/plan-review --reviewer claude 20250621_my-feature`。指定しないときは、`codex`にログイン済みならCodex、そうでなければClaude
+- Copilotでレビューする：`/plan-review --reviewer copilot`。Copilot CLI（`npm install -g @github/copilot`で入れ、`copilot login`でログイン）とCopilotの契約が要る。1回のレビューでプレミアムリクエストを使い、今の契約ではモデルが自動で選ばれる（`PLAN_REVIEW_COPILOT_MODEL`で指定もできる）。指定しないとき（`auto`）は、Copilotを選ばない。Copilotが使えなければ、同じ回のままClaudeでレビューし直す
 - Codexが使えないとき（利用上限、使えないモデル、認証の失敗など）：同じ回のままClaudeでレビューし直す。その日（手元の日付）のうちは、指定しなければCodexを呼ばずにClaudeを選ぶ。`/plan-review --recheck`で、Codexを確かめ直す。Codexの実行ログは`plan/.reviews/<Plan>/rNN_review.codex.log`に残る
 
 モデルと推論の強さを変える環境変数は、[SKILL.md](./SKILL.md)の「レビューする側とモデルの選び方」にある。

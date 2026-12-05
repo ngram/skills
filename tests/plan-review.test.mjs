@@ -63,6 +63,28 @@ fi
 exit "\${FAKE_STATUS:-0}"
 `;
 
+// 偽の copilot。受け取った引数を記録し、-p の値の「: 」の後ろのパスのファイル（プロンプトの写し）を読んで記録する。
+// --usage-output-file のファイルに利用量のJSONを書き、FAKE_COPILOT_* か FAKE_* の環境変数で決めた出力と終了コードを返す。
+const FAKE_COPILOT = `#!/bin/bash
+printf '%s\\n' "$@" > "$FAKE_DIR/copilot.args"
+USAGE=""
+PROMPT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p) PROMPT="$2"; shift ;;
+    --usage-output-file) USAGE="$2"; shift ;;
+  esac
+  shift
+done
+PROMPT_PATH="\${PROMPT##*: }"
+if [ -f "$PROMPT_PATH" ]; then cp "$PROMPT_PATH" "$FAKE_DIR/copilot.prompt"; fi
+if [ -n "$USAGE" ] && [ -z "\${FAKE_COPILOT_NO_USAGE:-}" ]; then
+  printf '{\\n  "totalPremiumRequestCost": 1,\\n  "currentModel": "fake-copilot-model"\\n}\\n' > "$USAGE"
+fi
+printf '%s\\n' "\${FAKE_COPILOT_OUTPUT:-\${FAKE_OUTPUT:-指摘なし。}}"
+exit "\${FAKE_COPILOT_STATUS:-\${FAKE_STATUS:-0}}"
+`;
+
 // 偽の uname。テストを動かす OS によらず、FAKE_UNAME（既定は Linux）を返す。
 const FAKE_UNAME = `#!/bin/bash
 echo "\${FAKE_UNAME:-Linux}"
@@ -84,7 +106,7 @@ function workspace(commands) {
   mkdirSync(join(dir, "fakebin"));
   mkdirSync(join(dir, "fake"));
   const always = ["uname", "git"];
-  for (const [name, body] of [["codex", FAKE_CODEX], ["claude", FAKE_CLAUDE], ["uname", FAKE_UNAME], ["git", FAKE_GIT]]) {
+  for (const [name, body] of [["codex", FAKE_CODEX], ["claude", FAKE_CLAUDE], ["copilot", FAKE_COPILOT], ["uname", FAKE_UNAME], ["git", FAKE_GIT]]) {
     if (!always.includes(name) && !commands.includes(name)) continue;
     writeFileSync(join(dir, "fakebin", name), body);
     chmodSync(join(dir, "fakebin", name), 0o755);
@@ -463,4 +485,64 @@ test("--recheck は記録を消して確かめ直し、明示した codex は記
   r = choose("--reviewer codex", { cache: `${today()}\t終了コード1\n` });
   assert.equal(r.reviewer, "codex");
   assert.match(r.stdout, /注意: 今日はcodexが使えなかった記録があります（終了コード1）。明示して選んだので試し/u);
+});
+// Copilot をレビューする側にする（--reviewer copilot）。
+test("copilot は、引数か環境変数で明示したときだけ選び、auto では選ばない。copilot が無ければ中断する", { skip }, () => {
+  let r = choose("--reviewer copilot 20250621_x", { commands: ["codex", "claude", "copilot"] });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.reviewer, "copilot");
+  r = choose("", { commands: ["codex", "claude", "copilot"], env: { PLAN_REVIEW_REVIEWER: "copilot" } });
+  assert.equal(r.reviewer, "copilot");
+  r = choose("", { commands: ["claude", "copilot"] });
+  assert.equal(r.reviewer, "claude", "auto は copilot を選ばない");
+  r = choose("--reviewer copilot", { commands: ["claude"] });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout, /copilotコマンドが見つかりません/u);
+  r = choose("--reviewer gemini");
+  assert.match(r.stdout, /codex、claude、copilot、autoのどれかにしてください/u);
+});
+
+test("Copilot には、プロンプトの写しのパスを -p で渡し、読むツールだけに絞り、実行のあとに写しを消す", { skip }, () => {
+  const r = review("copilot", { commands: ["copilot", "claude"], env: { FAKE_OUTPUT: "1. 指摘\nVERDICT: APPROVED" } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const args = read(r.dir, "fake/copilot.args").trim().split("\n");
+  assert.equal(args[0], "-p");
+  assert.equal(args[1], "次のファイルを読み、その指示に従ってください: plan/.reviews/sample/r01_prompt.copilot.md");
+  for (const a of ["-s", "--no-custom-instructions", "--no-auto-update", "--disallow-temp-dir", "--disable-builtin-mcps"]) assert.ok(args.includes(a), a);
+  assert.deepEqual(args.slice(args.indexOf("--available-tools"), args.indexOf("--available-tools") + 4), ["--available-tools", "view", "grep", "glob"]);
+  assert.match(args.join(" "), /--deny-tool shell --deny-tool write/u);
+  assert.ok(!args.includes("--model") && !args.includes("--reasoning-effort"), "環境変数が無ければ、モデルと推論の強さを渡さない");
+  assert.match(read(r.dir, "fake/copilot.prompt"), /実現すること：Planの本文/u, "プロンプトの写しを読める");
+  assert.ok(!existsSync(join(r.dir, "plan/.reviews/sample/r01_prompt.copilot.md")), "プロンプトの写しが残っている");
+  assert.equal(readFileSync(r.out, "utf8"), "1. 指摘\nVERDICT: APPROVED\n");
+  assert.match(r.stdout, /=== 使ったモデル ===\nmodel: fake-copilot-model\npremium requests: 1/u);
+  assert.match(r.log, /^plan-review copilot model: fake-copilot-model$/mu);
+  assert.match(r.log, /^plan-review copilot premium requests: 1$/mu);
+});
+
+test("Copilot のモデルと推論の強さは PLAN_REVIEW_COPILOT_* で渡す。利用量のファイルが無ければその旨を示す", { skip }, () => {
+  const r = review("copilot", { commands: ["copilot", "claude"], env: { PLAN_REVIEW_COPILOT_MODEL: "claude-sonnet-5.5", PLAN_REVIEW_COPILOT_EFFORT: "high", FAKE_COPILOT_NO_USAGE: "1" } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const args = read(r.dir, "fake/copilot.args");
+  assert.match(args, /^--model\nclaude-sonnet-5\.5\n--reasoning-effort\nhigh$/mu);
+  assert.match(r.stdout, /（利用量のファイルがありません: plan\/\.reviews\/sample\/r01_usage\.copilot\.json）/u);
+});
+
+test("Copilot が失敗すると、同じ回のまま Claude でレビューし直し、Copilot の実行ログを残し、Codex の記録は書かない", { skip }, () => {
+  const r = review("copilot", { commands: ["copilot", "claude"], env: { FAKE_COPILOT_STATUS: "1", FAKE_COPILOT_OUTPUT: "Model is not available", FAKE_OUTPUT: "1. 指摘\nVERDICT: REVISE" } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(readFileSync(r.out, "utf8"), "1. 指摘\nVERDICT: REVISE\n");
+  assert.match(r.stdout, /=== Copilotが使えなかったので（終了コード1）、Claudeでレビューし直します（Copilotの実行ログ: plan\/\.reviews\/sample\/r01_review\.copilot\.log） ===/u);
+  assert.match(r.stdout, /PLAN_REVIEW_COPILOT_MODEL : （未設定。Copilotの自動の選択）/u);
+  assert.doesNotMatch(r.stdout, /今日はCodexが使えないと記録しました/u);
+  assert.match(r.log, /^plan-review fallback: copilotが使えなかった（終了コード1）ので、claudeでレビューし直した。copilotの実行ログ: /mu);
+  assert.match(read(r.dir, "plan/.reviews/sample/r01_review.copilot.log"), /Model is not available/u);
+  assert.ok(!existsSync(join(r.dir, "cache", "codex-unavailable")), "Copilot の失敗で Codex の記録を書いた");
+});
+
+test("claude が無ければ、Copilot が失敗しても切り替えずに注意を出す", { skip }, () => {
+  const r = review("copilot", { commands: ["copilot"], env: { FAKE_COPILOT_STATUS: "1" } });
+  assert.match(r.stdout, /注意: Copilotが使えませんでした（終了コード1）。claudeコマンドが見つからないので/u);
+  assert.match(r.stdout, /copilotが終了コード1で終わりました/u);
+  assert.ok(!existsSync(r.out));
 });
