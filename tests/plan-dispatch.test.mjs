@@ -460,3 +460,92 @@ test("Copilot が報告を outbox/done/ に置いても、リーダーが待機�
 test("チームIDが copilot になるときは、受信箱と送信箱のディレクトリと重ならないよう copilot-2 にする", () => {
   assert.match(section(skill, "チームのファイル"), /チームIDが`copilot`になるとき.*`copilot-2`から/u);
 });
+
+test("割り当ての前に、前の報告の処理、ほかの担当中のタスク、タスクの状態の3つを確かめる", () => {
+  const rules = section(skill, "割り当てと報告の決まり");
+  assert.match(rules, /担当中のタスクは、`tasks\[\]\.worker`がそのワーカーで、`status`が`assigned`か`blocked`で、`closed`が`true`でないタスク/u);
+  assert.match(rules, /タスクの`worker`と`status`を正とし/u);
+  const check = section(skill, "割り当ての前の確認");
+  const items = check.split("\n").filter((l) => /^\d+\. /u.test(l));
+  assert.equal(items.length, 3);
+  assert.match(items[0], /`lastRequest\.answered`が`false`/u);
+  assert.match(items[0], /更新日時が`lastRequest\.sentAt`より新しいときだけ/u);
+  assert.match(items[1], /ほかの担当中のタスクがある/u);
+  assert.match(items[2], /`status`が`pending`でない/u);
+  assert.match(check, /利用者がワーカーを指定して頼んだとき/u);
+  // Copilot の招待し直しで assign を書き直すのは、新しい割り当てではない。
+  assert.match(check, /招待し直しの5）は、新しい割り当てではないので、この確認をしない/u);
+  // 手順の10、11の4、タスクの追加の3から、確認を指す。
+  const steps = section(skill, "リーダーの手順");
+  assert.match(steps.split("\n").find((l) => l.startsWith("10. ")), /割り当ての前の確認/u);
+  assert.match(steps, /4\. 先に終わる必要があるタスクがすべて終わったタスクを、空いているワーカーに割り当てる（割り当ての前の確認と/u);
+  assert.match(section(skill, "進行中のチームへのタスクの追加"), /割り当ての前の確認/u);
+});
+
+test("assign と answer の sentAt を、コマンドで取った日時で、team.json に書いてから送る", () => {
+  assert.match(section(skill, "チームのファイル"), /`lastRequest`（最後の依頼。`kind`、`task`、`answered`、`sentAt`/u);
+  const sent = section(skill, "依頼の日時");
+  assert.match(sent, /`node -e "console\.log\(new Date\(\)\.toISOString\(\)\)"`の出力/u);
+  assert.match(sent, /`team\.json`に`lastRequest`（`sentAt`を含む）を書いてから、依頼を送る/u);
+  const steps = section(skill, "リーダーの手順");
+  assert.match(steps, /`kind`は`assign`、`answered`は`false`、`sentAt`は送る日時/u);
+  // 12は、team.json を書き直してから answer を送る順にする。
+  const step12 = steps.split("\n").find((l) => l.startsWith("12. "));
+  assert.ok(step12.indexOf("`sentAt`は送る日時）に書き直してから") < step12.indexOf("`answer`のメッセージを"), "12で、answer を送ってから team.json を書いている");
+});
+
+test("担当中のタスクへの報告は lastRequest に対応しなくても処理し、割り込みの報告はすぐに記録する", () => {
+  const accept = section(skill, "報告の受け付け方");
+  assert.match(accept, /送り主の担当中のタスクへのものなら、`lastRequest`に対応しなくても処理する/u);
+  assert.match(accept, /`lastRequest\.answered`を`true`にするのは、そのタスクが`lastRequest\.task`と同じときだけ/u);
+  assert.match(accept, /ワーカーの`task`がそのタスクのときだけ/u);
+  const step11 = section(skill, "リーダーの手順").split("\n").find((l) => l.startsWith("    3. `team.json`のタスクを`done`にし"));
+  assert.match(step11, /ワーカーの`task`がこのタスクなら/u);
+  const interrupt = section(skill, "割り込んで届いた報告");
+  assert.match(interrupt, /その作業に戻る前に、タスクの`status`を`done`に/u);
+  assert.match(interrupt, /`delivery`は書き換えず、`planned`のまま残す/u);
+  assert.match(interrupt, /`unchecked-done`/u);
+  // Copilot の報告を捨てる条件を狭め、担当中のタスクへの報告は処理する。
+  const copilot = section(skill, "Copilotのワーカー");
+  assert.match(copilot, /Copilotの担当中のタスクへの`done`か`blocked`は、`lastRequest`に対応しなくても処理する/u);
+  assert.doesNotMatch(copilot, /Copilotの`lastRequest`に対応しない報告/u);
+  assert.match(section(skill, "Copilotのセッションが切れたとき"), /ワーカーの`lastRequest`を書き直したメッセージの種類（`task`はそのタスク、`answered`は`false`、`sentAt`は書き直す日時）にし、`status`を`working`にする/u);
+});
+
+test("参加し直しと、作業中のタスクの保留では、ワーカーの記録を担当中のタスクに合わせる", () => {
+  const join = section(skill, "参加の受け付け");
+  assert.match(join, /担当中のタスク（「割り当てと報告の決まり」）があるワーカーの参加し直し/u);
+  assert.match(join, /`idle`にせず、`answered`も`true`にしない/u);
+  assert.match(join, /`assign`を送り直す/u);
+  assert.match(section(skill, "実装状況の記録"), /`closed`を`true`にしたとき、担当のワーカーの`task`が同じタスクなら、ワーカーの`task`を空にし、`status`を`idle`にし、`lastRequest\.answered`を`true`にする/u);
+});
+
+test("突き合わせのスクリプトの使い方、実行する時機、ずれの直し方を SKILL.md に書く", () => {
+  const script = section(skill, "突き合わせのスクリプト");
+  assert.match(script, /node <このSkillのディレクトリ>\/scripts\/team_check\.mjs <ルート> <チームID> \[--gh\]/u);
+  assert.ok(existsSync(join(SKILL_DIR, "scripts", "team_check.mjs")), "scripts/team_check.mjs が無い");
+  assert.match(script, /ずれの有無によらず0/u);
+  // スクリプトが出す種類を、すべて直し方の表に持つ。
+  const source = read(SKILL_DIR, "scripts", "team_check.mjs");
+  const kinds = [...new Set([...source.matchAll(/emit\("([a-z-]+)"/gu)].map((m) => m[1]))];
+  assert.ok(kinds.length >= 10, `スクリプトの種類を読み取れない: ${kinds.join(", ")}`);
+  for (const k of kinds) assert.match(script, new RegExp(`^\\| \`${k}\` \\|`, "mu"), `直し方の表に ${k} が無い`);
+  // 実行する時機：10〜13の冒頭（--gh 無し）、手順の2、引き継ぎの3、状況を確かめて、手順の14（--gh 付き）。
+  const steps = section(skill, "リーダーの手順");
+  assert.match(steps, /突き合わせのスクリプトを`--gh`無しで実行し、出力されたずれを直す/u);
+  assert.match(steps.split("\n").find((l) => l.startsWith("2. ")), /突き合わせのスクリプトを`--gh`を付けて実行して/u);
+  assert.match(steps.split("\n").find((l) => l.startsWith("14. ")), /突き合わせのスクリプトを`--gh`を付けて実行し/u);
+  assert.match(section(skill, "引き継ぎ"), /3\. 突き合わせのスクリプトを`--gh`を付けて実行し/u);
+  assert.match(section(skill, "ワーカーがいなくなったとき"), /突き合わせのスクリプトを`--gh`を付けて実行し/u);
+  // マージを確かめる時機を縮め、メッセージを受けるたびには gh を呼ばない。
+  const record = section(skill, "実装状況の記録");
+  assert.doesNotMatch(record, /リーダーがメッセージか通知を受けて動くたび/u);
+  assert.match(record, /`pr-merged`と`pr-closed`で確かめる/u);
+  assert.match(read(SKILL_DIR, "README.md"), /`team\.json`とタスクのファイルの結果の節、PRの状態を突き合わせて直す/u);
+});
+
+test("worker.md で、作業中に2つ目の assign を受けたら、今のタスクを報告してから取りかかる", () => {
+  const run = section(worker, "割り当てられたタスクを実行する");
+  assert.match(run, /作業中に2つ目の`assign`を受け取ったら、今のタスクを終えて報告（`done`か`blocked`）を送ってから、2つ目に取りかかる/u);
+  assert.match(run, /報告は、タスクごとに別のメッセージで送る/u);
+});
