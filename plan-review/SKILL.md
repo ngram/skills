@@ -1,7 +1,7 @@
 ---
 name: plan-review
-description: CodexかClaudeによる、plan/配下のPlanファイルのレビュー。レビューする側は引数か環境変数で選び、既定ではcodexにログイン済みならCodex、そうでなければClaude（claude -p）を使う。履歴をplan/.reviews/に残し、差分を表示する。Planの「外部との入出力」と「実現すること・しないこと」を前提に、レビューする側に指摘を重大度で分けさせ、「重大」の指摘が無くなった時点で終える。ユーザーが/plan-reviewと明示的に指示したときだけ使う。
-argument-hint: "[--reviewer codex|claude|auto] [plan-file-name]"
+description: CodexかClaudeによる、plan/配下のPlanファイルのレビュー。レビューする側は引数か環境変数で選び、既定ではcodexにログイン済みならCodex、そうでなければClaude（claude -p）を使う。Codexが使えなければ、同じ回のままClaudeに切り替え、その日はClaudeを選ぶ。履歴をplan/.reviews/に残し、差分を表示する。Planの「外部との入出力」と「実現すること・しないこと」を前提に、レビューする側に指摘を重大度で分けさせ、「重大」の指摘が無くなった時点で終える。ユーザーが/plan-reviewと明示的に指示したときだけ使う。
+argument-hint: "[--reviewer codex|claude|auto] [--recheck] [plan-file-name]"
 disable-model-invocation: true
 compatibility: Claude Code（手元とクラウドセッション）向け（引数の置換とdisable-model-invocationを使う）。bashと、codex CLIかclaude CLIが必要。claude.aiのチャットは対象外
 license: MIT
@@ -91,14 +91,15 @@ if [ ! -d "plan" ]; then
 fi
 ```
 
-次に、レビューする側を決める。引数（`$ARGUMENTS`）から`--reviewer`の値を取り出し、残りをPlanのファイル名（`PLAN_ARG`）にする。
-値は、引数、環境変数`PLAN_REVIEW_REVIEWER`、既定の`auto`の順に決める。`auto`は、`codex`が`PATH`にあってログイン済みならCodex、そうでなければClaudeにする。
+次に、レビューする側を決める。引数（`$ARGUMENTS`）から`--reviewer`の値と`--recheck`を取り出し、残りをPlanのファイル名（`PLAN_ARG`）にする。
+値は、引数、環境変数`PLAN_REVIEW_REVIEWER`、既定の`auto`の順に決める。`auto`は、`codex`が`PATH`にあってログイン済みならCodex、そうでなければClaudeにする。ただし、今日（手元の日付）のうちにCodexが使えなかった記録（ステップ4で書く）があれば、Codexを呼ばずにClaudeにする。`--recheck`を付けると、その記録を消して確かめ直す。
 
 ```bash
 # レビューする側を決める
 ARGS="$ARGUMENTS"
 REVIEWER_ARG=""
 PLAN_ARG=""
+RECHECK=""
 # 位置引数（ドル記号と数字）は使わない。Claude CodeはSkillの本文のそれを、引数のn番目で置き換えるため。
 WANT_VALUE=""
 set -f
@@ -111,6 +112,7 @@ for WORD in $ARGS; do
   case "$WORD" in
     --reviewer=*) REVIEWER_ARG="${WORD#--reviewer=}" ;;
     --reviewer) WANT_VALUE="yes" ;;
+    --recheck) RECHECK="yes" ;;
     *) PLAN_ARG="$WORD" ;;
   esac
 done
@@ -134,9 +136,25 @@ case "$REVIEWER" in
     exit 1 ;;
 esac
 
+# 今日のうちにCodexが使えなかった記録（ステップ4で書く。中身は「日付<タブ>理由」の1行）。--recheckを付けると消す。
+# 記録は利用者ごとの場所に置き、リポジトリには置かない。PLAN_REVIEW_CACHE_DIRで場所を変えられる。
+CACHE_FILE="${PLAN_REVIEW_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/plan-review}/codex-unavailable"
+if [ -n "$RECHECK" ]; then
+  rm -f "$CACHE_FILE"
+fi
+CODEX_DOWN=""
+if [ -f "$CACHE_FILE" ]; then
+  IFS=$'\t' read -r CACHED_DATE CACHED_REASON < "$CACHE_FILE" || true
+  if [ "${CACHED_DATE:-}" = "$(date +%F)" ]; then
+    CODEX_DOWN="${CACHED_REASON:-理由の記録なし}"
+  fi
+fi
+
 if [ "$REVIEWER" = "auto" ]; then
   if ! command -v codex >/dev/null 2>&1; then
     REVIEWER="claude"; HOW="${HOW}のauto（codexが無い）"
+  elif [ -n "$CODEX_DOWN" ]; then
+    REVIEWER="claude"; HOW="${HOW}のauto（今日はcodexが使えなかった: ${CODEX_DOWN}。確かめ直すときは--recheckを付ける）"
   elif ! codex login status >/dev/null 2>&1; then
     REVIEWER="claude"; HOW="${HOW}のauto（codexにログインしていない）"
   else
@@ -151,7 +169,11 @@ fi
 # 明示してCodexを選んだときは、ログインの確かめに失敗しても中断しない。
 # 環境変数のAPIキーだけで使っているときなど、codex login statusが失敗してもcodex execは動くことがあるため。
 if [ "$REVIEWER" = "codex" ] && ! codex login status >/dev/null 2>&1; then
-  echo "注意: codex login statusが失敗しました。ログインしていなければ、ステップ4でcodexが失敗します（${HOW}で選びました）。"
+  echo "注意: codex login statusが失敗しました。ログインしていなければ、ステップ4でcodexが失敗し、Claudeでレビューし直します（${HOW}で選びました）。"
+fi
+# 明示してCodexを選んだときは、今日の使えなかった記録があってもCodexを試す。失敗すれば、ステップ4でClaudeに切り替える。
+if [ "$REVIEWER" = "codex" ] && [ -n "$CODEX_DOWN" ]; then
+  echo "注意: 今日はcodexが使えなかった記録があります（${CODEX_DOWN}）。明示して選んだので試し、失敗すればClaudeでレビューし直します。"
 fi
 # Codexは、gitのリポジトリの外では「Not inside a trusted directory」と示して止まる。
 # 作ったばかりで、まだgit initしていないフォルダでもレビューできるよう、リポジトリでなければ作る。
@@ -362,70 +384,123 @@ EOF
 # モデルと推論の強さは、レビューする側ごとの環境変数で指定する。
 # 既定は、Codexがgpt-6.1-solとhigh、Claudeがopusとhigh。
 # Codex CLIの既定に任せると、CLIが古ければ古いモデルになり、推論の強さもgpt-6.1-solの既定のlowになるので、明示して渡す。
-if [ "$REVIEWER" = "codex" ]; then
-  MODEL="${PLAN_REVIEW_CODEX_MODEL:-gpt-6.1-sol}"
-  EFFORT="${PLAN_REVIEW_CODEX_EFFORT:-high}"
-  REVIEW_ARGS=(exec -s read-only -m "$MODEL" -c "model_reasoning_effort=$EFFORT")
-  # Windowsでは、サンドボックスの方式をunelevated（制限付きトークン）にする。elevated（サンドボックス用のユーザー）は、
-  # コマンドを起動する前の準備（setup refresh）が、Codexのデスクトップアプリが開いているファイルで失敗することがあり、
-  # そのときCodexはリポジトリを読めないまま応答を返す。-s read-onlyの書き込みの禁止は、unelevatedでも保たれる。
-  # PLAN_REVIEW_CODEX_WINDOWS_SANDBOXをconfigにすると、~/.codex/config.tomlの設定に従う。
-  case "${OS:-}:$(uname -s 2>/dev/null)" in
-    Windows_NT:*|*:MINGW*|*:MSYS*|*:CYGWIN*)
-      SANDBOX="${PLAN_REVIEW_CODEX_WINDOWS_SANDBOX:-unelevated}"
-      if [ "$SANDBOX" != "config" ]; then
-        REVIEW_ARGS+=(-c "windows.sandbox=\"$SANDBOX\"")
-      fi ;;
-  esac
-else
-  MODEL="${PLAN_REVIEW_CLAUDE_MODEL:-opus}"
-  EFFORT="${PLAN_REVIEW_CLAUDE_EFFORT:-high}"
-  # ツールは読むものだけを渡す。--restrictedは、利用者とプロジェクトの設定ファイル（hooksや許可の設定）を読まず、
-  # ファイルのツールを作業ディレクトリの中に限る。--strict-mcp-configは、MCPサーバーを読み込まない。
-  REVIEW_ARGS=(-p --model "$MODEL" --effort "$EFFORT" --tools "Read,Grep,Glob" --restricted --strict-mcp-config --no-session-persistence)
-fi
+set_review_args() {
+  if [ "$REVIEWER" = "codex" ]; then
+    MODEL="${PLAN_REVIEW_CODEX_MODEL:-gpt-6.1-sol}"
+    EFFORT="${PLAN_REVIEW_CODEX_EFFORT:-high}"
+    REVIEW_ARGS=(exec -s read-only -m "$MODEL" -c "model_reasoning_effort=$EFFORT")
+    # Windowsでは、サンドボックスの方式をunelevated（制限付きトークン）にする。elevated（サンドボックス用のユーザー）は、
+    # コマンドを起動する前の準備（setup refresh）が、Codexのデスクトップアプリが開いているファイルで失敗することがあり、
+    # そのときCodexはリポジトリを読めないまま応答を返す。-s read-onlyの書き込みの禁止は、unelevatedでも保たれる。
+    # PLAN_REVIEW_CODEX_WINDOWS_SANDBOXをconfigにすると、~/.codex/config.tomlの設定に従う。
+    case "${OS:-}:$(uname -s 2>/dev/null)" in
+      Windows_NT:*|*:MINGW*|*:MSYS*|*:CYGWIN*)
+        SANDBOX="${PLAN_REVIEW_CODEX_WINDOWS_SANDBOX:-unelevated}"
+        if [ "$SANDBOX" != "config" ]; then
+          REVIEW_ARGS+=(-c "windows.sandbox=\"$SANDBOX\"")
+        fi ;;
+    esac
+  else
+    MODEL="${PLAN_REVIEW_CLAUDE_MODEL:-opus}"
+    EFFORT="${PLAN_REVIEW_CLAUDE_EFFORT:-high}"
+    # ツールは読むものだけを渡す。--restrictedは、利用者とプロジェクトの設定ファイル（hooksや許可の設定）を読まず、
+    # ファイルのツールを作業ディレクトリの中に限る。--strict-mcp-configは、MCPサーバーを読み込まない。
+    REVIEW_ARGS=(-p --model "$MODEL" --effort "$EFFORT" --tools "Read,Grep,Glob" --restricted --strict-mcp-config --no-session-persistence)
+  fi
+}
 
-# 実行ログの先頭に、レビューする側と指定したモデルを書く。
-{
-  echo "plan-review reviewer: ${REVIEWER}"
-  echo "plan-review model: ${MODEL}"
-  echo "plan-review effort: ${EFFORT}"
-  echo "plan-review args: ${REVIEW_ARGS[*]}"
-  echo "----"
-} > "$REVIEW_LOG"
+# レビューする側（REVIEWER）に1回レビューさせる。結果は、REVIEW_STATUS（終了コード）、REVIEW_OUT（成功したときだけ作る）、
+# TOOL_FAILURE（Codexがコマンドを起動できなかった跡）に残る。
+run_review() {
+  set_review_args
 
-# 最後の応答だけを一時ファイルに書き、見出しやエラーの出力はrNN_review.logに書く。
-# 応答は次の回のプロンプトに添付するので、実行ログを混ぜない。
-rm -f "$REVIEW_TMP"
-if [ "$REVIEWER" = "codex" ]; then
-  codex "${REVIEW_ARGS[@]}" -o "$REVIEW_TMP" - < "$PROMPT_FILE" >> "$REVIEW_LOG" 2>&1
-else
-  claude "${REVIEW_ARGS[@]}" < "$PROMPT_FILE" > "$REVIEW_TMP" 2>> "$REVIEW_LOG"
-fi
-REVIEW_STATUS=$?
-
-# 0で終わり、応答が空でなければ、rNN_review.mdにする。そうでなければ、出力をレビュー結果として扱わない。
-# claudeはエラーの文も標準出力に書くので、一時ファイルの中身を実行ログに移して消す。
-# このときrNN_review.mdは作られず、ステップ5の判定はUNKNOWNになり、次の回にも添付されない。
-if [ "$REVIEW_STATUS" -eq 0 ] && [ -s "$REVIEW_TMP" ]; then
-  mv "$REVIEW_TMP" "$REVIEW_OUT"
-elif [ -f "$REVIEW_TMP" ]; then
+  # 実行ログの先頭に、レビューする側と指定したモデルを書く。Claudeに切り替えたときは、その理由とCodexの実行ログの場所も書く。
   {
-    echo "---- 応答（終了コード${REVIEW_STATUS}。0以外で終わったか、応答が空のため、レビュー結果として扱わない）"
-    cat "$REVIEW_TMP"
-  } >> "$REVIEW_LOG"
-  rm -f "$REVIEW_TMP"
-fi
+    echo "plan-review reviewer: ${REVIEWER}"
+    echo "plan-review model: ${MODEL}"
+    echo "plan-review effort: ${EFFORT}"
+    echo "plan-review args: ${REVIEW_ARGS[*]}"
+    if [ -n "$FALLBACK_REASON" ]; then
+      echo "plan-review fallback: codexが使えなかった（${FALLBACK_REASON}）ので、claudeでレビューし直した。codexの実行ログ: ${CODEX_LOG}"
+    fi
+    echo "----"
+  } > "$REVIEW_LOG"
 
-# Codexがコマンドを起動できなかった跡を探す。このときCodexは、リポジトリを読めないまま0で終わり、応答を返す。
-# 跡が見つかれば、実行ログの末尾に印を書く。ステップ5は、この印があれば応答の判定を採らない。
-# Codexはプロンプトも実行ログに書くので、プロンプトと同じ行は除いて探す。Planがエラーの文面を引いていても誤らないように。
-TOOL_FAILURE=""
+  # 最後の応答だけを一時ファイルに書き、見出しやエラーの出力はrNN_review.logに書く。
+  # 応答は次の回のプロンプトに添付するので、実行ログを混ぜない。
+  rm -f "$REVIEW_TMP"
+  if [ "$REVIEWER" = "codex" ]; then
+    codex "${REVIEW_ARGS[@]}" -o "$REVIEW_TMP" - < "$PROMPT_FILE" >> "$REVIEW_LOG" 2>&1
+  else
+    claude "${REVIEW_ARGS[@]}" < "$PROMPT_FILE" > "$REVIEW_TMP" 2>> "$REVIEW_LOG"
+  fi
+  REVIEW_STATUS=$?
+
+  # 0で終わり、応答が空でなければ、rNN_review.mdにする。そうでなければ、出力をレビュー結果として扱わない。
+  # claudeはエラーの文も標準出力に書くので、一時ファイルの中身を実行ログに移して消す。
+  # このときrNN_review.mdは作られず、ステップ5の判定はUNKNOWNになり、次の回にも添付されない。
+  if [ "$REVIEW_STATUS" -eq 0 ] && [ -s "$REVIEW_TMP" ]; then
+    mv "$REVIEW_TMP" "$REVIEW_OUT"
+  elif [ -f "$REVIEW_TMP" ]; then
+    {
+      echo "---- 応答（終了コード${REVIEW_STATUS}。0以外で終わったか、応答が空のため、レビュー結果として扱わない）"
+      cat "$REVIEW_TMP"
+    } >> "$REVIEW_LOG"
+    rm -f "$REVIEW_TMP"
+  fi
+
+  # Codexがコマンドを起動できなかった跡を探す。このときCodexは、リポジトリを読めないまま0で終わり、応答を返す。
+  # 跡が見つかれば、実行ログの末尾に印を書く。ステップ5は、この印があれば応答の判定を採らない。
+  # Codexはプロンプトも実行ログに書くので、プロンプトと同じ行は除いて探す。Planがエラーの文面を引いていても誤らないように。
+  TOOL_FAILURE=""
+  if [ "$REVIEWER" = "codex" ]; then
+    TOOL_FAILURE=$(tr -d '\r' < "$REVIEW_LOG" | grep -v -x -F -f "$PROMPT_FILE" \
+      | grep -m 1 -E '^([0-9][0-9T:.Z+-]* +)?ERROR [^ ]+: error=exec_command failed|^Failed to create unified exec process' || true)
+    if [ -n "$TOOL_FAILURE" ]; then
+      echo "plan-review tool-failure: ${TOOL_FAILURE}" >> "$REVIEW_LOG"
+    fi
+  fi
+}
+
+FALLBACK_REASON=""
+CODEX_LOG=""
+run_review
+
+# Codexが使えなかったら（0以外で終わった、応答が空、コマンドを起動できなかった）、今日はCodexが使えないと記録し、
+# 同じ回のままClaudeでレビューし直す。autoでも、明示してCodexを選んだときも切り替え、切り替えたことを表示する。
+# Codexの実行ログはrNN_review.codex.logに移して残す。同じ回のrNN_review.logは、Claudeの実行ログになる。
 if [ "$REVIEWER" = "codex" ]; then
-  TOOL_FAILURE=$(tr -d '\r' < "$REVIEW_LOG" | grep -v -x -F -f "$PROMPT_FILE" \
-    | grep -m 1 -E '^([0-9][0-9T:.Z+-]* +)?ERROR [^ ]+: error=exec_command failed|^Failed to create unified exec process' || true)
-  if [ -n "$TOOL_FAILURE" ]; then
-    echo "plan-review tool-failure: ${TOOL_FAILURE}" >> "$REVIEW_LOG"
+  if [ "$REVIEW_STATUS" -ne 0 ]; then
+    FALLBACK_REASON="終了コード${REVIEW_STATUS}"
+  elif [ ! -f "$REVIEW_OUT" ]; then
+    FALLBACK_REASON="応答が空"
+  elif [ -n "$TOOL_FAILURE" ]; then
+    FALLBACK_REASON="コマンドを起動できず、リポジトリを読めなかった"
+  fi
+fi
+if [ -n "$FALLBACK_REASON" ]; then
+  CACHE_DIR="${PLAN_REVIEW_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/plan-review}"
+  if mkdir -p "$CACHE_DIR" 2>/dev/null; then
+    printf '%s\t%s\n' "$(date +%F)" "$FALLBACK_REASON" > "$CACHE_DIR/codex-unavailable" 2>/dev/null || true
+  fi
+  if command -v claude >/dev/null 2>&1; then
+    CODEX_LOG="${REVIEW_DIR}/r${ROUND}_review.codex.log"
+    mv "$REVIEW_LOG" "$CODEX_LOG"
+    if [ -f "$REVIEW_OUT" ]; then
+      {
+        echo "---- 応答（Codexがコマンドを起動できなかったため、レビュー結果として扱わない）"
+        cat "$REVIEW_OUT"
+      } >> "$CODEX_LOG"
+      rm -f "$REVIEW_OUT"
+    fi
+    echo "=== Codexが使えなかったので（${FALLBACK_REASON}）、Claudeでレビューし直します（Codexの実行ログ: ${CODEX_LOG}） ==="
+    echo "PLAN_REVIEW_CODEX_MODEL : ${PLAN_REVIEW_CODEX_MODEL:-（未設定。gpt-6.1-solを使った）}"
+    echo "PLAN_REVIEW_CODEX_EFFORT: ${PLAN_REVIEW_CODEX_EFFORT:-（未設定。highを使った）}"
+    echo "今日はCodexが使えないと記録しました。今日のうちは、autoでClaudeを選びます（確かめ直すときは--recheckを付けます）。"
+    REVIEWER="claude"
+    run_review
+  else
+    echo "注意: Codexが使えませんでした（${FALLBACK_REASON}）。claudeコマンドが見つからないので、Claudeに切り替えられません。"
   fi
 fi
 
@@ -471,9 +546,13 @@ if [ -f "$REVIEW_OUT" ] && command -v code >/dev/null 2>&1; then
 fi
 ```
 
-レビューする側が0以外で終わったときは、示した実行ログの末尾をもとに、どうするかをユーザーに委ねる。利用上限、使えないモデル、認証の失敗、ネットワークの拒否などが、ログの末尾に出る。
+Codexでレビューして使えなかったとき（0以外で終わった、応答が空、コマンドを起動できなかった）は、このコードブロックの中で、同じ回のままClaudeでレビューし直す。`auto`で選んだときも、`--reviewer codex`か`PLAN_REVIEW_REVIEWER=codex`で明示したときも切り替える。明示したときも、レビューを止めるより、別の側で続けるほうが利用者の目的に合うためである。切り替えたことと理由は、表示と、Claudeの実行ログ（`rNN_review.log`）の先頭の`plan-review fallback:`の行に残る。Codexの実行ログは、`rNN_review.codex.log`に移して残す。`claude`コマンドが無ければ、切り替えずに、下のとおりユーザーに委ねる。
 
-やり直すときは、ステップ3に戻り、`ROUND`を1つ増やした新しい回で行う。同じ回のままこのコードブロックを実行し直すと、その回の実行ログ（`rNN_review.log`）が上書きされ、失敗の記録が消える。前の回の応答は、応答の無い回を飛ばして探すので、失敗した回をはさんでも添付される。
+Codexが使えなかったときは、今日（手元の日付）のうちはCodexが使えないと、利用者ごとの場所（`PLAN_REVIEW_CACHE_DIR`、無ければ`${XDG_CACHE_HOME:-~/.cache}/plan-review/`）の`codex-unavailable`に記録する。ステップ1は、記録が今日の日付なら、`auto`でCodexを呼ばずにClaudeを選ぶ。日付が変われば、記録は使われない。使えたことは記録しない。使えたあとでも、利用上限などで同じ日に使えなくなることがあり、そのときはステップ4の失敗で記録されるためである。
+
+レビューする側が0以外で終わり、切り替えられなかったとき（Claudeでも失敗した、`claude`が無い）は、示した実行ログの末尾をもとに、どうするかをユーザーに委ねる。利用上限、使えないモデル、認証の失敗、ネットワークの拒否などが、ログの末尾に出る。
+
+やり直すときは、ステップ3に戻り、`ROUND`を1つ増やした新しい回で行う。同じ回のままこのコードブロックを実行し直すと、その回の実行ログ（`rNN_review.log`）が上書きされ、失敗の記録が消える（Claudeに切り替えたときは、Codexの実行ログを`rNN_review.codex.log`に移してから上書きするので、消えない）。前の回の応答は、応答の無い回を飛ばして探すので、失敗した回をはさんでも添付される。
 
 ### ステップ5：VERDICTを確かめる
 
@@ -617,6 +696,9 @@ Planを変えなかった場合（1回目でAPPROVEDだった場合）は、そ�
 # レビューする側を指定する
 /plan-review --reviewer claude 20250621_my-feature
 /plan-review --reviewer codex
+
+# 今日Codexが使えなかった記録を消して、Codexを確かめ直す
+/plan-review --recheck
 ```
 
 claude.aiに入れてクラウドセッションで使うときは、`/anthropic-skills:plan-review`の名前で呼ぶ。Claude Codeのプラグインとして入れたときは、`/plan-review:plan-review`になる。
@@ -626,11 +708,19 @@ claude.aiに入れてクラウドセッションで使うときは、`/anthropic
 レビューする側は、引数`--reviewer`、環境変数`PLAN_REVIEW_REVIEWER`、既定の`auto`の順に決まる（ステップ1）。
 `auto`は、`codex`が`PATH`にあって`codex login status`が成功すればCodex、そうでなければClaudeを選ぶ。Codexが入っていないクラウドセッションでは、Claudeになる。
 
+Codexが使えなかったときの扱いは、次のとおり（ステップ4）。
+
+- Codexでレビューして失敗したら（0以外で終わった、応答が空、コマンドを起動できなかった）、同じ回のままClaudeでレビューし直す。`auto`でも、明示して`codex`を選んだときも切り替え、切り替えたことを表示する
+- 失敗した日は、Codexが使えないと記録する。その日のうちは、`auto`でCodexを呼ばずにClaudeを選ぶ。明示して`codex`を選んだときは、記録があっても試す
+- 「1日」は、手元の日付（`date +%F`）で区切る。日付が変われば、Codexを確かめ直す。`--recheck`を付けると、記録を消して今すぐ確かめ直す
+- 記録は`${PLAN_REVIEW_CACHE_DIR}`、無ければ`${XDG_CACHE_HOME:-~/.cache}/plan-review/`の`codex-unavailable`に、「日付<タブ>理由」の1行で置く。リポジトリには置かない
+
 モデルと推論の強さは、レビューする側ごとの環境変数で指定する。空の値は、設定しないのと同じに扱う。
 
 | 環境変数 | 渡し方 | 設定しないとき |
 |---|---|---|
 | `PLAN_REVIEW_REVIEWER` | `codex`、`claude`、`auto`のどれか | `auto` |
+| `PLAN_REVIEW_CACHE_DIR` | Codexが使えなかった記録を置くディレクトリ | `${XDG_CACHE_HOME:-~/.cache}/plan-review` |
 | `PLAN_REVIEW_CODEX_MODEL` | `codex exec -m <値>` | `gpt-6.1-sol` |
 | `PLAN_REVIEW_CODEX_EFFORT` | `codex exec -c model_reasoning_effort=<値>` | `high` |
 | `PLAN_REVIEW_CODEX_WINDOWS_SANDBOX` | Windowsでの`codex exec -c windows.sandbox="<値>"`（`config`のときは渡さず、`config.toml`の設定） | `unelevated` |
