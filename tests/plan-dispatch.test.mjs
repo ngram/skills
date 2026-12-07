@@ -162,7 +162,7 @@ test("雛形のファイルがあり、SKILL.md がその名前で指す", () =>
 
 test("雛形の team.json が JSON として読め、mod と SKILL.md が使うキーを持つ", () => {
   const team = JSON.parse(read(SKILL_DIR, "assets", "team.json"));
-  for (const key of ["version", "teamId", "teamLetter", "status", "plan", "leader", "leaderRef", "leaderSessionId", "invokedAs", "maxAgents", "sessionsAtStart", "baselineStatus", "workers", "tasks", "updatedAt"]) {
+  for (const key of ["version", "teamId", "teamLetter", "status", "plan", "leader", "leaderRef", "leaderSessionId", "invokedAs", "maxAgents", "sessionsAtStart", "baselineStatus", "workers", "tasks", "asks", "updatedAt"]) {
     assert.ok(key in team, `team.json に ${key} が無い`);
     // 配列のキーは `workers[]` の形で書く。
     assert.match(section(skill, "チームのファイル"), new RegExp(`\`${key}(\\[\\])?\``, "u"), `SKILL.md に ${key} の説明が無い`);
@@ -237,7 +237,7 @@ test("todo の引数でToDoを足し、タスクにしない作業と残った�
   assert.match(section(skill, "引数"), /最初の語が`todo`：ToDoを扱う/u);
   const todo = section(skill, "ToDoの管理");
   assert.match(todo, /環境や優先度の都合で今は割り当てない作業があるとき：捨てずにToDoに足す/u);
-  assert.match(todo, /今のチームのタスクとして足し（「進行中のチームへのタスクの追加」）、`todo\.json`から外す/u);
+  assert.match(todo, /今のチームのタスクとして足し（「進行中のチームへのタスクの追加」）、`todo remove <ToDoのID>`で`todo\.json`から外す/u);
   assert.match(todo, /ToDoを、ほかの理由で黙って外さない/u);
   const steps = section(skill, "リーダーの手順");
   assert.match(steps, /今は割り当てない作業は、タスクにせず、捨てずにToDoに足す/u);
@@ -429,7 +429,7 @@ test("Copilot のセッションが切れたとき、状態のスクリプトで
   assert.match(lost, /`wait`が`stopped`で、Copilotの`lastRequest\.answered`が`false`なら、送信箱の待機を始め直す/u);
   // 3つの場面と、unknown の扱い。
   assert.match(lost, /\| 動いている \| `session`が`running` \|/u);
-  assert.match(lost, /\| 開き直せる \| `session`が`shutdown` \| ワーカーの`status`を`gone`にし/u);
+  assert.match(lost, /\| 開き直せる \| `session`が`shutdown` \| ワーカーの`status`を手で`gone`にし/u);
   assert.match(lost, /\| 開き直せない \| `session`が`missing`か/u);
   assert.match(lost, /`unknown`のとき：/u);
   assert.match(lost, /進捗のペインは、`gone`のCopilotのワーカーに「要再接続」と表示する/u);
@@ -482,16 +482,18 @@ test("割り当ての前に、前の報告の処理、ほかの担当中のタ�
   assert.match(section(skill, "進行中のチームへのタスクの追加"), /割り当ての前の確認/u);
 });
 
-test("assign と answer の sentAt を、コマンドで取った日時で、team.json に書いてから送る", () => {
+test("assign と answer の sentAt を、記録のスクリプトがミリ秒まで書き、team.json に書いてから送る", () => {
   assert.match(section(skill, "チームのファイル"), /`lastRequest`（最後の依頼。`kind`、`task`、`answered`、`sentAt`/u);
   const sent = section(skill, "依頼の日時");
-  assert.match(sent, /`node -e "console\.log\(new Date\(\)\.toISOString\(\)\)"`の出力/u);
-  assert.match(sent, /`team\.json`に`lastRequest`（`sentAt`を含む）を書いてから、依頼を送る/u);
+  assert.match(sent, /UTCのISO 8601、ミリ秒まで/u);
+  assert.match(sent, /リーダーが推測で書かず、スクリプトが書く/u);
+  assert.match(sent, /タスクのファイルを書き終えてから`assign`を実行し、`team\.json`に`lastRequest`（`sentAt`を含む）を書いてから、出力されたメッセージで依頼を送る/u);
+  assert.doesNotMatch(sent, /node -e/u, "日時をリーダーがコマンドで取る手順が残っている");
   const steps = section(skill, "リーダーの手順");
   assert.match(steps, /`kind`は`assign`、`answered`は`false`、`sentAt`は送る日時/u);
   // 12は、team.json を書き直してから answer を送る順にする。
   const step12 = steps.split("\n").find((l) => l.startsWith("12. "));
-  assert.ok(step12.indexOf("`sentAt`は送る日時）に書き直してから") < step12.indexOf("`answer`のメッセージを"), "12で、answer を送ってから team.json を書いている");
+  assert.ok(step12.indexOf("`sentAt`は送る日時）に書き直してから") < step12.indexOf("`answer`のメッセージとして"), "12で、answer を送ってから team.json を書いている");
 });
 
 test("担当中のタスクへの報告は lastRequest に対応しなくても処理し、割り込みの報告はすぐに記録する", () => {
@@ -502,7 +504,7 @@ test("担当中のタスクへの報告は lastRequest に対応しなくても�
   const step11 = section(skill, "リーダーの手順").split("\n").find((l) => l.startsWith("    3. `team.json`のタスクを`done`にし"));
   assert.match(step11, /ワーカーの`task`がこのタスクなら/u);
   const interrupt = section(skill, "割り込んで届いた報告");
-  assert.match(interrupt, /その作業に戻る前に、タスクの`status`を`done`に/u);
+  assert.match(interrupt, /その作業に戻る前に、`done`の操作で記録する。スクリプトが、タスクの`status`を`done`に/u);
   assert.match(interrupt, /`delivery`は書き換えず、`planned`のまま残す/u);
   assert.match(interrupt, /`unchecked-done`/u);
   // Copilot の報告を捨てる条件を狭め、担当中のタスクへの報告は処理する。
@@ -548,4 +550,107 @@ test("worker.md で、作業中に2つ目の assign を受けたら、今のタ�
   const run = section(worker, "割り当てられたタスクを実行する");
   assert.match(run, /作業中に2つ目の`assign`を受け取ったら、今のタスクを終えて報告（`done`か`blocked`）を送ってから、2つ目に取りかかる/u);
   assert.match(run, /報告は、タスクごとに別のメッセージで送る/u);
+});
+test("記録のスクリプトの使い方と、すべての操作を SKILL.md の表に持つ", () => {
+  const record = section(skill, "記録のスクリプト");
+  assert.match(record, /node <このSkillのディレクトリ>\/scripts\/team_update\.mjs <ルート> <チームIDか-> <操作> <引数>\.\.\./u);
+  assert.match(record, /0は記録した、1は引数の誤りかファイルを読み書きできない、2は決まりに反するので記録しなかった/u);
+  // スクリプトの先頭のコメントにある操作と、SKILL.md の表の操作が一致すること。
+  const source = read(SKILL_DIR, "scripts", "team_update.mjs");
+  const ops = [...source.matchAll(/^\/\/ {3}(todo (?:add|remove)|[a-z]+) /gmu)].map((m) => m[1]);
+  assert.ok(ops.length >= 20, `スクリプトの操作を読み取れない: ${ops.join(", ")}`);
+  const rows = [...record.matchAll(/^\| `([a-z ]+)` \|/gmu)].map((m) => m[1]);
+  assert.deepEqual([...rows].sort(), [...new Set(ops)].sort(), "SKILL.md の操作の表と、スクリプトの操作が違う");
+  // 手で書く場面を限り、それ以外はスクリプトで書く。
+  assert.match(record, /次のときだけは、操作が無いので、リーダーが`team\.json`を手で書く/u);
+  assert.match(section(skill, "守る決まり"), /手で書く場面（「記録のスクリプト」）を除いて、記録のスクリプトで書く/u);
+  assert.doesNotMatch(section(skill, "チームのファイル"), /いつもファイル全体を書き直す/u);
+});
+
+test("リーダーの手順の記録を、記録のスクリプトの操作で行い、出力のメッセージを送る", () => {
+  const steps = section(skill, "リーダーの手順");
+  const line = (n) => steps.split("\n").find((l) => l.startsWith(`${n}. `));
+  assert.match(line(5), /`tasks\[\]`と`workers\[\]`は空にする.*`add`で`tasks\[\]`に足す/u);
+  assert.match(steps, /1\. `assign <タスクID> <ワーカーID>`を実行する/u);
+  assert.match(steps, /2\. 出力の2行目と3行目を`assign`のメッセージとして/u);
+  assert.match(steps, /`done <タスクID> <一言>`で記録し、続けて`check <タスクID>`で`delivery`と`goal`を書き直す/u);
+  assert.match(line(12), /`blocked <タスクID> <一言>`で記録する/u);
+  assert.match(line(12), /`answer <タスクID> \[<答え>\]`/u);
+  assert.match(line(12), /`ask`で記録する/u);
+  assert.match(line(15), /`status stopped`/u);
+  assert.match(line(17), /`status done`/u);
+  assert.match(section(skill, "参加の受け付け"), /`join <ワーカーID> <セッション名> <セッションのID> \[--ref <参照>\]`/u);
+  assert.match(section(skill, "新しいタブの見つけ方と招待"), /`invite <ワーカーID> <セッション名> --ref <参照>`/u);
+  assert.match(section(skill, "ワーカーがいなくなったとき"), /`gone <ワーカーID>`/u);
+  // 実装状況の記録の表に、時点ごとの操作の列がある。
+  const record = section(skill, "実装状況の記録");
+  assert.match(record, /^\| 時点 \| 書く値 \| 操作 \|$/mu);
+  for (const op of ["add", "commit", "pr", "merged", "close"]) assert.match(record, new RegExp(`\\| \`${op}\``, "u"), `実装状況の記録の表に ${op} が無い`);
+  assert.match(record, /`close <タスクID> --hold <理由>`/u);
+});
+
+test("突き合わせの unrecorded-report と open-ask を、記録のスクリプトと報告のスクリプトで直す", () => {
+  const script = section(skill, "突き合わせのスクリプト");
+  const row = (kind) => script.split("\n").find((l) => l.startsWith(`| \`${kind}\` |`));
+  assert.match(row("unrecorded-report"), /`join`、`done`、`blocked`の操作で記録する/u);
+  assert.match(row("unrecorded-report"), /`discard <報告のファイル名>`/u);
+  assert.match(row("open-ask"), /`team_report\.mjs <ルート> <チームID> --asks`の出力/u);
+  assert.match(row("unchecked-done"), /`check <タスクID>`/u);
+  assert.match(row("pr-merged"), /`merged <タスクID>\.\.\.`/u);
+});
+
+test("判断待ちの事項を ask で記録し、答えは resolve、延ばしたら hold で ToDo に保留し、戻すときは --resume", () => {
+  const asks = section(skill, "判断待ちの事項と保留");
+  assert.match(asks, /`ask <タスクIDか-> <内容>`/u);
+  assert.match(asks, /`ask <タスクID> --plan <Planのファイル>`/u);
+  assert.match(asks, /`resolve <事項のID> <答えの要約>`/u);
+  assert.match(asks, /`team_report\.mjs <ルート> <チームID> --asks`を実行し、出力が空でなければ、返答の最後に並べる/u);
+  for (const v of ["keep", "drop", "hold"]) assert.match(asks, new RegExp(`\`--asks ${v}\``, "u"));
+  const hold = section(skill, "保留");
+  assert.match(hold, /`hold <事項のID> --summary <保留の理由>`/u);
+  assert.match(hold, /`close <タスクID> --hold <理由>`/u);
+  assert.match(hold, /返答のたびには尋ね直さない/u);
+  assert.match(hold, /`todo remove <ToDoのID> --resume`/u);
+  assert.match(hold, /元のチームが閉じていれば、`--resume`は終了コード2で止まる/u);
+  assert.match(section(skill, "チームのファイル"), /- `asks\[\]`：.*`heldAs`/u);
+});
+
+test("報告の書き方の決まりと報告のスクリプトの節が、team_file.mjs と team_report.mjs に合う", () => {
+  const rules = section(skill, "報告の書き方の決まり");
+  assert.match(rules, /`- T55（WA04）：題名`の形にする/u);
+  // ワーカー名の書き方は、team_file.mjs の workerLabel と同じ。
+  const shared = read(SKILL_DIR, "scripts", "team_file.mjs");
+  const formats = shared.match(/^\/\/ (WA04 \/ .*)$/mu)[1].split(" / ");
+  for (const f of formats) assert.ok(rules.includes(f === "WA04" ? "`WA04`" : `（${f}）`), `報告の書き方の決まりに「${f}」が無い`);
+  assert.match(rules, /`Copilot：WA03`/u);
+  assert.match(rules, /node <このSkillのディレクトリ>\/scripts\/team_report\.mjs <ルート> <チームID> \[--asks\] \[--todos\]/u);
+  // スクリプトが出す節を、すべて説明する。
+  const report = read(SKILL_DIR, "scripts", "team_report.mjs");
+  for (const name of ["利用者の答え待ち", "作業中", "進められない", "結果の確認待ち", "コミットかマージが残っている", "未割り当て", "空いているワーカー", "ToDo"]) {
+    assert.ok(report.includes(`"${name}"`), `team_report.mjs に「${name}」の節が無い`);
+    assert.match(rules, new RegExp(`^  - ${name}：`, "mu"), `報告の書き方の決まりに「${name}」の節の説明が無い`);
+  }
+  // まとめ（14、17、状況を確かめて）で報告のスクリプトを使う。
+  const steps = section(skill, "リーダーの手順");
+  for (const n of ["14", "17"]) assert.match(steps.split("\n").find((l) => l.startsWith(`${n}. `)), /報告のスクリプトの出力/u, `リーダーの手順の${n}で報告のスクリプトを使っていない`);
+  assert.match(section(skill, "ワーカーがいなくなったとき"), /報告のスクリプトの出力を使う/u);
+  assert.match(read(SKILL_DIR, "README.md"), /`T03（WA02）`のように担当のワーカーが付く/u);
+});
+
+test("ToDo は記録のスクリプトの todo add と todo remove で書き、保留の元を from と fromTeam に持つ", () => {
+  const todo = section(skill, "ToDoの管理");
+  for (const key of ["from", "fromTeam"]) assert.match(todo, new RegExp(`  - \`${key}\`：`, "u"), `SKILL.md に todos[].${key} の説明が無い`);
+  assert.match(todo, /- `lastNumber`：/u);
+  assert.match(todo, /手では書かず、記録のスクリプトの`todo add`と`todo remove`で書く/u);
+  assert.doesNotMatch(todo, /書く直前に読み直し、ファイル全体を書き直す/u);
+  assert.match(todo, /`todo remove <ToDoのID>`で`todo\.json`から外す/u);
+});
+
+test("進捗のペインの節が、報告の記録、リマインド、Askの節を説明する", () => {
+  const pane = section(skill, "進捗のペイン（mod）");
+  assert.match(pane, /`reports\/<受け取った日時>-<対象>-<種類>\.json`/u);
+  assert.match(pane, /Askの節/u);
+  assert.match(pane, /`報告あり（未記録）`/u);
+  assert.match(pane, /プロンプトの文脈に添える/u);
+  assert.match(section(skill, "チームのファイル"), /reports\/ +← 届いた報告/u);
 });
