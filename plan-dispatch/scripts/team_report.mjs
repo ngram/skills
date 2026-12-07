@@ -1,0 +1,180 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 ngram
+//
+// plan-dispatch のリーダーが、利用者にチームの状況を報告するときの一覧を、担当のワーカー名を付けた Markdown で出すスクリプト。
+// 依存パッケージは無く、Node.js 18 以降の標準機能だけで動く。ファイルは読むだけで、何も書かない。
+//
+// 使い方: node team_report.mjs <ルート> <チームID> [--asks] [--todos]
+//
+// - <ルート>：plan/.dispatch/ のあるディレクトリ（gitのメインの作業ツリーのルート）
+// - --asks：「利用者の答え待ち」の節だけを出す。--todos：「ToDo」の節だけを出す。両方を付けると、その2つを出す
+//
+// 出力：節ごとに「### <節の名前>」の見出しと、1行に1件の箇条書き。行の無い節は出さない。行が1つも無ければ何も出さない。
+//   Copilot のワーカーの行があれば、最初に「Copilot：WA03」の行を出す（ワーカーIDとの対応）。
+//   行の形は報告の書き方の決まり（「- T55（WA04）：題名」、補足は「 — 」でつなぐ）で、ワーカー名は team_file.mjs の taskRef と workerLabel が作る。
+// 終了コード：0は出力した（行が無いときも）、1は引数の誤りか team.json を読めない。
+//   todo.json を読めないときは、ToDo の節を出さずに、標準エラー出力に知らせ、ほかの節は出す（終了コードは0）。
+//
+// 節（条件の詳しいことは plan/20261207_plan-dispatch-leader-ledger.md の「報告のスクリプトの出力」）：
+// - 利用者の答え待ち：asks[] のうち、答えが空で保留にしていない事項
+// - 作業中：担当中のタスクで status が assigned
+// - 進められない：担当中のタスクで status が blocked（note を添える）
+// - 結果の確認待ち：status が done で、closed でなく、goal が planned でなく、delivery が planned（team_check.mjs の unchecked-done と同じ）
+// - コミットかマージが残っている：status が done で、closed でなく、delivery が goal に届いていない（結果の確認待ちを除く）
+// - 未割り当て：status が pending で、closed でない（先に終わる必要があるタスクが残っていれば添える）
+// - 空いているワーカー：status が idle のワーカー
+// - ToDo：todo.json の ToDo。保留から入ったもの（from がある）には、「TD09（保留、T55、WA02）」の形で印と元を添える
+// どのタスクにも delivery が無いチーム（今までの team.json）では、結果の確認待ちと、コミットかマージが残っているの節を出さない。
+
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import { asksOf, copilotLegend, isActiveTask, isOpenAsk, readTeam, readTodo, taskRef, tasksOf, teamPath, workerLabel, workersOf } from "./team_file.mjs";
+
+const USAGE = "使い方: node team_report.mjs <ルート> <チームID> [--asks] [--todos]";
+const FLAGS = new Set(["--asks", "--todos"]);
+
+// 実装状況の段階の順と、補足に書く語。
+const DELIVERY_ORDER = ["planned", "implemented", "committed", "merged"];
+const DELIVERY_LABEL = { planned: "Plan済み", implemented: "実装済み", committed: "コミット済み", merged: "マージ済み" };
+
+// タスクが終わったか（先に終わる必要があるタスクの判定に使う）。
+const isFinished = (t) => t.status === "done" || t.closed === true;
+
+// 「- <ref>：<題名>」の行。題名が無ければ、ref だけにする。補足は「 — 」でつなぐ。
+function line(ref, title, extra) {
+  const head = typeof title === "string" && title !== "" ? `${ref}：${title}` : ref;
+  return `- ${head}${extra ? ` — ${extra}` : ""}`;
+}
+
+// 保留から入った ToDo の元の、ワーカー名。元のチームの team.json が読めなければ null。
+function heldWorker(root, teamId, team, todo) {
+  let src = team;
+  if (todo.fromTeam && todo.fromTeam !== teamId) {
+    try {
+      src = readTeam(root, todo.fromTeam);
+    } catch {
+      return null;
+    }
+  }
+  const from = todo.from;
+  const task = tasksOf(src).find((t) => t.id === from);
+  if (task !== undefined) return workerLabel(src, task.worker);
+  const ask = asksOf(src).find((a) => a.id === from);
+  if (ask !== undefined && typeof ask.task === "string" && ask.task !== "") {
+    const t = tasksOf(src).find((x) => x.id === ask.task);
+    return `${ask.task}、${workerLabel(src, t?.worker)}`;
+  }
+  return null;
+}
+
+// ToDo の行。保留から入ったものには「（保留、<元>、<ワーカー名>）」を添える。元のチームが違えば、元の前にチームIDを付ける。
+function todoLine(root, teamId, team, todo) {
+  if (typeof todo.from !== "string" || todo.from === "") return line(todo.id, todo.title);
+  const origin = todo.fromTeam && todo.fromTeam !== teamId ? `${todo.fromTeam}の${todo.from}` : todo.from;
+  const worker = heldWorker(root, teamId, team, todo);
+  return line(`${todo.id}（保留、${origin}${worker ? `、${worker}` : ""}）`, todo.title);
+}
+
+export function report(root, teamId, team, { asksOnly = false, todosOnly = false, todo = null } = {}) {
+  const all = !asksOnly && !todosOnly;
+  const tasks = tasksOf(team);
+  const tracked = tasks.some((t) => typeof t.delivery === "string");
+  const sections = [];
+  const add = (name, lines) => {
+    if (lines.length > 0) sections.push([name, lines]);
+  };
+
+  if (all || asksOnly) {
+    add(
+      "利用者の答え待ち",
+      asksOf(team)
+        .filter(isOpenAsk)
+        .map((a) => line(a.id, a.text, typeof a.task === "string" && a.task !== "" ? taskRef(team, a.task) : "")),
+    );
+  }
+  if (all) {
+    add("作業中", tasks.filter((t) => isActiveTask(t) && t.status === "assigned").map((t) => line(taskRef(team, t), t.title)));
+    add("進められない", tasks.filter((t) => isActiveTask(t) && t.status === "blocked").map((t) => line(taskRef(team, t), t.title, t.note)));
+    if (tracked) {
+      const unchecked = (t) => t.status === "done" && t.closed !== true && (t.goal ?? "merged") !== "planned" && t.delivery === "planned";
+      add("結果の確認待ち", tasks.filter(unchecked).map((t) => line(taskRef(team, t), t.title)));
+      const remaining = tasks.filter((t) => {
+        if (t.status !== "done" || t.closed === true || unchecked(t)) return false;
+        const have = DELIVERY_ORDER.indexOf(t.delivery);
+        const goal = DELIVERY_ORDER.indexOf(t.goal ?? "merged");
+        return have !== -1 && goal !== -1 && have < goal;
+      });
+      add(
+        "コミットかマージが残っている",
+        remaining.map((t) => {
+          const prs = Array.isArray(t.prs) && t.prs.length > 0 ? `、PR ${t.prs.map((n) => `#${n}`).join(", ")}` : "";
+          return line(taskRef(team, t), t.title, `${DELIVERY_LABEL[t.delivery]}${prs}`);
+        }),
+      );
+    }
+    add(
+      "未割り当て",
+      tasks
+        .filter((t) => t.status === "pending" && t.closed !== true)
+        .map((t) => {
+          const waiting = (Array.isArray(t.dependsOn) ? t.dependsOn : []).filter((id) => {
+            const d = tasks.find((x) => x.id === id);
+            return d === undefined || !isFinished(d);
+          });
+          return line(taskRef(team, t), t.title, waiting.length > 0 ? `${waiting.join("、")}の完了待ち` : "");
+        }),
+    );
+    add(
+      "空いているワーカー",
+      workersOf(team)
+        .filter((w) => w.status === "idle")
+        .map((w) => `- ${workerLabel(team, w.id)}`),
+    );
+  }
+  if ((all || todosOnly) && todo !== null) {
+    add("ToDo", todo.todos.map((d) => todoLine(root, teamId, team, d)));
+  }
+
+  if (sections.length === 0) return "";
+  const out = [];
+  const legend = copilotLegend(team);
+  if (legend !== null && sections.some(([, lines]) => lines.some((l) => l.includes("Copilot")))) out.push(legend, "");
+  for (const [name, lines] of sections) out.push(`### ${name}`, "", ...lines, "");
+  return out.join("\n");
+}
+
+function main(argv) {
+  const args = argv.filter((a) => !FLAGS.has(a));
+  if (args.length !== 2 || args.some((a) => a === "" || a.startsWith("--"))) {
+    console.error(USAGE);
+    return 1;
+  }
+  const [root, teamId] = args;
+  let team;
+  try {
+    team = readTeam(root, teamId);
+  } catch (err) {
+    console.error(`team.json を読めない: ${teamPath(root, teamId)}（${err?.message ?? err}）`);
+    return 1;
+  }
+  const asksOnly = argv.includes("--asks");
+  const todosOnly = argv.includes("--todos");
+  let todo = null;
+  if (!asksOnly || todosOnly) {
+    try {
+      todo = readTodo(root);
+    } catch (err) {
+      console.error(`ToDo の節を出さない（${err?.message ?? err}）`);
+    }
+  }
+  const text = report(root, teamId, team, { asksOnly, todosOnly, todo });
+  if (text !== "") process.stdout.write(text);
+  return 0;
+}
+
+// テストから report を読み込んだときは、main を実行しない。
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  process.exitCode = main(process.argv.slice(2));
+}
