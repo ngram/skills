@@ -197,6 +197,46 @@ test("--gh：すべて MERGED なら pr-merged、CLOSED があれば pr-closed�
   rmSync(root, { recursive: true, force: true });
 });
 
+test("unrecorded-report：reports/ に残っている報告のファイルごとに出す。done/ と名前の形に合わないファイルは数えない", () => {
+  const team = working();
+  team.workers.push({ id: "WA02", session: "WA02", status: "invited", task: "", lastRequest: { kind: "invite", answered: false } });
+  const root = setup(team, { T01: EMPTY_RESULT });
+  const reports = join(root, "plan", ".dispatch", TEAM_ID, "reports");
+  mkdirSync(join(reports, "done"), { recursive: true });
+  writeFileSync(join(reports, "20261207T135735123Z-T01-done.json"), JSON.stringify({ kind: "done", target: "T01", word: "雛形を直した", from: "WA01" }));
+  writeFileSync(join(reports, "20261207T135800000Z-WA02-join.json"), "{書きかけ");
+  writeFileSync(join(reports, "done", "20261207T120000000Z-T01-blocked.json"), "{}");
+  writeFileSync(join(reports, "memo.txt"), "x");
+  const r = run(root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(kinds(r.lines), ["unrecorded-report:-:WA02", "unrecorded-report:T01:WA01"]);
+  const done = r.lines.find((l) => l.task === "T01");
+  assert.match(done.detail, /reports\/20261207T135735123Z-T01-done\.json（done、一言「雛形を直した」、送り主 WA01）/u);
+  // 読めないファイルも、ファイル名から分かることで出す。
+  assert.match(r.lines.find((l) => l.worker === "WA02").detail, /（join）/u);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("open-ask：答えを待っている事項ごとに出す。答え済みと保留の事項、asks の無い team.json では出さない", () => {
+  const team = working();
+  team.asks = [
+    { id: "Q01", task: "T01", text: "保留の置き場所", askedAt: "2026-12-07T10:00:00.000Z", answer: "", answeredAt: "" },
+    { id: "Q02", task: "", text: "既定を有効にするか", askedAt: "2026-12-07T10:00:00.000Z" },
+    { id: "Q03", task: "T01", text: "答え済み", answer: "A にする", answeredAt: "2026-12-07T11:00:00.000Z" },
+    { id: "Q04", task: "T01", text: "保留にした", answer: "", heldAs: "H01" },
+  ];
+  let root = setup(team, { T01: EMPTY_RESULT });
+  const r = run(root);
+  assert.deepEqual(kinds(r.lines), ["open-ask:-:-", "open-ask:T01:WA01"]);
+  assert.match(r.lines.find((l) => l.task === "T01").detail, /^Q01：保留の置き場所（2026-12-07T10:00:00\.000Zに尋ねた）$/u);
+  rmSync(root, { recursive: true, force: true });
+
+  // asks が無い今までの team.json は、事項が無いものとして読む。
+  root = setup(working(), { T01: EMPTY_RESULT });
+  assert.deepEqual(run(root).lines, []);
+  rmSync(root, { recursive: true, force: true });
+});
+
 test("引数が誤っているか、team.json が読めなければ、1で終わる", () => {
   for (const args of [[], ["only-root"], ["a", "b", "--other"]]) {
     const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8" });

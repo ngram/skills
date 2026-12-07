@@ -30,30 +30,17 @@
 // - pr-merged（--gh のとき）：delivery が committed で、prs の PR がすべて MERGED
 // - pr-closed（--gh のとき）：delivery が committed で、prs にマージされずに閉じられた PR がある
 // - gh-unavailable（--gh のとき）：gh を実行できないか、PR の状態を読めない。このときは PR のずれを出さない
+// - unrecorded-report：チームの reports/ に、記録していない報告のファイルがある（mod が、リーダーのタブに届いた報告を書く）。
+//   報告のファイルごとに出す。task は対象がタスクIDのとき、worker は担当のワーカー（対象がワーカーIDならそのID）
+// - open-ask：team.json の asks[] に、答えを待っている事項（answer が空で、heldAs が無い）がある。事項ごとに出す
 //
 // 結果の節の要約は、「## 結果」の節の中の「### 要約」の、空でない行で判定する。雛形の括弧の文（「（ワーカーが…）」）は数えない。
+// team.json の読み込み、担当中のタスクの判定、報告のファイルの読み取りは、team_file.mjs を使う（書き込みの関数は読み込まない）。
 
 import { spawnSync } from "node:child_process";
-import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { asksOf, isActiveTask, isOpenAsk, listReports, readTaskFile, readTeam, tasksOf, teamPath, workersOf } from "./team_file.mjs";
 
 const USAGE = "使い方: node team_check.mjs <ルート> <チームID> [--gh]";
-
-// 結果の節の要約の、空でない行（雛形の括弧の文と、箇条書きの記号だけの行は除く）。
-export function summaryLines(markdown) {
-  const lines = markdown.replace(/\r\n/gu, "\n").split("\n");
-  const start = lines.findIndex((l) => /^## 結果\s*$/u.test(l));
-  if (start === -1) return [];
-  const end = lines.findIndex((l, i) => i > start && /^## /u.test(l));
-  const result = lines.slice(start + 1, end === -1 ? undefined : end);
-  const s = result.findIndex((l) => /^### 要約\s*$/u.test(l));
-  if (s === -1) return [];
-  const e = result.findIndex((l, i) => i > s && /^#{2,3} /u.test(l));
-  return result
-    .slice(s + 1, e === -1 ? undefined : e)
-    .map((l) => l.replace(/^\s*[-*]\s*/u, "").trim())
-    .filter((l) => l !== "" && !/^（.*）$/u.test(l));
-}
 
 // PR の状態を読む。読めなければ null。
 function prState(number) {
@@ -79,33 +66,25 @@ function main(argv) {
     return 1;
   }
   const [root, teamId] = args;
-  const teamDir = join(root, "plan", ".dispatch", teamId);
   let team;
   try {
-    team = JSON.parse(readFileSync(join(teamDir, "team.json"), "utf8"));
+    team = readTeam(root, teamId);
   } catch (err) {
-    console.error(`team.json を読めない: ${join(teamDir, "team.json")}（${err?.message ?? err}）`);
+    console.error(`team.json を読めない: ${teamPath(root, teamId)}（${err?.message ?? err}）`);
     return 1;
   }
-  const tasks = Array.isArray(team.tasks) ? team.tasks.filter((t) => t && typeof t.id === "string") : [];
-  const workers = Array.isArray(team.workers) ? team.workers.filter((w) => w && typeof w.id === "string") : [];
+  const tasks = tasksOf(team);
+  const workers = workersOf(team);
   const workerOf = new Map(workers.map((w) => [w.id, w]));
   const out = [];
   const emit = (kind, task, worker, detail) => out.push({ kind, task: task ?? null, worker: worker ?? null, detail });
 
-  const active = (t) => typeof t.worker === "string" && t.worker !== "" && (t.status === "assigned" || t.status === "blocked") && t.closed !== true;
+  const active = isActiveTask;
 
   // タスクのファイルの、要約と更新日時。読めなければ null。
   const fileCache = new Map();
   const taskFile = (id) => {
-    if (!fileCache.has(id)) {
-      const path = join(teamDir, "tasks", `${id}.md`);
-      try {
-        fileCache.set(id, { summary: summaryLines(readFileSync(path, "utf8")), mtimeMs: statSync(path).mtimeMs });
-      } catch {
-        fileCache.set(id, null);
-      }
-    }
+    if (!fileCache.has(id)) fileCache.set(id, readTaskFile(root, teamId, id));
     return fileCache.get(id);
   };
   const resultNote = (id) => {
@@ -158,6 +137,25 @@ function main(argv) {
         emit("idle-busy", w.task || null, w.id, w.task ? `ワーカーは working だが、task の${w.task}は担当中でない` : "ワーカーは working だが、task が空");
       }
     }
+  }
+
+  // 記録していない報告（reports/ に残っているファイル）。
+  const taskOf = new Map(tasks.map((t) => [t.id, t]));
+  for (const r of listReports(root, teamId)) {
+    const isTask = r.target.startsWith("T");
+    const task = isTask ? r.target : null;
+    const worker = isTask ? taskOf.get(r.target)?.worker || null : r.target;
+    const word = r.word !== "" ? `、一言「${r.word}」` : "";
+    const from = r.from !== "" ? `、送り主 ${r.from}` : "";
+    emit("unrecorded-report", task, worker, `reports/${r.name}（${r.kind}${word}${from}）を、まだ記録していない`);
+  }
+
+  // 答えを待っている事項。
+  for (const a of asksOf(team).filter(isOpenAsk)) {
+    const task = typeof a.task === "string" && a.task !== "" ? a.task : null;
+    const worker = task !== null ? taskOf.get(task)?.worker || null : null;
+    const at = typeof a.askedAt === "string" && a.askedAt !== "" ? `（${a.askedAt}に尋ねた）` : "";
+    emit("open-ask", task, worker, `${a.id}：${typeof a.text === "string" ? a.text : ""}${at}`);
   }
 
   if (gh) {

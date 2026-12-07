@@ -1,0 +1,179 @@
+// plan-dispatch/scripts/team_file.mjs（チームのファイルの読み書きと判定の共有のモジュール）の動作確認。
+// node --test tests/*.test.mjs で実行する。
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import {
+  activeTasksOf,
+  asksOf,
+  copilotLegend,
+  isActiveTask,
+  isOpenAsk,
+  listReports,
+  readHolds,
+  readTeam,
+  summaryLines,
+  taskRef,
+  tasksOf,
+  withLock,
+  workerLabel,
+  writeJsonAtomic,
+} from "../plan-dispatch/scripts/team_file.mjs";
+
+const MODULE = join(dirname(fileURLToPath(import.meta.url)), "..", "plan-dispatch", "scripts", "team_file.mjs");
+const temp = () => mkdtempSync(join(tmpdir(), "plan-dispatch-team-file-"));
+
+// 報告の書き方の決まりの例。mod の register.tsx の書き方も、同じ例で同じ結果になる（段3でそろえる）。
+const TEAM = {
+  workers: [
+    { id: "WA01", session: "WA01", status: "working", task: "T01" },
+    { id: "WA02", session: "skills-35", status: "gone", task: "T02" },
+    { id: "WA03", session: "copilot", status: "idle", task: "" },
+    { id: "WA05", session: "copilot", status: "gone", task: "T05" },
+  ],
+  tasks: [
+    { id: "T01", status: "assigned", worker: "WA01" },
+    { id: "T02", status: "assigned", worker: "WA02" },
+    { id: "T03", status: "pending", worker: null },
+    { id: "T04", status: "blocked", worker: "WA09" },
+    { id: "T05", status: "assigned", worker: "WA05" },
+    { id: "T06", status: "done", worker: "WA01" },
+    { id: "T07", status: "blocked", worker: "WA03", closed: true },
+  ],
+};
+
+test("ワーカー名の書き方：ワーカーID、未割り当て、いなくなった、Copilot、要再接続、記録に無いワーカー", () => {
+  assert.deepEqual(
+    tasksOf(TEAM).map((t) => taskRef(TEAM, t)),
+    ["T01（WA01）", "T02（WA02、いなくなった）", "T03（未割り当て）", "T04（WA09、記録に無いワーカー）", "T05（Copilot、要再接続）", "T06（WA01）", "T07（Copilot）"],
+  );
+  // セッション名（skills-35）ではなく、ワーカーIDを使う。
+  assert.equal(workerLabel(TEAM, "WA02"), "WA02、いなくなった");
+  assert.equal(workerLabel(TEAM, ""), "未割り当て");
+  assert.equal(taskRef(TEAM, "T01"), "T01（WA01）");
+  assert.equal(taskRef(TEAM, "T99"), "T99（未割り当て）");
+  assert.equal(copilotLegend(TEAM), "Copilot：WA03、WA05");
+  assert.equal(copilotLegend({ workers: [{ id: "WA01", session: "WA01" }] }), null);
+});
+
+test("担当中のタスクは、worker があり assigned か blocked で、closed でないもの", () => {
+  assert.deepEqual(tasksOf(TEAM).filter(isActiveTask).map((t) => t.id), ["T01", "T02", "T04", "T05"]);
+  assert.deepEqual(activeTasksOf(TEAM, "WA03").map((t) => t.id), [], "closed のタスクは数えない");
+  assert.deepEqual(activeTasksOf(TEAM, "WA01").map((t) => t.id), ["T01"]);
+});
+
+test("答えを待っている事項は、答えが空で、保留にしていないもの。asks の無い team.json は空として読む", () => {
+  const asks = asksOf({ asks: [{ id: "Q01" }, { id: "Q02", answer: "" }, { id: "Q03", answer: "A" }, { id: "Q04", heldAs: "H01" }, null, { text: "id が無い" }] });
+  assert.deepEqual(asks.filter(isOpenAsk).map((a) => a.id), ["Q01", "Q02"]);
+  assert.deepEqual(asksOf({}), []);
+  assert.deepEqual(tasksOf({ tasks: "壊れている" }), []);
+});
+
+test("結果の節の要約は、雛形の括弧の文と箇条書きの記号だけの行を数えない", () => {
+  assert.deepEqual(summaryLines("## 結果\n\n（ワーカーが…）\n\n### 要約\n\n（ワーカーが…）\n- \n\n### 変えたファイル\n\n- a.md\n"), []);
+  assert.deepEqual(summaryLines("# T\r\n\r\n## 結果\r\n\r\n### 要約\r\n\r\n直した。\r\n- 2行目\r\n\r\n### 変えたファイル\r\n"), ["直した。", "2行目"]);
+});
+
+test("team.json は書き換えずに読み、知らないキーも残す。読めなければ、パスを含む例外を投げる", () => {
+  const root = temp();
+  const dir = join(root, "plan", ".dispatch", "T1");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "team.json"), JSON.stringify({ version: 1, extra: { a: 1 } }));
+  assert.deepEqual(readTeam(root, "T1"), { version: 1, extra: { a: 1 } });
+  writeFileSync(join(dir, "team.json"), "{書きかけ");
+  assert.throws(() => readTeam(root, "T1"), /team\.json を読めない/u);
+  writeFileSync(join(dir, "team.json"), "[]");
+  assert.throws(() => readTeam(root, "T1"), /オブジェクトでない/u);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("holds.json が無ければ空の雛形、読めなければ例外", () => {
+  const root = temp();
+  assert.deepEqual(readHolds(root), { version: 1, holds: [], updatedAt: "" });
+  mkdirSync(join(root, "plan", ".dispatch"), { recursive: true });
+  writeFileSync(join(root, "plan", ".dispatch", "holds.json"), JSON.stringify({ version: 1, holds: [{ id: "H01", kind: "ask" }, { kind: "id が無い" }] }));
+  assert.deepEqual(readHolds(root).holds.map((h) => h.id), ["H01"]);
+  writeFileSync(join(root, "plan", ".dispatch", "holds.json"), "{");
+  assert.throws(() => readHolds(root), /holds\.json を読めない/u);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("報告のファイルを、受け取った順に、名前から対象と種類を読み取って返す", () => {
+  const root = temp();
+  const dir = join(root, "plan", ".dispatch", "T1", "reports");
+  assert.deepEqual(listReports(root, "T1"), [], "reports/ が無ければ空");
+  mkdirSync(join(dir, "done"), { recursive: true });
+  writeFileSync(join(dir, "20261207T2-WA02-join.json"), "{");
+  writeFileSync(join(dir, "20261207T1-T01-blocked.json"), JSON.stringify({ word: "判断に迷う", from: "WA01" }));
+  writeFileSync(join(dir, "20261207T3-T01-stop.json"), "{}");
+  writeFileSync(join(dir, "done", "20261207T0-T01-done.json"), "{}");
+  assert.deepEqual(listReports(root, "T1"), [
+    { name: "20261207T1-T01-blocked.json", receivedAt: "20261207T1", target: "T01", kind: "blocked", word: "判断に迷う", from: "WA01" },
+    { name: "20261207T2-WA02-join.json", receivedAt: "20261207T2", target: "WA02", kind: "join", word: "", from: "" },
+  ]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("書き出しは一時ファイルからのリネームで、一時ファイルを残さない", () => {
+  const root = temp();
+  const path = join(root, "team.json");
+  writeJsonAtomic(path, { version: 1, tasks: [] });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, tasks: [] });
+  writeJsonAtomic(path, { version: 1, tasks: [{ id: "T01" }] });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).tasks, [{ id: "T01" }]);
+  assert.deepEqual(readdirSync(root), ["team.json"]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("ロックは使い終えたら外し、例外でも外す。新しいロックは待ってから諦め、古いロックは消して取る", () => {
+  const root = temp();
+  const path = join(root, "team.json");
+  assert.equal(withLock(path, () => 42), 42);
+  assert.equal(existsSync(`${path}.lock`), false);
+  assert.throws(() => withLock(path, () => { throw new Error("失敗"); }), /失敗/u);
+  assert.equal(existsSync(`${path}.lock`), false);
+
+  writeFileSync(`${path}.lock`, "{}");
+  const started = Date.now();
+  assert.throws(() => withLock(path, () => 1, { waitMs: 200 }), /team\.json\.lock を取れない/u);
+  assert.ok(Date.now() - started >= 200, "待たずに諦めた");
+
+  const old = new Date(Date.now() - 60 * 1000);
+  utimesSync(`${path}.lock`, old, old);
+  assert.equal(withLock(path, () => "取れた"), "取れた");
+  assert.equal(existsSync(`${path}.lock`), false);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("2つのプロセスが同時にロックを取って書いても、両方の変更が残る", async () => {
+  const root = temp();
+  const path = join(root, "team.json");
+  writeJsonAtomic(path, { count: 0, by: [] });
+  const child = (name) =>
+    new Promise((resolve, reject) => {
+      const code =
+        `const m = await import(${JSON.stringify(pathToFileURL(MODULE).href)});\n` +
+        `const fs = await import("node:fs");\n` +
+        `for (let i = 0; i < 20; i++) m.withLock(${JSON.stringify(path)}, () => {\n` +
+        `  const d = JSON.parse(fs.readFileSync(${JSON.stringify(path)}, "utf8"));\n` +
+        `  d.count += 1; d.by.push(${JSON.stringify(name)});\n` +
+        `  m.writeJsonAtomic(${JSON.stringify(path)}, d);\n` +
+        `});\n`;
+      const p = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["ignore", "ignore", "pipe"] });
+      let err = "";
+      p.stderr.on("data", (d) => (err += d));
+      p.on("exit", (c) => (c === 0 ? resolve() : reject(new Error(err))));
+    });
+  await Promise.all([child("a"), child("b")]);
+  const d = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(d.count, 40);
+  assert.equal(d.by.filter((x) => x === "a").length, 20);
+  assert.equal(existsSync(`${path}.lock`), false);
+  rmSync(root, { recursive: true, force: true });
+});

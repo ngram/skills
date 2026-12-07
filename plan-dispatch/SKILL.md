@@ -229,6 +229,8 @@ node <このSkillのディレクトリ>/scripts/team_check.mjs <ルート> <チ�
 | `pr-merged` | `--gh`のとき、`committed`のタスクのPRがすべてマージ済み | `delivery`を`merged`にし、`doneAt`を書く |
 | `pr-closed` | `--gh`のとき、マージされずに閉じられたPRがある | 「実装状況の記録」の5のとおり |
 | `gh-unavailable` | `--gh`のとき、`gh`を実行できないか、PRの状態を読めない | `delivery`を書き直さず、PRの状態を確かめられなかったことを利用者に示す |
+| `unrecorded-report` | チームの`reports/`に、記録していない報告のファイルがある | リーダーの手順の11か12で処理する。記録したら、その報告のファイルを`reports/done/`に移す |
+| `open-ask` | `team.json`の`asks[]`に、答えを待っている事項がある | 利用者への返答の最後に、その事項を並べて尋ね直す |
 
 `unprocessed-result`の`detail`には、結果の節の要約の1行目が入る。報告が届かないまま11として処理するときは、これを`note`の元にする。
 
