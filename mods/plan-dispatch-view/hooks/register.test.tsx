@@ -77,8 +77,24 @@ function engine(
     gitConfig?: string
     // ルートからの相対パスで、あることにするファイル（Planのファイルなど）。
     exists?: string[]
+    // チームの reports/ のファイル。キーは「<チームのディレクトリ>/reports/<ファイル名>」、値は本文。
+    reports?: Record<string, string>
+    // Copilotの送信箱（plan/.dispatch/copilot/outbox）のファイル名。無ければ、送信箱が無いものとする。
+    outbox?: string[]
   } = {},
 ) {
+  // $.fs.write に渡したパス（「/work/repo」から）と本文。
+  const writes: { path: string; text: string }[] = []
+  // プロンプトの下まで届いた context。プロンプトごとに1つ。
+  const contexts: string[][] = []
+  // reports/ のファイルの一覧。キーは、チームのディレクトリの reports/ の絶対パス。
+  const reportDirs = new Map<string, string[]>()
+  for (const rel of Object.keys(options.reports ?? {})) {
+    const dir = `${BASE}/${rel.slice(0, rel.lastIndexOf('/'))}`
+    reportDirs.set(dir, [...(reportDirs.get(dir) ?? []), rel.slice(rel.lastIndexOf('/') + 1)])
+  }
+  const OUTBOX = `${BASE}/copilot/outbox`
+  const file = (name: string) => ({ name, kind: 'file', size: 0, mtimeMs: 0, isLink: false })
   const opened: string[] = []
   const paths: string[] = []
   // $.fs.read に渡したパスだけ。modがタスクのファイルを読まないことを確かめるために使う。
@@ -123,10 +139,16 @@ function engine(
     if (norm(e.path) === `${BASE}/todo.json`) return { value: options.todo !== undefined }
     if ((options.exists ?? []).some(rel => norm(e.path) === `${REPO}/${rel}`)) return { value: true }
     if (norm(e.path) === `${REPO}/.git/config`) return { value: options.gitConfig !== undefined }
+    if (reportDirs.has(norm(e.path))) return { value: true }
+    if (norm(e.path) === OUTBOX) return { value: options.outbox !== undefined }
     return { value: teams !== null && norm(e.path) === BASE }
   })
   on('fs.list', (_, e) => {
     paths.push(norm(e.path ?? ''))
+    const reports = reportDirs.get(norm(e.path ?? ''))
+    // reports/ の中の done/ は、記録した報告の置き場で、数えないことを確かめるために、いつも置く。
+    if (reports !== undefined) return { value: [...reports.map(file), { ...file('done'), kind: 'dir' }] }
+    if (norm(e.path ?? '') === OUTBOX) return { value: [...(options.outbox ?? []).map(file), { ...file('done'), kind: 'dir' }] }
     return {
       value: Object.keys(teams ?? {}).map(name => ({ name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })),
     }
@@ -155,6 +177,11 @@ function engine(
       if (body === undefined) throw new Error('ENOENT: todo.json')
       return { value: body }
     }
+    if (rel.includes('/reports/')) {
+      const body = options.reports?.[rel]
+      if (body === undefined) throw new Error(`ENOENT: ${rel}`)
+      return { value: body }
+    }
     if (rel.includes('/tasks/')) {
       const body = options.files?.[rel]
       if (body === undefined) throw new Error(`ENOENT: ${rel}`)
@@ -166,10 +193,22 @@ function engine(
     counts[name] = n + 1
     return { value: reads[Math.min(n, reads.length - 1)] ?? '' }
   })
-  on('prompt.submit', (_, e) => ({ text: e.text }))
+  // 既にあるファイルには書かない（ifVersion: 0）。reports に渡したファイルと、このテストで書いたファイルを、あるものとする。
+  on('fs.write', (_, e) => {
+    const path = norm(e.path)
+    const taken = writes.some(w => w.path === path) || Object.keys(options.reports ?? {}).some(rel => `${BASE}/${rel}` === path)
+    if (e.ifVersion === 0 && taken) return { value: { isSet: false, version: 1 } }
+    writes.push({ path, text: e.text })
+    return { value: { isSet: true, version: 1 } }
+  })
+  on('prompt.submit', (_, e) => {
+    contexts.push([...(e.context ?? [])])
+    return { text: e.text }
+  })
+  on('session.receive', (_, e) => ({ text: e.text }))
   on('command.run', () => ({ text: '' }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  return { opened, paths, readPaths, runs, toasts }
+  return { opened, paths, readPaths, runs, toasts, writes, contexts }
 }
 
 // 1つのチーム（20261115_sample）だけがあるときの teams。
@@ -1465,5 +1504,244 @@ test('session.repo が worktree のフォルダーを返すときも、その .g
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   expect(await ui.find({ type: 'Text', text: /^20261115_sample$/ }), 'メインの作業ツリーのチームを表示していない').toBeTruthy()
   expect(paths.filter(p => p.startsWith(`${WORKTREE}/plan`)), 'worktree の plan/.dispatch を探している').toEqual([])
+  await ui.unmount()
+})
+
+// ---- 届いた報告の記録と、リーダーのタブのリマインド ----
+
+// ワーカーのメッセージがリーダーのタブに届いたときの本文（T68で確かめた形）。
+const PEER = { kind: 'peer' } as const
+const message = (body: string, from = 'WA01') =>
+  `<cross-session-message from="11111111-1111-4111-8111-111111111111" from-name="${from}" from-mode="prompting">\n${body}\n</cross-session-message>`
+const REPORTS = `${BASE}/20261115_sample/reports`
+// 決まりの念押しの2行。どのプロンプトにも足す。
+const RULES = [
+  '決まり：このターンで利用者に判断を求めたら team_update.mjs の ask で記録し、答えを受けたら resolve、あとで決めると言われたら hold を実行する。',
+  '決まり：利用者への返答でタスクに初めて触れる箇所には、T55（WA04）の形で担当のワーカーを添える。',
+]
+const HEADER = 'plan-dispatch（チーム20261115_sample）の記録の状況。このタブがリーダーなので、modがプロンプトごとに足している。'
+
+test('リーダーのタブに届いた報告を、reports/ に、受け取った日時と対象と種類の名前で書き、配達は変えない', async ($, on) => {
+  const { writes } = engine(on, one(JSON.stringify(TEAM)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  const text = message('plan-dispatch 20261115_sample done T02\nテストを追加')
+  expect(await $.session.receive({ origin: PEER, text })).toEqual({ text })
+  expect(writes.length).toBe(1)
+  // 日時は「:」を含まない形（team_file.mjs の listReports が読む名前）。
+  expect(writes[0]?.path).toMatch(new RegExp(`^${REPORTS}/\\d{8}T\\d{9}Z-T02-done\\.json$`, 'u'))
+  const body = JSON.parse(writes[0]!.text)
+  expect({ ...body, receivedAt: undefined }).toEqual({ kind: 'done', target: 'T02', word: 'テストを追加', from: 'WA01', receivedAt: undefined, team: '20261115_sample' })
+  expect(Number.isNaN(Date.parse(body.receivedAt))).toBe(false)
+
+  // 一言の無い参加の報告。2行目がメッセージの包みの行なら、一言は空にする。
+  await $.session.receive({ origin: { kind: 'peer-send-message' }, text: message('plan-dispatch 20261115_sample join WA03', 'WA03') })
+  expect(writes.length).toBe(2)
+  expect(writes[1]?.path).toMatch(/-WA03-join\.json$/u)
+  expect(JSON.parse(writes[1]!.text)).toMatchObject({ kind: 'join', target: 'WA03', word: '', from: 'WA03' })
+})
+
+test('ほかのチーム、報告の形でない本文、ほかの送り元の配達は、記録しない', async ($, on) => {
+  const { writes } = engine(on, one(JSON.stringify(TEAM)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  for (const [origin, body] of [
+    [PEER, 'plan-dispatch 20261101_other done T02\n一言'],
+    [PEER, 'plan-dispatch ../20261115_sample done T02\n一言'],
+    [PEER, 'plan-dispatch 20261115_sample stop T02\n一言'],
+    [PEER, 'T02 は終わった'],
+    [{ kind: 'bridge' }, 'plan-dispatch 20261115_sample done T02\n一言'],
+  ] as const) {
+    const text = message(body)
+    expect(await $.session.receive({ origin, text })).toEqual({ text })
+  }
+  expect(writes).toEqual([])
+})
+
+for (const [name, team, sessionId] of [
+  ['このタブがリーダーでない', TEAM, 'session-other'],
+  ['チームが進行中でない', { ...TEAM, status: 'stopped' }, ME],
+] as const) {
+  test(`${name}ときは、報告を記録せず、プロンプトに記録の状況を足さない`, async ($, on) => {
+    const { writes, contexts } = engine(on, one(JSON.stringify(team)), { sessionId })
+    await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+    await $.session.receive({ origin: PEER, text: message('plan-dispatch 20261115_sample done T02\n一言') })
+    await $.prompt.submit({ ...TYPED, text: '状況を確かめて' })
+    expect(writes).toEqual([])
+    expect(contexts).toEqual([[]])
+  })
+}
+
+test('リーダーのタブのプロンプトには、一覧が無くても、決まりの念押しの2行を足す', async ($, on) => {
+  const { contexts } = engine(on, one(JSON.stringify(TEAM)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.prompt.submit({ ...TYPED, text: '状況を確かめて' })
+  // 通知（isMeta）で始まるターンにも足す。
+  await $.prompt.submit({ wait: false, origin: { kind: 'unclassified' }, isMeta: true, text: '<task-notification>idle</task-notification>' })
+  expect(contexts).toEqual([[[HEADER, ...RULES].join('\n')], [[HEADER, ...RULES].join('\n')]])
+})
+
+// 未記録の報告と判断待ちのあるチーム。
+const ASKING = {
+  ...TEAM,
+  asks: [
+    { id: 'Q01', task: 'T02', text: 'APIの名前をどうするか', askedAt: '2026-12-07T01:00:00Z', answer: '' },
+    { id: 'Q02', task: '', text: '次のチームの方針', askedAt: '2026-12-07T02:00:00Z' },
+    { id: 'Q03', task: 'T02', text: '答え済み', askedAt: '2026-12-07T03:00:00Z', answer: 'Aにする' },
+    { id: 'Q04', task: 'T03', text: '保留にした', askedAt: '2026-12-07T04:00:00Z', heldAs: 'TD08' },
+  ],
+}
+const ASKING_REPORTS = {
+  '20261115_sample/reports/20261207T010000000Z-T02-done.json': JSON.stringify({ kind: 'done', word: 'テストを追加', from: 'WA01' }),
+  // 中身が読めなくても、名前から分かる対象と種類で示す。
+  '20261115_sample/reports/20261207T020000000Z-WA03-join.json': '{',
+  '20261115_sample/reports/20261207T030000000Z-WA04-decline.json': '{}',
+  // 名前の形に合わないファイルは数えない。
+  '20261115_sample/reports/memo.txt': '',
+}
+
+test('リーダーのタブのプロンプトに、未記録の報告と記録のコマンド、答えを待っている事項を、新しい順に足す', async ($, on) => {
+  const { contexts, readPaths } = engine(on, one(JSON.stringify(ASKING)), { reports: ASKING_REPORTS })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.prompt.submit({ ...TYPED, text: '状況を確かめて' })
+  const lines = contexts[0]?.[0]?.split('\n') ?? []
+  expect(lines[0]).toBe(HEADER)
+  expect(lines[1]).toMatch(
+    /^未記録の報告（plan\/\.dispatch\/20261115_sample\/reports\/。新しい順）。記録のコマンドは node <このSkillのディレクトリ>\/scripts\/team_update\.mjs ".*\/work\/repo" 20261115_sample <操作> の形で、操作を次に示す：$/u,
+  )
+  expect(lines.slice(2)).toEqual([
+    '- WA04 decline：discard 20261207T030000000Z-WA04-decline.json',
+    '- WA03 join：join WA03 <セッション名> <セッションのID>',
+    '- T02（WA01） done「テストを追加」、送り主 WA01：done T02 "テストを追加"',
+    '利用者の答えを待っている事項（新しい順）。利用者への返答の最後に並べて尋ねる：',
+    '- Q02（2026-12-07T02:00:00Zに尋ねた）：次のチームの方針',
+    '- Q01（T02（WA01）、2026-12-07T01:00:00Zに尋ねた）：APIの名前をどうするか',
+    ...RULES,
+  ])
+  expect(readPaths.filter(p => p.includes('/tasks/')), 'タスクのファイルを読んでいる').toEqual([])
+})
+
+test('一覧は10件までにし、残りは件数だけを書く', async ($, on) => {
+  const reports = Object.fromEntries(
+    Array.from({ length: 12 }, (_, i) => {
+      const n = String(i + 10)
+      return [`20261115_sample/reports/20261207T0${n}000000Z-T${n}-done.json`, '{}']
+    }),
+  )
+  const { contexts } = engine(on, one(JSON.stringify(TEAM)), { reports })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.prompt.submit({ ...TYPED, text: 'x' })
+  const lines = contexts[0]?.[0]?.split('\n') ?? []
+  // 新しいもの（T21）から10件を並べる。
+  expect(lines.filter(l => /^- T\d+（未割り当て） done：/u.test(l)).length).toBe(10)
+  expect(lines[2]).toBe('- T21（未割り当て） done：done T21 "<一言>"')
+  expect(lines[11]).toMatch(/^- T12（/u)
+  expect(lines[12]).toBe('- ほか2件')
+})
+
+test('Copilotのワーカーがいるチームでは、送信箱に残っている報告も足し、ワーカーIDとの対応を書く', async ($, on) => {
+  const team = {
+    ...TEAM,
+    workers: [...TEAM.workers, { id: 'WA03', session: 'copilot', status: 'working', task: 'T03' }],
+    tasks: TEAM.tasks.map(t => (t.id === 'T03' ? { ...t, status: 'assigned', worker: 'WA03' } : t)),
+  }
+  const { contexts } = engine(on, one(JSON.stringify(team)), { outbox: ['20261129T153000123Z-done-T03.md', 'memo.md'] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  expect(contexts[0]?.[0]?.split('\n').slice(1, -2)).toEqual([
+    'Copilotの送信箱（plan/.dispatch/copilot/outbox/。新しい順）に残っている報告。outbox/done/ に移してから読み、ほかの報告と同じく記録する：',
+    '- T03（Copilot） done：20261129T153000123Z-done-T03.md',
+    'Copilot：WA03',
+  ])
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'delivery-T03' }))?.text).toBe('状況: 報告あり（未記録）')
+  await ui.unmount()
+})
+
+test('Copilotのワーカーがいないチームでは、送信箱を読まない', async ($, on) => {
+  const { contexts } = engine(on, one(JSON.stringify(TEAM)), { outbox: ['20261129T153000123Z-done-T03.md'] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.prompt.submit({ ...TYPED, text: 'x' })
+  expect(contexts[0]).toEqual([[HEADER, ...RULES].join('\n')])
+})
+
+test('ワーカー名の書き方は、Skillの team_file.mjs と同じ例で同じ結果になる', async ($, on) => {
+  // tests/plan-dispatch-team-file.test.mjs の TEAM と同じワーカーとタスク。
+  const team = {
+    ...TEAM,
+    workers: [
+      { id: 'WA01', session: 'WA01', status: 'working', task: 'T01' },
+      { id: 'WA02', session: 'skills-35', status: 'gone', task: 'T02' },
+      { id: 'WA03', session: 'copilot', status: 'idle', task: '' },
+      { id: 'WA05', session: 'copilot', status: 'gone', task: 'T05' },
+    ],
+    tasks: [
+      { id: 'T01', title: 'a', status: 'assigned', worker: 'WA01', dependsOn: [] },
+      { id: 'T02', title: 'b', status: 'assigned', worker: 'WA02', dependsOn: [] },
+      { id: 'T03', title: 'c', status: 'pending', worker: null, dependsOn: [] },
+      { id: 'T04', title: 'd', status: 'blocked', worker: 'WA09', dependsOn: [] },
+      { id: 'T05', title: 'e', status: 'assigned', worker: 'WA05', dependsOn: [] },
+      { id: 'T06', title: 'f', status: 'done', worker: 'WA01', dependsOn: [] },
+      { id: 'T07', title: 'g', status: 'blocked', worker: 'WA03', dependsOn: [], closed: true },
+    ],
+  }
+  // 事項を1つずつのタスクに結び付け、事項の行のタスクの書き方を比べる。日時が同じなので、並びは事項の順のまま。
+  const asks = team.tasks.map((t, i) => ({ id: `Q0${i + 1}`, task: t.id, text: 'x', askedAt: '' }))
+  const { contexts } = engine(on, one(JSON.stringify({ ...team, asks })))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.prompt.submit({ ...TYPED, text: 'x' })
+  const refs = (contexts[0]?.[0]?.split('\n') ?? []).flatMap(l => l.match(/^- Q\d+（(.+)）：x$/u)?.[1] ?? [])
+  expect(refs).toEqual(['T01（WA01）', 'T02（WA02、いなくなった）', 'T03（未割り当て）', 'T04（WA09、記録に無いワーカー）', 'T05（Copilot、要再接続）', 'T06（WA01）', 'T07（Copilot）'])
+  expect(contexts[0]?.[0]?.split('\n')).toContain('Copilot：WA03、WA05')
+})
+
+test('ペインに、Taskの節の前に答えを待っている事項の節を描き、未記録の報告のあるタスクに「報告あり（未記録）」を添える', async ($, on) => {
+  const team = { ...ASKING, tasks: ASKING.tasks.map(t => (t.id === 'T02' ? { ...t, delivery: 'planned' } : t)) }
+  engine(on, one(JSON.stringify(team)), { reports: ASKING_REPORTS })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'heading-Ask (2)' }))?.text).toBe('▍Ask (2)')
+  const all = String((await ui.findAll({ type: 'Box' }))[0]?.text)
+  expect(all.indexOf('▍Ask (2)')).toBeLessThan(all.indexOf('▍Task'))
+  expect(all.indexOf('▍Ask (2)')).toBeGreaterThan(all.indexOf('▍Worker'))
+  expect((await ui.find({ key: 'ask-Q01' }))?.text).toBe('❓ Q01: APIの名前をどうするかT02（WA01）、2026-12-07T01:00:00Zに尋ねた')
+  expect((await ui.find({ key: 'ask-Q02' }))?.text).toBe('❓ Q02: 次のチームの方針2026-12-07T02:00:00Zに尋ねた')
+  expect(await ui.find({ key: 'ask-Q03' }), '答え済みの事項を描いている').toBeFalsy()
+  expect(await ui.find({ key: 'ask-Q04' }), '保留にした事項を描いている').toBeFalsy()
+  // 実装状況のあるタスクは、状況の語の後ろに添える。
+  expect((await ui.find({ key: 'delivery-T02' }))?.text).toBe('状況: 作業中 · 報告あり（未記録）')
+  expect((await ui.find({ key: 'delivery-T03' }))?.text).toBe('状況: 未着手')
+  await ui.unmount()
+
+  const inline = await $.ui.mount({ ...PANE, surface: 'vscode', props: { ...PANE.props, placement: 'inline' } })
+  expect((await inline.find({ type: 'Text', text: /Workers 2/ }))?.text).toBe('Active  Workers 2 (1 working), Tasks 0/3 done, 1 to close, 0 blocked, Ask 2')
+  await inline.unmount()
+})
+
+test('答えを待っている事項が無ければ、事項の節を描かない', async ($, on) => {
+  engine(on, one(JSON.stringify({ ...ASKING, asks: ASKING.asks.slice(2) })))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await ui.find({ text: /^▍Ask/u })).toBeFalsy()
+  expect((await ui.find({ key: 'delivery-T02' })), '報告の無いタスクに状況の行を描いている').toBeFalsy()
+  await ui.unmount()
+})
+
+test('保留から入ったToDoに「保留（T55）」の印を添え、元のチームが違えばチームIDも添える', async ($, on) => {
+  const todo = {
+    ...TODO,
+    todos: [
+      { ...TODO.todos[1], id: 'TD08', title: '保留したタスク', from: 'T55', fromTeam: '20261115_sample' },
+      { ...TODO.todos[1], id: 'TD09', title: '保留した事項', from: 'Q03', fromTeam: '20261101_old' },
+      TODO.todos[1],
+    ],
+  }
+  engine(on, one(JSON.stringify(TEAM)), { todo: [JSON.stringify(todo)] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'todo-TD08' }))?.text).toBe('☐ TD08: 保留したタスク — 保留（T55）')
+  expect((await ui.find({ key: 'todo-TD09' }))?.text).toBe('☐ TD09: 保留した事項 — 保留（Q03、チーム20261101_old）')
+  expect((await ui.find({ key: 'todo-TD02' }))?.text).toBe('☐ TD02: 古い手順の削除')
   await ui.unmount()
 })
