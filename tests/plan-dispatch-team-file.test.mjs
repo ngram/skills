@@ -16,8 +16,9 @@ import {
   isActiveTask,
   isOpenAsk,
   listReports,
-  readHolds,
   readTeam,
+  readTodo,
+  todoPath,
   summaryLines,
   taskRef,
   tasksOf,
@@ -93,14 +94,23 @@ test("team.json は書き換えずに読み、知らないキーも残す。読�
   rmSync(root, { recursive: true, force: true });
 });
 
-test("holds.json が無ければ空の雛形、読めなければ例外", () => {
+test("todo.json が無ければ空の雛形、読めなければ例外。保留から入った ToDo の from と fromTeam と知らないキーを残す", () => {
   const root = temp();
-  assert.deepEqual(readHolds(root), { version: 1, holds: [], updatedAt: "" });
+  assert.equal(todoPath(root), join(root, "plan", ".dispatch", "todo.json"));
+  // 雛形は、Skill の assets/todo.json と同じ形にする。
+  const template = JSON.parse(readFileSync(join(dirname(MODULE), "..", "assets", "todo.json"), "utf8"));
+  assert.deepEqual(readTodo(root), template);
   mkdirSync(join(root, "plan", ".dispatch"), { recursive: true });
-  writeFileSync(join(root, "plan", ".dispatch", "holds.json"), JSON.stringify({ version: 1, holds: [{ id: "H01", kind: "ask" }, { kind: "id が無い" }] }));
-  assert.deepEqual(readHolds(root).holds.map((h) => h.id), ["H01"]);
-  writeFileSync(join(root, "plan", ".dispatch", "holds.json"), "{");
-  assert.throws(() => readHolds(root), /holds\.json を読めない/u);
+  const held = { id: "TD08", title: "保留した確認", from: "Q03", fromTeam: "202611290003", extra: { a: 1 } };
+  const plain = { id: "TD09", title: "今は割り当てない作業" };
+  writeFileSync(todoPath(root), JSON.stringify({ version: 1, todos: [held, { title: "id が無い" }, null, plain], updatedAt: "2026-12-07T00:00:00Z", other: 1 }));
+  const todo = readTodo(root);
+  assert.deepEqual(todo.todos, [held, plain], "id の無い項目は無いものとし、項目は書き換えない");
+  assert.equal(todo.other, 1, "知らないキーを残す");
+  writeFileSync(todoPath(root), JSON.stringify({ version: 1 }));
+  assert.deepEqual(readTodo(root).todos, [], "todos が無ければ空として読む");
+  writeFileSync(todoPath(root), "{");
+  assert.throws(() => readTodo(root), /todo\.json を読めない/u);
   rmSync(root, { recursive: true, force: true });
 });
 
