@@ -4,7 +4,7 @@
 // plan-dispatch のスクリプト（team_check.mjs、team_update.mjs、team_report.mjs）が共有する、チームのファイルの読み書きと判定。
 // 依存パッケージは無く、Node.js 18 以降の標準機能だけで動く。
 //
-// - 読み込み：readTeam、readHolds、tasksOf、workersOf、asksOf、summaryLines、readTaskFile、listReports
+// - 読み込み：readTeam、readTodo、tasksOf、workersOf、asksOf、summaryLines、readTaskFile、listReports
 // - 書き込み：withLock、writeJsonAtomic（読むだけのスクリプトは、この2つを読み込まない）
 // - 判定：isActiveTask、activeTasksOf、isOpenAsk
 // - 書き方：workerLabel、taskRef、copilotLegend（報告の書き方の決まり。mod の register.tsx にも同じ書き方がある）
@@ -19,7 +19,8 @@ import { join } from "node:path";
 export const dispatchDir = (root) => join(root, "plan", ".dispatch");
 export const teamDir = (root, teamId) => join(dispatchDir(root), teamId);
 export const teamPath = (root, teamId) => join(teamDir(root, teamId), "team.json");
-export const holdsPath = (root) => join(dispatchDir(root), "holds.json");
+// ToDo（ルートに1つ）。保留にした判断待ちの事項とタスクも、from 付きの ToDo としてここに入る。
+export const todoPath = (root) => join(dispatchDir(root), "todo.json");
 export const reportsDir = (root, teamId) => join(teamDir(root, teamId), "reports");
 
 // 今の日時（UTC の ISO 8601、末尾が Z）。sentAt、doneAt などに書く。
@@ -43,12 +44,14 @@ function readJsonObject(path) {
 // 欠けた一覧は、tasksOf、workersOf、asksOf で補って読む。
 export const readTeam = (root, teamId) => readJsonObject(teamPath(root, teamId));
 
-// holds.json を読む。ファイルが無ければ、保留の無い雛形を返す。読めない JSON なら例外を投げる。
-export function readHolds(root) {
-  const path = holdsPath(root);
-  if (!existsSync(path)) return { version: 1, holds: [], updatedAt: "" };
+// todo.json を読む。ファイルが無ければ、ToDo の無い雛形（assets/todo.json と同じ形）を返す。読めない JSON なら例外を投げる。
+// todos の項目は書き換えずに返す（保留から入った ToDo の from と fromTeam、知らないキーも、書き戻すときに落とさないため）。
+// id の無い項目は、無いものとして読む。
+export function readTodo(root) {
+  const path = todoPath(root);
+  if (!existsSync(path)) return { version: 1, todos: [], updatedAt: "" };
   const data = readJsonObject(path);
-  return { ...data, holds: Array.isArray(data.holds) ? data.holds.filter((h) => h && typeof h.id === "string") : [] };
+  return { ...data, todos: Array.isArray(data.todos) ? data.todos.filter((t) => t && typeof t.id === "string") : [] };
 }
 
 // team.json の一覧。今までの team.json（asks が無いなど）や、壊れた項目は、無いものとして読む。
