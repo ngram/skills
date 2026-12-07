@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Color, EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Delivery, Task, Team, Todo, TodoView, View, Worker } from '../types'
+import type { Ask, Delivery, Task, Team, Todo, TodoView, View, Worker } from '../types'
 
 const PANE = 'plan-dispatch-view'
 const TITLE = 'plan-dispatch'
@@ -48,11 +48,11 @@ function shorten(s: string, max = NAME_MAX): string {
 const SKILL_NAMES = new Set(['plan-dispatch', 'plan-dispatch:plan-dispatch', 'anthropic-skills:plan-dispatch'])
 
 const view = atom({ plugin: 'plan-dispatch-view', key: 'view' } as const, { kind: 'none', dir: DIR } as View, {
-  shape: 'view-5',
+  shape: 'view-6',
 })
 const pinned = atom({ plugin: 'plan-dispatch-view', key: 'teamId' } as const, '', { shape: 'team-id-1' })
 // ToDoの一覧。チームとは別に、plan/.dispatch/todo.json から読む。
-const todos = atom({ plugin: 'plan-dispatch-view', key: 'todos' } as const, { kind: 'none' } as TodoView, { shape: 'todos-1' })
+const todos = atom({ plugin: 'plan-dispatch-view', key: 'todos' } as const, { kind: 'none' } as TodoView, { shape: 'todos-2' })
 // リポジトリのGitHubのURL（https://github.com/<owner>/<repo>）。PRの番号をリンクにするために使う。GitHubでないか、読めなければ空。
 const github = atom({ plugin: 'plan-dispatch-view', key: 'github' } as const, '', { shape: 'github-1' })
 // ToDoのファイル（チームのディレクトリと同じ plan/.dispatch に、リポジトリで1つ置く）と、その版。
@@ -428,6 +428,10 @@ function toTeam(data: Record<string, unknown>): Team {
     ...t,
     delivery: t.delivery ?? (tracked ? (t.status === 'done' ? 'implemented' : 'planned') : null),
   }))
+  // 答えを待っている事項。答えが空で、保留（heldAs）にしていないもの（team_file.mjs の isOpenAsk と同じ条件）。
+  const asks: Ask[] = list(data.asks)
+    .filter(a => typeof a.id === 'string' && (typeof a.answer !== 'string' || a.answer === '') && !a.heldAs)
+    .map(a => ({ id: text(a.id), task: text(a.task), text: oneLine(a.text), askedAt: text(a.askedAt) }))
   return {
     teamId: text(data.teamId),
     status: text(data.status),
@@ -435,6 +439,7 @@ function toTeam(data: Record<string, unknown>): Team {
     leaderSessionId: text(data.leaderSessionId),
     workers,
     tasks,
+    asks,
     tracked,
     updatedAt: text(data.updatedAt),
   }
@@ -497,6 +502,202 @@ async function refreshGithub($: EngineInterface, base: string): Promise<void> {
   if ((await read($, github)) !== url) await update($, github, () => url)
 }
 
+// ---- 届いた報告の記録と、リーダーのタブのリマインド ----
+// modが書くのは、チームのディレクトリの reports/ の新しいファイルだけにする。team.json は、リーダーが team_update.mjs で書く。
+
+// 報告のファイル（reports/<受け取った日時>-<対象>-<種類>.json）の名前。Skillの team_file.mjs の listReports と同じ形。
+const REPORT_NAME = /^(.+)-((?:T|W)[A-Z]*\d+)-(done|blocked|join|decline)\.json$/u
+// 報告の1行目（「plan-dispatch <チームID> <種類> <対象>」）。本文の中の、この形の最初の行を使う。
+const REPORT_LINE = /^plan-dispatch (\S+) (done|blocked|join|decline) ((?:T|W)[A-Z]*\d+)\s*$/u
+// 報告を記録する配達の送り元。ほかのセッション（peer）と、SendMessage で届いたもの（peer-send-message）だけにする。
+const REPORT_ORIGINS = new Set(['peer', 'peer-send-message'])
+// チームID。パスに入れるので、「/」「\」「..」を含まないものだけを受け付ける。
+const TEAM_ID = /^[\p{L}\p{N}_-]+$/u
+// Copilotのワーカーの送信箱（plan/.dispatch/copilot/outbox）の報告のファイルの名前（<日時>-<種類>-<対象>.md）。
+const COPILOT_DIR = 'copilot'
+const OUTBOX_NAME = /^(.+)-(done|blocked|join)-((?:T|W)[A-Z]*\d+)\.md$/u
+// リマインドの一覧の件数の上限。超えた分は件数だけを書く。
+const REMIND_LIMIT = 10
+// ペインのタスクの状況の行に添える語。
+const UNRECORDED_LABEL = '報告あり（未記録）'
+
+// 報告の書き方の決まりの、ワーカー名とタスクの書き方。Skillの team_file.mjs の workerLabel と taskRef と同じ出力にする
+// （modはSkillのディレクトリのファイルを読み込めないので、同じ決まりをここにも持つ）。セッション名ではなく、ワーカーIDを使う。
+function workerLabel(team: Team, workerId: string | null): string {
+  if (workerId === null || workerId === '') return '未割り当て'
+  const w = team.workers.find(x => x.id === workerId)
+  if (w === undefined) return `${workerId}、記録に無いワーカー`
+  if (w.session === COPILOT_SESSION) return w.status === 'gone' ? `${COPILOT_NAME}、${COPILOT_GONE_LABEL}` : COPILOT_NAME
+  return w.status === 'gone' ? `${w.id}、いなくなった` : w.id
+}
+const taskRef = (team: Team, taskId: string): string =>
+  `${taskId}（${workerLabel(team, team.tasks.find(t => t.id === taskId)?.worker ?? null)}）`
+// CopilotのワーカーとワーカーIDの対応（「Copilot：WA03」）。いなければ null。
+function copilotLegend(team: Team): string | null {
+  const ids = team.workers.filter(w => w.session === COPILOT_SESSION).map(w => w.id)
+  return ids.length === 0 ? null : `${COPILOT_NAME}：${ids.join('、')}`
+}
+// 報告の対象の書き方。タスクIDなら担当を添え、ワーカーID（join と decline）はそのまま。
+const targetRef = (team: Team, target: string) => (target.startsWith('T') ? taskRef(team, target) : target)
+
+type Report = { name: string; target: string; kind: string; word: string; from: string }
+
+// チームの reports/ に残っている報告（記録していないもの）を、新しい順に返す。withBody なら、中身の一言と送り主も読む。
+// reports/ が無いか読めなければ空。名前の形に合わないファイルと、ディレクトリ（done/）は数えない。
+async function listReports($: EngineInterface, teamDir: string, withBody: boolean): Promise<Report[]> {
+  const dir = `${teamDir}/reports`
+  if (!(await $.fs.exists(dir).catch(() => false))) return []
+  const entries = await $.fs.list(dir).catch(() => [])
+  const reports: Report[] = []
+  for (const entry of entries) {
+    const m = entry.kind === 'file' ? REPORT_NAME.exec(entry.name) : null
+    if (!m) continue
+    const report = { name: entry.name, target: m[2]!, kind: m[3]!, word: '', from: '' }
+    if (withBody) {
+      try {
+        const body = JSON.parse(await $.fs.read(`${dir}/${entry.name}`)) as Record<string, unknown>
+        report.word = oneLine(body.word)
+        report.from = oneLine(body.from)
+      } catch {
+        // 中身が読めなくても、名前から分かる対象と種類で示す。
+      }
+    }
+    reports.push(report)
+  }
+  return reports.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0))
+}
+
+// Copilotの送信箱に残っている報告を、新しい順に返す。中身は読まない（1行目のチームIDは、リーダーが送信箱の手順で確かめる）。
+// チームにCopilotのワーカーがいなければ空。
+async function listOutbox($: EngineInterface, base: string, team: Team): Promise<Report[]> {
+  if (!team.workers.some(w => w.session === COPILOT_SESSION)) return []
+  const dir = `${base}/${COPILOT_DIR}/outbox`
+  if (!(await $.fs.exists(dir).catch(() => false))) return []
+  const entries = await $.fs.list(dir).catch(() => [])
+  return entries
+    .map(entry => ({ entry, m: entry.kind === 'file' ? OUTBOX_NAME.exec(entry.name) : null }))
+    .filter(x => x.m !== null)
+    .map(({ entry, m }) => ({ name: entry.name, target: m![3]!, kind: m![2]!, word: '', from: '' }))
+    .sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0))
+}
+
+// 受け取った日時。ファイル名に入れるので「:」を含めない（20261207T135735123Z の形）。
+const stampOf = (iso: string) => iso.replace(/[-:.]/gu, '')
+
+// team.json を読む。読めないか、オブジェクトでなければ null。
+async function readRecord($: EngineInterface, file: string): Promise<Record<string, unknown> | null> {
+  try {
+    const data: unknown = JSON.parse(await $.fs.read(file))
+    return typeof data === 'object' && data !== null && !Array.isArray(data) ? (data as Record<string, unknown>) : null
+  } catch {
+    return null
+  }
+}
+
+// このタブがリーダー（leaderSessionId）で、status が active のチーム。複数なら、team.json の更新時刻が最も新しいもの。
+async function leaderTeam($: EngineInterface, base: string, self: string): Promise<{ id: string; team: Team } | null> {
+  if (self === '' || !(await $.fs.exists(base).catch(() => false))) return null
+  let best: { id: string; team: Team; mtimeMs: number } | null = null
+  for (const entry of await $.fs.list(base).catch(() => [])) {
+    if (entry.kind !== 'dir' || entry.name === COPILOT_DIR || !TEAM_ID.test(entry.name)) continue
+    const file = `${base}/${entry.name}/team.json`
+    const stat = await $.fs.stat(file).catch(() => undefined)
+    if (!stat || stat.kind !== 'file') continue
+    const record = await readRecord($, file)
+    if (record === null || record.version !== KNOWN_VERSION || record.status !== 'active' || record.leaderSessionId !== self) continue
+    if (best === null || stat.mtimeMs > best.mtimeMs) best = { id: entry.name, team: toTeam(record), mtimeMs: stat.mtimeMs }
+  }
+  return best && { id: best.id, team: best.team }
+}
+
+// 届いた配達が、このタブがリーダーの進行中のチームへの報告なら、reports/ にファイルとして書く。書いたファイルのパスを返す。
+// 既にある名前には書かない（ifVersion: 0）。同じミリ秒に2つ届いたら、日時に「-2」などを足した名前にする。
+async function recordReport($: EngineInterface, body: string): Promise<string | null> {
+  const lines = body.split(/\r?\n/u)
+  const at = lines.findIndex(l => REPORT_LINE.test(l.trim()))
+  if (at === -1) return null
+  const [, teamId, kind, target] = REPORT_LINE.exec(lines[at]!.trim())!
+  if (!TEAM_ID.test(teamId!)) return null
+  const self = await $.session.id().catch(() => '')
+  if (self === '') return null
+  const base = await dispatchDir($)
+  const record = await readRecord($, `${base}/${teamId}/team.json`)
+  if (record === null || record.status !== 'active' || record.leaderSessionId !== self) return null
+  // 2行目の一言。メッセージの包み（</cross-session-message> など）の行は、一言とみなさない。
+  const next = (lines[at + 1] ?? '').trim()
+  const word = next.startsWith('<') ? '' : next
+  const from = body.match(/from-name="([^"]*)"/u)?.[1] ?? ''
+  const receivedAt = new Date().toISOString()
+  const content = `${JSON.stringify({ kind, target, word, from, receivedAt, team: teamId }, null, 2)}\n`
+  for (let n = 1; n <= 9; n++) {
+    const path = `${base}/${teamId}/reports/${stampOf(receivedAt)}${n === 1 ? '' : `-${n}`}-${target}-${kind}.json`
+    const result = await $.fs.write(path, content, { ifVersion: 0 })
+    if (!result || result.isSet) return path
+  }
+  return null
+}
+
+// 一覧を新しい順に上限まで並べ、残りを件数で書く。
+function capped<T>(items: T[], line: (item: T) => string): string[] {
+  const shown = items.slice(0, REMIND_LIMIT).map(line)
+  return items.length > REMIND_LIMIT ? [...shown, `- ほか${items.length - REMIND_LIMIT}件`] : shown
+}
+// 一言をコマンドの引数（二重引用符の中）に入れるので、二重引用符を全角にする。
+const quoteArg = (s: string) => `"${s.replace(/"/gu, '”')}"`
+
+// リーダーのタブのプロンプトに足す文。未記録の報告、Copilotの送信箱の報告、答えを待っている事項、決まりの念押し（2行）。
+// 念押しは、一覧が空でも毎回入れる。このタブがリーダーの進行中のチームが無ければ null。
+async function leaderContext($: EngineInterface): Promise<string | null> {
+  const base = await dispatchDir($)
+  const self = await $.session.id().catch(() => '')
+  const found = await leaderTeam($, base, self)
+  if (found === null) return null
+  const { id, team } = found
+  const root = rootOf(base)
+  const out = [`plan-dispatch（チーム${id}）の記録の状況。このタブがリーダーなので、modがプロンプトごとに足している。`]
+  const reports = await listReports($, `${base}/${id}`, true)
+  if (reports.length > 0) {
+    out.push(
+      `未記録の報告（${DIR}/${id}/reports/。新しい順）。記録のコマンドは node <このSkillのディレクトリ>/scripts/team_update.mjs ${quoteArg(root)} ${id} <操作> の形で、操作を次に示す：`,
+      ...capped(reports, r => {
+        const word = r.word !== '' ? `「${r.word}」` : ''
+        const from = r.from !== '' ? `、送り主 ${r.from}` : ''
+        const op =
+          r.kind === 'done' || r.kind === 'blocked'
+            ? `${r.kind} ${r.target} ${quoteArg(r.word !== '' ? r.word : '<一言>')}`
+            : r.kind === 'join'
+              ? `join ${r.target} <セッション名> <セッションのID>`
+              : `discard ${r.name}`
+        return `- ${targetRef(team, r.target)} ${r.kind}${word}${from}：${op}`
+      }),
+    )
+  }
+  const outbox = await listOutbox($, base, team)
+  if (outbox.length > 0) {
+    out.push(
+      `Copilotの送信箱（${DIR}/${COPILOT_DIR}/outbox/。新しい順）に残っている報告。outbox/done/ に移してから読み、ほかの報告と同じく記録する：`,
+      ...capped(outbox, r => `- ${targetRef(team, r.target)} ${r.kind}：${r.name}`),
+    )
+  }
+  const asks = [...team.asks].sort((a, b) => (a.askedAt < b.askedAt ? 1 : a.askedAt > b.askedAt ? -1 : 0))
+  if (asks.length > 0) {
+    out.push(
+      '利用者の答えを待っている事項（新しい順）。利用者への返答の最後に並べて尋ねる：',
+      ...capped(asks, a => {
+        const meta = [a.task !== '' ? taskRef(team, a.task) : '', a.askedAt !== '' ? `${a.askedAt}に尋ねた` : ''].filter(s => s !== '')
+        return `- ${a.id}${meta.length > 0 ? `（${meta.join('、')}）` : ''}：${a.text}`
+      }),
+    )
+  }
+  const legend = copilotLegend(team)
+  if (legend !== null && (reports.length > 0 || outbox.length > 0 || asks.length > 0)) out.push(legend)
+  out.push(
+    '決まり：このターンで利用者に判断を求めたら team_update.mjs の ask で記録し、答えを受けたら resolve、あとで決めると言われたら hold を実行する。',
+    '決まり：利用者への返答でタスクに初めて触れる箇所には、T55（WA04）の形で担当のワーカーを添える。',
+  )
+  return out.join('\n')
+}
+
 type Candidate = { dir: string; record: Record<string, unknown>; mtimeMs: number }
 
 // このタブのセッションが、リーダーかワーカーとして記録されているか。
@@ -555,6 +756,8 @@ async function refreshTodos($: EngineInterface, base: string): Promise<void> {
     approach: oneLine(d.approach),
     plan: text(d.plan).trim(),
     related: Array.isArray(d.related) ? d.related.filter((r): r is string => typeof r === 'string' && r.trim() !== '') : [],
+    from: text(d.from).trim(),
+    fromTeam: text(d.fromTeam).trim(),
   }))
   await update($, todos, () => ({ kind: 'list', todos: items }) as TodoView)
 }
@@ -604,7 +807,9 @@ async function refresh($: EngineInterface): Promise<void> {
   const dir = `${base}/${picked.dir}`
   // タスクの表示は team.json の値だけで描き、タスクのファイルは読まない（結果の要約は、リーダーが完了の確認で読むもので、ペインには出さない）。
   const team: Team = toTeam(record)
-  await update($, view, () => ({ kind: 'team', team, dir, self }) as View)
+  // 記録していない報告の対象。reports/ と Copilotの送信箱のファイル名だけを読む（中身は読まない）。
+  const reported = [...(await listReports($, dir, false)), ...(await listOutbox($, base, team))].map(r => r.target)
+  await update($, view, () => ({ kind: 'team', team, dir, self, reported: [...new Set(reported)] }) as View)
 }
 
 
@@ -654,6 +859,18 @@ export const register: Register = (on, options) => {
       } catch {
         // ペインを開けなくても、プロンプトは止めない。
       }
+    }
+
+    // リーダーのタブでは、どのプロンプト（利用者の入力、ワーカーのメッセージ、通知）にも、記録の状況と決まりの念押しを足す。
+    // 読めなくても、プロンプトは止めない。
+    const context = await leaderContext($).catch(() => null)
+    return next(context === null ? e : { ...e, context: [...(e.context ?? []), context] })
+  })
+
+  // リーダーのタブに届いた報告を、Claudeが処理する前に reports/ に残す。書けなくても、配達はそのまま進める。
+  on('session.receive', async ($, e, next) => {
+    if (REPORT_ORIGINS.has(e.origin.kind) && typeof e.text === 'string') {
+      await recordReport($, e.text).catch(() => null)
     }
 
     return next(e)
@@ -721,6 +938,7 @@ export const register: Register = (on, options) => {
     // PRの番号とPlanのファイルは、VS Code拡張の画面だけでリンクにする（ターミナルでは押せないので、文字で描く）。
     const linkable = e.surface === 'vscode'
     const githubUrl = await read($, github)
+    const shownTeamId = v.kind === 'team' ? v.team.teamId : ''
     const TodoSection = () => {
       if (todoView.kind === 'unknown-version') {
         return (
@@ -746,10 +964,14 @@ export const register: Register = (on, options) => {
               ['plan', d.plan !== '' ? `Plan: ${fileName(d.plan)}` : ''],
               ['related', d.related.length > 0 ? `関連: ${d.related.join(', ')}` : ''],
             ]
+            // 保留から入ったToDoには「保留（T55）」の印を添える。元のチームが表示中のチームと違えば、チームIDも添える。
+            const held =
+              d.from !== '' ? ` — 保留（${d.from}${d.fromTeam !== '' && d.fromTeam !== shownTeamId ? `、チーム${d.fromTeam}` : ''}）` : ''
             return (
               <Box key={`todo-${d.id}`} flexDirection="column">
                 <Line>
                   <Text bold>{`☐ ${d.id}: ${d.title}`}</Text>
+                  {held}
                 </Line>
                 {lines.map((line, i) => (
                   <Box key={`todo-line-${d.id}-${i}`} marginLeft={2}>
@@ -816,6 +1038,7 @@ export const register: Register = (on, options) => {
     }
 
     const { team, dir, self } = v
+    const reported = new Set(v.reported)
     const total = team.tasks.length
     // Doneの節に移したタスクと、残りのタスク。Taskの節には、残りのタスクだけを並べる。
     const closedTasks = team.tasks.filter(isClosed)
@@ -839,7 +1062,7 @@ export const register: Register = (on, options) => {
           <Progress label="Progress:" value={done} max={max} valueText={`${done} / ${total}`} />
           <Line>
             <Label status={state} />
-            {`  Workers ${team.workers.length} (${working} working), Tasks ${done}/${total} done${toClose > 0 ? `, ${toClose} to close` : ''}, ${blocked} blocked${todoCount > 0 ? `, ToDo ${todoCount}` : ''}`}
+            {`  Workers ${team.workers.length} (${working} working), Tasks ${done}/${total} done${toClose > 0 ? `, ${toClose} to close` : ''}, ${blocked} blocked${team.asks.length > 0 ? `, Ask ${team.asks.length}` : ''}${todoCount > 0 ? `, ToDo ${todoCount}` : ''}`}
           </Line>
         </Box>
       )
@@ -988,6 +1211,29 @@ export const register: Register = (on, options) => {
         {/* ワーカーは、Markdownの表の列として横に並べる。見出しの行に状態の絵文字と名前、次の行に担当中のタスク。
             表の罫線と列の位置は画面が描くので、VS Codeで文字の幅がそろわなくても、列がずれない。名前を押すと、そのワーカーのタブを前面に出す。 */}
         {team.workers.length > 0 && <WorkerTable />}
+        {/* 利用者の判断待ち。答えを待っている事項を、尋ねた順に並べる。無ければ節を描かない。
+            1行目に事項のIDと内容、2行目にタスク（担当のワーカー名を添える）と尋ねた日時。 */}
+        {team.asks.length > 0 && (
+          <Box key="asks" flexDirection="column">
+            <Heading>{`Ask (${team.asks.length})`}</Heading>
+            {team.asks.map(a => {
+              const meta = [a.task !== '' ? taskRef(team, a.task) : '', a.askedAt !== '' ? `${a.askedAt}に尋ねた` : ''].filter(s => s !== '')
+              return (
+                <Box key={`ask-${a.id}`} flexDirection="column">
+                  <Line>
+                    <Text bold>{`❓ ${a.id}: `}</Text>
+                    {a.text}
+                  </Line>
+                  {meta.length > 0 && (
+                    <Box marginLeft={2}>
+                      <Line dimColor>{meta.join('、')}</Line>
+                    </Box>
+                  )}
+                </Box>
+              )
+            })}
+          </Box>
+        )}
         <Heading>Task</Heading>
         {openTasks.map(t => {
           // 実装状況の無いチーム（今までの team.json）では、今までと同じく、題名の後ろに報告の一言（note）を「 - 」でつなぐ。
@@ -997,7 +1243,9 @@ export const register: Register = (on, options) => {
           // 2行目から：問題、対応方針（と報告の一言）、実装状況。値の無い行は描かない。
           const approach =
             t.approach !== '' ? `方針: ${t.approach}${note !== '' ? ` → ${note}` : ''}` : note !== '' ? `報告: ${note}` : ''
-          const situation = situationOf(t)
+          // 記録していない報告があるタスクは、状況の行に「報告あり（未記録）」を添える。状況の行が無いチームでは、この語だけの行にする。
+          const base = situationOf(t)
+          const situation = reported.has(t.id) ? (base !== null ? `${base} · ${UNRECORDED_LABEL}` : UNRECORDED_LABEL) : base
           const lines: [string, string][] = [
             ['problem', t.problem !== '' ? `問題: ${t.problem}` : ''],
             ['approach', approach],

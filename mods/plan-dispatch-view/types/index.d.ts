@@ -34,6 +34,16 @@ export type Task = {
 // タスクの実装状況。Plan済み、実装済み、コミット・PR済み、マージ済み。
 export type Delivery = 'planned' | 'implemented' | 'committed' | 'merged'
 
+// 利用者の判断を待っている事項（team.json の asks[] のうち、答えが空で、保留（heldAs）にしていないもの）。
+export type Ask = {
+  id: string
+  // 事項のタスクID。タスクに結び付かない事項は空。
+  task: string
+  text: string
+  // 尋ねた日時（ISO 8601）。無ければ空。
+  askedAt: string
+}
+
 export type Team = {
   teamId: string
   status: string
@@ -41,6 +51,8 @@ export type Team = {
   leaderSessionId: string
   workers: Worker[]
   tasks: Task[]
+  // 答えを待っている事項。asks の無い今までの team.json では空。
+  asks: Ask[]
   // どれかのタスクに実装状況（delivery）があるか。無ければ、今までの表示（題名の後ろの一言、作業を終えたタスクの数）にする。
   tracked: boolean
   updatedAt: string
@@ -52,7 +64,8 @@ export type View =
   | { kind: 'none'; dir: string }
   | { kind: 'not-created'; dir: string }
   | { kind: 'unknown-version'; version: string }
-  | { kind: 'team'; team: Team; dir: string; self: string }
+  // reported は、記録していない報告（チームの reports/ と、Copilot の送信箱に残っているもの）の対象のタスクIDかワーカーID。
+  | { kind: 'team'; team: Team; dir: string; self: string; reported: string[] }
 
 // plan-dispatch の todo.json の1件のうち、このmodが読む部分。まだどのチームのタスクにもしていない作業。
 export type Todo = {
@@ -67,6 +80,9 @@ export type Todo = {
   plan: string
   // 関連する、または先に終わる必要があるタスクやToDoの、名前かID。
   related: string[]
+  // 保留から入ったToDoの元（判断待ちの事項のID（Q03）か、タスクID（T55））と、そのチームID。保留でなければ空。
+  from: string
+  fromTeam: string
 }
 
 // ToDoの表示。todo.json が無い、読めたToDoの一覧、知らない版。

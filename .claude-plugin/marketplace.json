@@ -48,7 +48,7 @@
     {
       "name": "plan-dispatch-view",
       "source": "./mods/plan-dispatch-view",
-      "description": "plan-dispatchのチームの進捗（ワーカーとタスクの状態、タスクの問題・対応方針・実装状況、全体の進み具合）と、ToDoと、終わったタスク（Done）を表示するペイン"
+      "description": "plan-dispatchのチームの進捗（ワーカーとタスクの状態、タスクの問題・対応方針・実装状況、全体の進み具合）と、利用者の判断待ちと、ToDoと、終わったタスク（Done）を表示するペイン"
     }
   ]
 }
