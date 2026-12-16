@@ -28,8 +28,8 @@
 //   discard <報告のファイル名>
 //   ask <タスクIDか-> <内容> | ask <タスクIDか-> --plan <Planのファイル>
 //   resolve <事項のID> <答えの要約>
-//   hold <事項のID> --summary <保留の理由> [--title <タスク名>]
-//   todo add --title <タスク名> --summary <概要> [--plan <Planのファイル>] [--related T03,TD02] [--from <事項のIDかタスクID> --from-team <チームID>]
+//   hold <事項のID> --summary <保留の理由> [--title <タスク名>] [--problem <問題>] [--approach <対応方針>]
+//   todo add --title <タスク名> --summary <概要> [--problem <問題>] [--approach <対応方針>] [--plan <Planのファイル>] [--related T03,TD02] [--from <事項のIDかタスクID> --from-team <チームID>]
 //   todo remove <ToDoのID> [--resume]
 //   status <active|done|stopped>
 //
@@ -69,6 +69,9 @@ const USAGE = "使い方: node team_update.mjs <ルート> <チームIDか-> <�
 // 題名とタスク名の上限（進捗のペインで、行の最後の列に収めるため）と、対応方針と一言を合わせた上限（ペインの状況の行に収めるため）。
 const TITLE_MAX = 18;
 const NOTE_MAX = 38;
+// 問題と対応方針の上限（ペインの1行に収めるため。対応方針は、後ろに一言を添えるので短くする）。
+const PROBLEM_MAX = 38;
+const APPROACH_MAX = 30;
 const GOALS = ["planned", "implemented", "merged"];
 const HOLD_PREFIX = "保留：";
 
@@ -93,8 +96,8 @@ const OPTIONS = {
   merged: { values: ["pr"] },
   close: { values: ["hold", "asks", "summary"] },
   ask: { values: ["plan"] },
-  hold: { values: ["summary", "title"] },
-  "todo add": { values: ["title", "summary", "plan", "related", "from", "from-team"] },
+  hold: { values: ["summary", "title", "problem", "approach"] },
+  "todo add": { values: ["title", "summary", "problem", "approach", "plan", "related", "from", "from-team"] },
   "todo remove": { flags: ["resume"] },
 };
 
@@ -201,7 +204,11 @@ function addTodo(todo, item) {
   const n = Math.max(nextNumber(ids, "TD"), (Number.isInteger(todo.lastNumber) ? todo.lastNumber : 0) + 1);
   const id = formatId("TD", n, ids);
   todo.lastNumber = n;
-  const entry = { id, title: item.title, summary: item.summary, plan: item.plan ?? "", related: item.related ?? [], createdAt: isoNow() };
+  const entry = { id, title: item.title, summary: item.summary };
+  // 問題と対応方針は、あるときだけ書く（無ければ、ペインは概要の先頭の行を表示する）。
+  if (item.problem) entry.problem = item.problem;
+  if (item.approach) entry.approach = item.approach;
+  Object.assign(entry, { plan: item.plan ?? "", related: item.related ?? [], createdAt: isoNow() });
   if (item.from) {
     entry.from = item.from;
     entry.fromTeam = item.fromTeam;
@@ -244,6 +251,14 @@ function checkNote(task, word) {
     len(word) <= room,
     `一言（${len(word)}文字）が長い。対応方針（${len(task.approach)}文字）と合わせて${NOTE_MAX}文字に収めるため、一言を${Math.max(room, 0)}文字以内に縮めて実行し直す`,
   );
+}
+
+// 問題と対応方針：1行で、上限の文字数以内。value が undefined なら確かめない（省いたとき）。
+function checkLine(value, max, what) {
+  if (value === undefined) return;
+  need(value !== "", `${what}が空`);
+  rule(!/[\r\n]/u.test(value), `${what}は1行で書く`);
+  rule(len(value) <= max, `${what}（${len(value)}文字）が長い。${max}文字以内にする`);
 }
 
 function checkTitle(title, what) {
@@ -394,6 +409,8 @@ ops.add = ({ root, teamId, pos, opts }) => {
   checkTitle(opts.title, "題名（--title）");
   need(opts.problem, "問題（--problem）が無い");
   need(opts.approach, "対応方針（--approach）が無い");
+  checkLine(opts.problem, PROBLEM_MAX, "問題（--problem）");
+  checkLine(opts.approach, APPROACH_MAX, "対応方針（--approach）");
   need(opts.goal === undefined || GOALS.includes(opts.goal), `--goal は ${GOALS.join("、")} のどれか`);
   let goal = opts.goal;
   if (goal === undefined) {
@@ -570,8 +587,8 @@ ops.merged = ({ root, teamId, pos, opts }) => {
 };
 
 // 判断待ちの事項を保留にし、from 付きの ToDo を足す。
-function holdAsk(todo, team, teamId, ask, summary, title) {
-  const entry = addTodo(todo, { title: title ?? cut(ask.text, TITLE_MAX), summary, related: ask.task ? [ask.task] : [], from: ask.id, fromTeam: teamId });
+function holdAsk(todo, team, teamId, ask, summary, title, lines = {}) {
+  const entry = addTodo(todo, { title: title ?? cut(ask.text, TITLE_MAX), summary, problem: lines.problem, approach: lines.approach, related: ask.task ? [ask.task] : [], from: ask.id, fromTeam: teamId });
   ask.heldAs = entry.id;
   return entry.id;
 }
@@ -610,7 +627,8 @@ ops.close = ({ root, teamId, pos, opts }) => {
     if (opts.hold !== undefined) {
       // ペインの状況の行に収めるため、note は対応方針と合わせて38文字に切り詰める。理由の全文は ToDo の summary に残る。
       t.note = cut(`${HOLD_PREFIX}${opts.hold}`, Math.max(NOTE_MAX - len(t.approach), len(HOLD_PREFIX) + 1));
-      const entry = addTodo(todo, { title: cut(t.title ?? taskId, TITLE_MAX), summary: opts.hold, related: [taskId], from: taskId, fromTeam: teamId });
+      // 問題と対応方針は、元のタスクのものを写す（タスクの add と同じ上限なので、そのまま収まる）。
+      const entry = addTodo(todo, { title: cut(t.title ?? taskId, TITLE_MAX), summary: opts.hold, problem: t.problem, approach: t.approach, related: [taskId], from: taskId, fromTeam: teamId });
       out.todos = [...(out.todos ?? []), entry.id];
       out.note = t.note;
     }
@@ -705,24 +723,28 @@ ops.resolve = ({ root, teamId, pos }) => {
 };
 
 ops.hold = ({ root, teamId, pos, opts }) => {
-  need(pos.length === 1, "hold <事項のID> --summary <保留の理由> [--title <タスク名>]");
+  need(pos.length === 1, "hold <事項のID> --summary <保留の理由> [--title <タスク名>] [--problem <問題>] [--approach <対応方針>]");
   need(opts.summary, "保留の理由（--summary）が無い");
   if (opts.title !== undefined) checkTitle(opts.title, "タスク名（--title）");
+  checkLine(opts.problem, PROBLEM_MAX, "問題（--problem）");
+  checkLine(opts.approach, APPROACH_MAX, "対応方針（--approach）");
   return updateBoth(root, teamId, (todo, team) => {
     const a = asksOf(team).find((x) => x.id === pos[0]);
     rule(a !== undefined, `事項${pos[0]}が team.json に無い`);
     rule(isOpenAsk(a), `事項${pos[0]}は答えを待っていない（${a.heldAs ? `${a.heldAs}に保留済み` : "答え済み"}）`);
-    return { op: "hold", ask: a.id, todo: holdAsk(todo, team, teamId, a, opts.summary, opts.title) };
+    return { op: "hold", ask: a.id, todo: holdAsk(todo, team, teamId, a, opts.summary, opts.title, { problem: opts.problem, approach: opts.approach }) };
   });
 };
 
 ops["todo add"] = ({ root, pos, opts }) => {
-  need(pos.length === 0, "todo add --title <タスク名> --summary <概要> [--plan] [--related] [--from <ID> --from-team <チームID>]");
+  need(pos.length === 0, "todo add --title <タスク名> --summary <概要> [--problem <問題>] [--approach <対応方針>] [--plan] [--related] [--from <ID> --from-team <チームID>]");
   checkTitle(opts.title, "タスク名（--title）");
   need(opts.summary, "概要（--summary）が無い");
+  checkLine(opts.problem, PROBLEM_MAX, "問題（--problem）");
+  checkLine(opts.approach, APPROACH_MAX, "対応方針（--approach）");
   need((opts.from === undefined) === (opts["from-team"] === undefined), "--from と --from-team は組で付ける");
   return updateTodo(root, (todo) => {
-    const entry = addTodo(todo, { title: opts.title, summary: opts.summary, plan: opts.plan, related: list(opts.related), from: opts.from, fromTeam: opts["from-team"] });
+    const entry = addTodo(todo, { title: opts.title, summary: opts.summary, problem: opts.problem, approach: opts.approach, plan: opts.plan, related: list(opts.related), from: opts.from, fromTeam: opts["from-team"] });
     return { op: "todo add", todo: entry.id };
   });
 };
