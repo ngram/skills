@@ -644,6 +644,15 @@ test("ToDo は記録のスクリプトの todo add と todo remove で書き、�
   assert.match(todo, /手では書かず、記録のスクリプトの`todo add`と`todo remove`で書く/u);
   assert.doesNotMatch(todo, /書く直前に読み直し、ファイル全体を書き直す/u);
   assert.match(todo, /`todo remove <ToDoのID>`で`todo\.json`から外す/u);
+  // 問題と対応方針は、summary に書かず、--problem と --approach で書く。
+  assert.match(todo, /`todo add`の`--problem`と`--approach`で書き、`summary`には繰り返さない/u);
+  assert.doesNotMatch(todo, /`summary`の先頭に書く/u);
+  assert.match(todo, /`close --hold`は元のタスクの`problem`と`approach`を写す/u);
+  const record = section(skill, "記録のスクリプト");
+  for (const op of ["todo add", "hold"]) {
+    const row = record.split("\n").find((l) => l.startsWith(`| \`${op}\` |`));
+    assert.match(row, /\[--problem <問題>\] \[--approach <対応方針>\]/u, `操作の表の ${op} に --problem と --approach が無い`);
+  }
 });
 
 test("進捗のペインの節が、報告の記録、リマインド、Askの節を説明する", () => {

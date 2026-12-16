@@ -259,6 +259,10 @@ test("hold と close --hold：保留を from 付きの ToDo にし、todo remove
   assert.equal(held.id, "TD09");
   assert.equal([...held.title].length, 18);
   assert.equal(held.summary, "優先度が低い");
+  // 元のタスクの問題と対応方針を写す。事項の保留は、指定しなければ書かない。
+  assert.equal(held.problem, "問題");
+  assert.equal(held.approach, "スクリプトにする");
+  assert.equal("problem" in todo(root).todos[1], false);
 
   // 外した番号は使い直さない。
   assert.equal(run(root, "-", "todo", "remove", "TD09", "--resume").status, 0);
@@ -292,6 +296,34 @@ test("todo add：チームIDに - を受け付け、todo.json が無ければ作
   assert.deepEqual(todo(root).todos[0], { id: "TD01", title: "後で", summary: "環境が無い", plan: "plan/x.md", related: ["T03", "TD02"], createdAt: todo(root).todos[0].createdAt });
   assert.equal(run(root, "-", "todo", "add", "--title", "x", "--summary", "s", "--from", "Q01").status, 1, "--from と --from-team は組");
   assert.equal(run(root, "-", "assign", "T01", "WA01").status, 1);
+  clean(root);
+});
+
+test("todo add と hold：--problem と --approach を書き、長すぎるか2行以上なら終了コード2で何も書かない", () => {
+  const root = setup({ tasks: [task("T01")] });
+  const problem = "あ".repeat(38);
+  const approach = "い".repeat(30);
+  const r = run(root, "-", "todo", "add", "--title", "後で", "--summary", "環境が無い", "--problem", problem, "--approach", approach);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(todo(root).todos[0], { id: "TD01", title: "後で", summary: "環境が無い", problem, approach, plan: "", related: [], createdAt: todo(root).todos[0].createdAt });
+  const before = readFileSync(join(root, "plan", ".dispatch", "todo.json"), "utf8");
+  for (const [args, re] of [
+    [["--problem", `${problem}う`], /問題（--problem）（39文字）が長い。38文字以内/u],
+    [["--approach", `${approach}う`], /対応方針（--approach）（31文字）が長い。30文字以内/u],
+    [["--problem", "1行目\n2行目"], /1行で書く/u],
+  ]) {
+    const bad = run(root, "-", "todo", "add", "--title", "x", "--summary", "s", ...args);
+    assert.equal(bad.status, 2, args.join(" "));
+    assert.match(bad.stderr, re);
+  }
+  assert.equal(readFileSync(join(root, "plan", ".dispatch", "todo.json"), "utf8"), before);
+  // 事項の保留も、指定すれば問題と対応方針を書く。
+  up(root, "ask", "T01", "設定を変えるか");
+  assert.equal(up(root, "hold", "Q01", "--summary", "今は直さない", "--approach", `${approach}う`).status, 2);
+  assert.equal(up(root, "hold", "Q01", "--summary", "今は直さない", "--problem", "設定が古い", "--approach", "設定を直す").status, 0);
+  assert.deepEqual([todo(root).todos[1].problem, todo(root).todos[1].approach], ["設定が古い", "設定を直す"]);
+  // タスクの add も、同じ上限で確かめる。
+  assert.equal(up(root, "add", "T02", "--title", "x", "--problem", `${problem}う`, "--approach", "a", "--goal", "merged").status, 2);
   clean(root);
 });
 

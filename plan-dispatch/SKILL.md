@@ -119,8 +119,8 @@ node <このSkillのディレクトリ>/scripts/team_update.mjs <ルート> <チ
 | `discard` | `<報告のファイル名>` | 重複した報告と、扱わないと決めた報告を`reports/done/`に移すとき |
 | `ask` | `<タスクIDか-> <内容>`か`<タスクIDか-> --plan <Planのファイル>` | 利用者に判断を求めたとき（「判断待ちの事項と保留」） |
 | `resolve` | `<事項のID> <答えの要約>` | 利用者が答えたとき |
-| `hold` | `<事項のID> --summary <保留の理由> [--title <タスク名>]` | 利用者が判断をあとに延ばしたとき |
-| `todo add` | `--title --summary [--plan] [--related TD02,T03] [--from <ID> --from-team <チームID>]` | ToDoを足すとき（「ToDoの管理」） |
+| `hold` | `<事項のID> --summary <保留の理由> [--title <タスク名>] [--problem <問題>] [--approach <対応方針>]` | 利用者が判断をあとに延ばしたとき |
+| `todo add` | `--title --summary [--problem <問題>] [--approach <対応方針>] [--plan] [--related TD02,T03] [--from <ID> --from-team <チームID>]` | ToDoを足すとき（「ToDoの管理」） |
 | `todo remove` | `<ToDoのID> [--resume]` | ToDoを外すとき |
 
 スクリプトが決まりを守る操作は、次のとおり。どれも、当たれば終了コード2で止まり、何も書かない。
@@ -394,7 +394,7 @@ ToDoは、まだどのチームのタスクにもしていない作業である�
 - `todos[]`：ToDoの一覧。1つのToDoは次の値を持つ
   - `id`：ToDoのID。`TD`に、1から始まる番号を付ける（`TD01`）。番号は2桁に0で埋め、100件以上なら3桁（`TD001`）にする。外したToDoの番号は使い直さない
   - `title`：タスク名（18文字以内。タスクの題名と同じ決まり）
-  - `summary`：概要。何をするか、なぜ今はしないか（環境、優先度など）を、3行以内で書く。`problem`と`approach`を書いても、省かない（今までのmodは、`summary`だけを表示するため）
+  - `summary`：概要。何をするか、なぜ今はしないか（環境、優先度など）を、3行以内で書く。`problem`と`approach`を書いても、省かない（今はしない理由は、`problem`と`approach`に入らないため）。進捗のペインは、`problem`も`approach`も無いToDoだけ、概要の先頭の3行を表示する
   - `problem`：問題。1行で、38文字以内（タスクの`problem`と同じ決まり）
   - `approach`：対応方針。1行で、30文字以内（タスクの`approach`と同じ決まり）
   - `plan`：対応するPlanのファイルのパス（ルートからの相対パス）。無ければ空
@@ -405,7 +405,7 @@ ToDoは、まだどのチームのタスクにもしていない作業である�
 - `lastNumber`：最後に振ったToDoの番号。外したToDoの番号を使い直さないため
 - `updatedAt`：最後に書いた日時（ISO 8601）
 
-`todo.json`を書くのは、リーダーと、`/plan-dispatch todo`で呼ばれたセッションである。ワーカーは、割り当てられたタスクの中では書かず、残った作業を結果の節に書く（`worker.md`）。複数のタブから書くことがあるので、手では書かず、記録のスクリプトの`todo add`と`todo remove`で書く（「記録のスクリプト」。チームIDの代わりに`-`を書く）。スクリプトが、`team.json`と同じくロックを取って書き、IDと`createdAt`を振る。保留から入ったToDoは、`hold`と`close --hold`が足す。`todo add`は`problem`と`approach`を書かないので、ToDoの説明から読み取った問題と対応方針は、`summary`の先頭に書く。
+`todo.json`を書くのは、リーダーと、`/plan-dispatch todo`で呼ばれたセッションである。ワーカーは、割り当てられたタスクの中では書かず、残った作業を結果の節に書く（`worker.md`）。複数のタブから書くことがあるので、手では書かず、記録のスクリプトの`todo add`と`todo remove`で書く（「記録のスクリプト」。チームIDの代わりに`-`を書く）。スクリプトが、`team.json`と同じくロックを取って書き、IDと`createdAt`を振る。保留から入ったToDoは、`hold`と`close --hold`が足す。ToDoの説明から問題と対応方針を読み取れたら、`todo add`の`--problem`と`--approach`で書き、`summary`には繰り返さない。どちらも任意で、読み取れなければ省く。上限を超えるか2行以上なら、スクリプトが終了コード2で止めるので、縮めて実行し直す。`close --hold`は元のタスクの`problem`と`approach`を写す。`hold`は、事項の内容から問題と対応方針を書けるときだけ、`--problem`と`--approach`を付ける。
 
 次のときに、ToDoを足す。足したら、足したToDoのIDと名前を利用者に示す。
 
