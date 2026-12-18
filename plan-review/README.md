@@ -78,7 +78,7 @@ Skillの内容は[SKILL.md](./SKILL.md)にある。
 ## 使い方
 
 - 手元のClaude Code：`/plan-review`（プラグインとして入れたときは`/plan-review:plan-review`）
-- クラウドセッション（claude.aiに入れたSkill）：`/anthropic-skills:plan-review`
+- claude.aiに入れたSkill（クラウドセッションと、同期した手元のClaude Code）：`/plan-review:plan-review`（2026-12-16より前の同期では`/anthropic-skills:plan-review`）
 - レビューする側の指定：`/plan-review --reviewer claude 20250621_my-feature`。指定しないときは、`codex`にログイン済みならCodex、そうでなければClaude
 - Copilotでレビューする：`/plan-review --reviewer copilot`。Copilot CLI（`npm install -g @github/copilot`で入れ、`copilot login`でログイン）とCopilotの契約が要る。1回のレビューでプレミアムリクエストを使い、今の契約ではモデルが自動で選ばれる（`PLAN_REVIEW_COPILOT_MODEL`で指定もできる）。指定しないとき（`auto`）は、Copilotを選ばない。Copilotが使えなければ、同じ回のままClaudeでレビューし直す
 - Codexが使えないとき（利用上限、使えないモデル、認証の失敗など）：同じ回のままClaudeでレビューし直す。その日（手元の日付）のうちは、指定しなければCodexを呼ばずにClaudeを選ぶ。`/plan-review --recheck`で、Codexを確かめ直す。Codexの実行ログは`plan/.reviews/<Plan>/rNN_review.codex.log`に残る

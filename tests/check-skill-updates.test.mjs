@@ -99,3 +99,66 @@ test("知らないオプションと、形の違う版は終了コード2", () =
   const r = spawnSync(process.execPath, [join(repo, "scripts", "check-skill-updates.mjs"), "--tag", "1.0"], { cwd: repo, encoding: "utf8" });
   assert.equal(r.status, 2);
 });
+
+// 設定ディレクトリ（CLAUDE_CONFIG_DIR）の下に、claude.ai の写しを置く。
+// plugins：プラグインとして同期された写し（<id>/<dir>/skills/<name>/）。dir は <name> か <name>~g<N>。
+// old：2026-12-16 より前の置き場所（skills/synced/<id>/<name>/）。
+function configDir(repo, { plugins = [], manifest, old = [] }) {
+  const config = join(repo, "config");
+  const bucket = join(config, "plugins", "synced", "account");
+  for (const { dir, name, body } of plugins) {
+    // SKILL.md 以外のファイル（scripts/ など）は、リポジトリの Skill と同じにする。
+    cpSync(join(repo, name), join(bucket, dir, "skills", name), { recursive: true });
+    writeFileSync(join(bucket, dir, "skills", name, "SKILL.md"), body);
+    writeFileSync(join(bucket, `${dir}.meta.json`), JSON.stringify({ marketplace_name: "My Uploads", marketplace_kind: "account_uploads" }));
+  }
+  if (manifest) writeFileSync(join(bucket, "manifest.json"), JSON.stringify({ plugins: manifest }));
+  for (const { name, body } of old) {
+    cpSync(join(repo, name), join(config, "skills", "synced", "account", name), { recursive: true });
+    writeFileSync(join(config, "skills", "synced", "account", name, "SKILL.md"), body);
+  }
+  return config;
+}
+
+function checkWith(repo, from, config) {
+  const r = spawnSync(process.execPath, [join(repo, "scripts", "check-skill-updates.mjs"), "--tag", "v1.0.0", "--from", from, "--out", join(repo, "out"), "--json"], {
+    cwd: repo,
+    encoding: "utf8",
+    env: { ...process.env, CLAUDE_CONFIG_DIR: config },
+  });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  return Object.fromEntries(JSON.parse(r.stdout).skills.map((s) => [s.name, s]));
+}
+
+test("プラグインとして同期された写しを見つけ、世代が2つあれば manifest.json の世代のものと比べる", () => {
+  const { repo, from } = fixture();
+  const old = skillMd("same").replace("本文", "古い本文");
+  const plugins = [
+    { dir: "same", name: "same", body: old },
+    { dir: "same~g2", name: "same", body: skillMd("same") },
+    { dir: "update", name: "update", body: skillMd("update") },
+    { dir: "update~g2", name: "update", body: skillMd("update").replace("本文", "古い本文") },
+  ];
+  // manifest.json の世代（same は2、update は1）のものを使う。
+  let s = checkWith(repo, from, configDir(repo, { plugins, manifest: [{ name: "same", generation: 2 }, { name: "update", generation: 1 }] }));
+  assert.equal(s.same.status, "same");
+  assert.match(s.same.synced, /same~g2[\\/]skills[\\/]same$/u);
+  assert.equal(s.update.status, "same");
+  assert.equal(s.readme.status, "missing");
+});
+
+test("manifest.json が無ければ最も新しい世代を使い、新しい置き場所に無い Skill は古い置き場所から探す", () => {
+  const { repo, from } = fixture();
+  const plugins = [
+    { dir: "same", name: "same", body: skillMd("same").replace("本文", "古い本文") },
+    { dir: "same~g2", name: "same", body: skillMd("same") },
+    // 名前が前方で一致するだけのディレクトリは、別の Skill として扱う。
+    { dir: "same-extra~g3", name: "same", body: skillMd("same").replace("本文", "別の本文") },
+  ];
+  const s = checkWith(repo, from, configDir(repo, { plugins, old: [{ name: "same", body: "古い場所" }, { name: "update", body: skillMd("update") }] }));
+  assert.equal(s.same.status, "same", "新しい置き場所を、古い置き場所より先に使う");
+  assert.match(s.same.synced, /same~g2/u);
+  assert.equal(s.update.status, "same");
+  assert.match(s.update.synced, /skills[\\/]synced[\\/]account[\\/]update$/u);
+  assert.equal(s.missing.status, "missing");
+});

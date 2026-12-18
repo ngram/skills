@@ -762,7 +762,7 @@ Planを変えなかった場合（1回目でAPPROVEDだった場合）は、そ�
 /plan-review --recheck
 ```
 
-claude.aiに入れてクラウドセッションで使うときは、`/anthropic-skills:plan-review`の名前で呼ぶ。Claude Codeのプラグインとして入れたときは、`/plan-review:plan-review`になる。
+claude.aiに入れて同期したときと、Claude Codeのプラグインとして入れたときは、`/plan-review:plan-review`の名前で呼ぶ。claude.aiからの同期は、2026-12-16より前は`/anthropic-skills:plan-review`だった。
 
 ## レビューする側とモデルの選び方
 

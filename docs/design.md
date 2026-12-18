@@ -195,7 +195,7 @@ ZIPは添付しない。理由は次のとおり。
   - Codexがコマンドを起動できなかった跡（`ERROR … error=exec_command failed`か`Failed to create unified exec process`で始まる行）が実行ログにあれば、判定を`UNVERIFIED`にして、ユーザーに確かめる。Codexは`helper_unknown_error`のほかにも`helper_*`の失敗の種類を持つので、種類ではなく、この2つの行の書き出しで見る。Codexは実行ログにプロンプトも書くので、プロンプトと同じ行は除いて探す。自動ではやり直さない。同じ設定でやり直しても、同じく失敗するため
   - プロンプトの出力形式に`VERDICT: UNVERIFIED`を足し、ツールのエラーでリポジトリを読めなかったときは、レビューする側がそう書くようにした。Claudeの読むツール（Read、Grep、Glob）はCodexのサンドボックスを通らないので、Claudeでは実行ログを探さず、この行だけで見る（Windowsでは確かめていない）
   - Codexでレビューするときに、今のフォルダがgitのリポジトリでなければ、ステップ1で`git init -b main`を実行するようにした。Codexは、gitのリポジトリの外では「Not inside a trusted directory」と示して止まり、作ったばかりでまだ`git init`していないフォルダのPlanをレビューできなかったため。Codexの`--skip-git-repo-check`で確かめを外す方法は採らず、`git-commit`と同じく`git init -b main`で作る。Claudeでレビューするときは、リポジトリが無くても動くので作らない
-- 前の版ではclaude.aiのサポート外（`metadata`の`claude-ai: unsupported`）だったが、その印を外した。claude.aiに入れると、クラウドセッションに同期され、`/anthropic-skills:plan-review`で呼べる。claude.aiのチャットでは、Bashと`codex`・`claude`のコマンドが無いので動かない（`compatibility`に書いた）
+- 前の版ではclaude.aiのサポート外（`metadata`の`claude-ai: unsupported`）だったが、その印を外した。claude.aiに入れると、クラウドセッションに同期され、`/plan-review:plan-review`（2026-12-16より前の同期では`/anthropic-skills:plan-review`）で呼べる。claude.aiのチャットでは、Bashと`codex`・`claude`のコマンドが無いので動かない（`compatibility`に書いた）
 
 ### japanese-tech-writing
 
@@ -295,7 +295,9 @@ GitHubのリリースをclaude.aiに知らせる仕組みも、自動で入れ�
 
 1. `node scripts/check-skill-updates.mjs`を実行する
    - 最新の版（`v`で始まるタグのうち最新のもの）のリリースから`<name>.skill`をダウンロードする（`.skill`の無い古い版では`<name>.zip`を使う）
-   - claude.aiの写し（`~/.claude/skills/synced/<id>/<name>/`）と中身を比べ、Skillごとに「同じ」「更新あり」「未導入」「省略」（claude.aiのサポート外）「確かめられない」のどれかを出す
+   - claude.aiの写し（`~/.claude/plugins/synced/<id>/<name>/skills/<name>/`。2026-12-16より前の置き場所`~/.claude/skills/synced/<id>/<name>/`も探す）と中身を比べ、Skillごとに「同じ」「更新あり」「未導入」「省略」（claude.aiのサポート外）「確かめられない」のどれかを出す
+   - 同期先には、同じSkillの世代ごとのディレクトリ（`plan-dispatch`と`plan-dispatch~g2`）が並ぶことがある。同期先の`manifest.json`の`generation`の世代のものと比べ、`manifest.json`で決められなければ最も新しい世代のものと比べる。古い世代のディレクトリは、使用中のセッションのために残されていると見られる（`.in_use`の印がある）ので、比べる対象にしない
+   - 写しの場所は、`--json`の出力の`synced`に出る
    - claude.aiは取り込むときに`name`を引用符で囲むことがあるので、frontmatterの値の引用符の有無は比べない。`README.md`は利用者向けの説明でClaudeの動作には使わないので比べない
    - 「更新あり」と「未導入」のSkillの`.skill`だけを`dist/skill-updates/`に置く
 2. Claudeが置かれた`.skill`をセッションに送り（`SendUserFile`）、リリースのURLもあわせて示す。ファイルのカードに「Save skill」のボタンが出る。送るものが無ければ、その旨を伝える
