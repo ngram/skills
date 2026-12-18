@@ -78,7 +78,7 @@ Skillの内容は[SKILL.md](./SKILL.md)にある。
 ## 使い方（VS Code拡張）
 
 1. Planを用意する。`plan-create`で書き、`plan-review`でレビューしたPlanを使える。Planの代わりに、タスクの説明を文で渡してもよい
-2. リーダーにするタブで、`/plan-dispatch plan/20261115_my-feature.md`を送る。claude.aiから同期して入れたときは`/anthropic-skills:plan-dispatch`、プラグインで入れたときは`/plan-dispatch:plan-dispatch`と入力する
+2. リーダーにするタブで、`/plan-dispatch plan/20261115_my-feature.md`を送る。claude.aiから同期して入れたときと、プラグインで入れたときは、`/plan-dispatch:plan-dispatch`と入力する（claude.aiからの同期は、2026-12-16より前は`/anthropic-skills:plan-dispatch`だった）
 3. リーダーが示した数だけ、同じVS Codeのウィンドウで、「Claude Code: Open in New Tab」で新しいタブを開く。リーダーは、タブごとに入力するコマンドを2行で示す（ワーカーIDは`WA01`…。2つ目のチームなら`WB01`…）
 4. 各タブで、示された2行を1行ずつ、2回に分けて入力する。1行目の`/rename WA01`でタブとセッションの名前がワーカーIDになり、2行目の`/plan-dispatch join <チームID> WA01 <リーダー名>`でリーダーに参加する。2行を1回で送ると、2行目も`/rename`の引数になり、名前が長い1行になってしまう
 5. ワーカーのタブで権限の確認が出たら、そのタブで応える。リーダーが代わりに承認することはできない

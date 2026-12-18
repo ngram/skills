@@ -18,7 +18,7 @@ license: MIT
 
 セッションを作る操作は、利用者が行う。VS Code拡張には、会話を始めた状態でタブを作る方法が無いため。
 
-この文書の`/plan-dispatch`は、Skillの呼び出し名を表す。呼び出し名は入れ方で変わる（claude.aiから同期したときは`/anthropic-skills:plan-dispatch`、プラグインで入れたときは`/plan-dispatch:plan-dispatch`、`~/.claude/skills/`に置いたときは`/plan-dispatch`）。利用者に示すコマンドには、リーダー自身が呼ばれた名前を使う。
+この文書の`/plan-dispatch`は、Skillの呼び出し名を表す。呼び出し名は入れ方で変わる（claude.aiから同期したときと、プラグインで入れたときは`/plan-dispatch:plan-dispatch`、`~/.claude/skills/`に置いたときは`/plan-dispatch`。claude.aiからの同期は、2026-12-16より前は`/anthropic-skills:plan-dispatch`だった）。利用者に示すコマンドには、リーダー自身が呼ばれた名前を使う。
 
 ## 使う前に確認すること
 
@@ -68,7 +68,7 @@ license: MIT
 - `leader`：リーダーのセッション名
 - `leaderRef`：リーダーのセッションの参照（`ListAgents`の名前の後ろの`[]`の中の値。「名前が変わったとき」）
 - `leaderSessionId`：リーダーのセッションのID（環境変数`CLAUDE_CODE_SESSION_ID`の値。`printenv CLAUDE_CODE_SESSION_ID`で読む。無ければ空）。進捗のペインが、このタブのチームを見分けるために読む
-- `invokedAs`：リーダーが呼ばれた名前（`/anthropic-skills:plan-dispatch`など）
+- `invokedAs`：リーダーが呼ばれた名前（`/plan-dispatch:plan-dispatch`など）
 - `maxAgents`：セッションの数の上限（リーダーの手順の4で決めた値）
 - `sessionsAtStart`：チームを作った時点の`ListAgents`のセッション名の一覧
 - `baselineStatus`：チームを作った時点の`git status --porcelain`の行（gitのリポジトリでなければ空）
@@ -467,10 +467,10 @@ ToDoは、まだどのチームのタスクにもしていない作業である�
 
 ```text
 /rename WA02
-/anthropic-skills:plan-dispatch join 202611290003 WA02 skills-d3
+/plan-dispatch:plan-dispatch join 202611290003 WA02 skills-d3
 ```
 
-- 1行ずつ、2回に分けて入力するよう添える。1回の入力にまとめると、2行目も`/rename`の引数になり、セッションの名前が「WA02 /anthropic-skills:plan-dispatch join …」になる。コマンドは入力の先頭でだけ認識され、後ろの文字列はすべて引数になるため（Claude Code 2.1.332の`claude -p`に2行の入力を送って確かめた）
+- 1行ずつ、2回に分けて入力するよう添える。1回の入力にまとめると、2行目も`/rename`の引数になり、セッションの名前が「WA02 /plan-dispatch:plan-dispatch join …」になる。コマンドは入力の先頭でだけ認識され、後ろの文字列はすべて引数になるため（Claude Code 2.1.332の`claude -p`に2行の入力を送って確かめた）
 - `/rename`を先に入力してもらう。参加の連絡（`join`）を送る時点でセッション名がワーカーIDになっていれば、リーダーが`team.json`に書く`session`も、進捗のペインのワーカーの名前も、最初からワーカーIDになるため。Claudeからは`/rename`を実行できないので、利用者に入力してもらう
 - 参加のコマンドは入力しなくてもよいことを添える。`/rename`だけを入力して、リーダーのタブで知らせてもらえば、リーダーが招待する（「新しいタブの見つけ方と招待」）
 
