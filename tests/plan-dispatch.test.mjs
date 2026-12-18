@@ -561,6 +561,19 @@ test("記録のスクリプトの使い方と、すべての操作を SKILL.md �
   assert.ok(ops.length >= 20, `スクリプトの操作を読み取れない: ${ops.join(", ")}`);
   const rows = [...record.matchAll(/^\| `([a-z ]+)` \|/gmu)].map((m) => m[1]);
   assert.deepEqual([...rows].sort(), [...new Set(ops)].sort(), "SKILL.md の操作の表と、スクリプトの操作が違う");
+  // 終了コード2（rule）で止まる操作を、すべて止める決まりの一覧に持つ。done と blocked は report() の中で止める。
+  const rulesList = record.slice(record.indexOf("スクリプトが決まりを守る操作は"), record.indexOf("次のときだけは"));
+  const bodies = source.split(/^ops(?:\.([a-z]+)|\["([a-z ]+)"\]) = /mu);
+  const ruled = ["done", "blocked"];
+  // 指定したIDが無いだけの決まり（「どの操作も」の行）は除く。
+  for (let i = 1; i < bodies.length; i += 3) {
+    const own = bodies[i + 2].split("\n").filter((l) => /\brule\(/u.test(l) && !/に無い`\);$/u.test(l.trim()));
+    if (own.length > 0 || /check(?:Title|Line)\(/u.test(bodies[i + 2])) ruled.push(bodies[i] ?? bodies[i + 1]);
+  }
+  assert.match(rulesList, /^- どの操作も：指定したタスク、ワーカー、事項、ToDoが/mu);
+  assert.ok(ruled.length >= 14, `rule で止まる操作を読み取れない: ${ruled.join(", ")}`);
+  for (const op of ruled) assert.match(rulesList, new RegExp(`^- .*\`${op}(?: --[a-z]+)?\``, "mu"), `止める決まりの一覧に ${op} が無い`);
+  assert.match(rulesList, /終了コード1で止まる/u);
   // 手で書く場面を限り、それ以外はスクリプトで書く。
   assert.match(record, /次のときだけは、操作が無いので、リーダーが`team\.json`を手で書く/u);
   assert.match(section(skill, "守る決まり"), /手で書く場面（「記録のスクリプト」）を除いて、記録のスクリプトで書く/u);
