@@ -13,7 +13,12 @@
 //
 // 操作（詳しいことは plan-dispatch/SKILL.md と、plan/20261207_plan-dispatch-leader-ledger.md の「記録のスクリプトの操作」）：
 //   invite <ワーカーID> <セッション名> [--ref <参照>]
-//   join <ワーカーID> <セッション名> <セッションのID> [--ref <参照>]
+//   join <ワーカーID> <セッション名> <セッションのID> [--ref <参照>] [--copilot-session <ID>]
+//   decline <ワーカーID>
+//   reinvite <ワーカーID>
+//   resend <ワーカーID> [--kind assign|answer] [<答え>]
+//   rename <ワーカーID> [--session <セッション名>] [--ref <参照>] [--session-id <ID>] [--copilot-session <ID>]
+//   leader <セッション名> [--ref <参照>] [--session-id <ID>]
 //   add <タスクID> --title <題名> --problem <問題> --approach <対応方針> [--depends T01,T02] [--goal planned|implemented|merged]
 //   assign <タスクID> <ワーカーID>
 //   done <タスクID> <一言>
@@ -24,7 +29,9 @@
 //   pr <PRの番号> <タスクID>...
 //   merged <タスクID>... | merged --pr <PRの番号>
 //   close <タスクID> [--hold <理由>] [--asks keep|drop|hold] [--summary <保留の理由>]
-//   gone <ワーカーID>
+//   unassign <タスクID>
+//   idle <ワーカーID>
+//   gone <ワーカーID> [--keep]
 //   discard <報告のファイル名>
 //   ask <タスクIDか-> <内容> | ask <タスクIDか-> --plan <Planのファイル>
 //   resolve <事項のID> <答えの要約>
@@ -74,6 +81,8 @@ const PROBLEM_MAX = 38;
 const APPROACH_MAX = 30;
 const GOALS = ["planned", "implemented", "merged"];
 const HOLD_PREFIX = "保留：";
+// Copilotのワーカーのセッション名（SKILL.md の「Copilotのワーカー」）。
+const COPILOT = "copilot";
 
 class UsageError extends Error {}
 class RuleError extends Error {}
@@ -90,7 +99,11 @@ const list = (s) => (s === undefined || s === "" ? [] : String(s).split(/[,、]/
 // 操作ごとの、値を取るオプションと、値を取らないオプション。
 const OPTIONS = {
   invite: { values: ["ref"] },
-  join: { values: ["ref"] },
+  join: { values: ["ref", "copilot-session"] },
+  resend: { values: ["kind"] },
+  rename: { values: ["session", "ref", "session-id", "copilot-session"] },
+  leader: { values: ["ref", "session-id"] },
+  gone: { flags: ["keep"] },
   add: { values: ["title", "problem", "approach", "depends", "goal"] },
   check: { values: ["goal"] },
   merged: { values: ["pr"] },
@@ -379,8 +392,9 @@ ops.invite = ({ root, teamId, pos, opts }) => {
 };
 
 ops.join = ({ root, teamId, pos, opts }) => {
-  need(pos.length === 3, "join <ワーカーID> <セッション名> <セッションのID> [--ref <参照>]");
+  need(pos.length === 3, "join <ワーカーID> <セッション名> <セッションのID> [--ref <参照>] [--copilot-session <ID>]");
   const [id, session, sessionId] = pos;
+  rule(opts["copilot-session"] === undefined || session === COPILOT, `--copilot-session は、Copilotのワーカー（セッション名が${COPILOT}）にだけ付ける`);
   const out = updateTeam(root, teamId, (team) => {
     team.workers = workersOf(team);
     let w = team.workers.find((x) => x.id === id);
@@ -397,10 +411,105 @@ ops.join = ({ root, teamId, pos, opts }) => {
     w.status = busy.length > 0 ? "working" : "idle";
     if (busy.length === 0) w.task = "";
     if (w.lastRequest?.kind === "invite") w.lastRequest.answered = true;
+    if (opts["copilot-session"] !== undefined) w.copilotSession = opts["copilot-session"];
     return { op: "join", worker: id, session, sessionId, status: w.status };
   });
   out.report = moveReport(root, teamId, id, "join");
   return out;
+};
+
+// decline を受けたワーカーを外す。担当中のタスクがあるワーカーは、外さずに gone にする。
+ops.decline = ({ root, teamId, pos }) => {
+  need(pos.length === 1, "decline <ワーカーID>");
+  const id = pos[0];
+  const out = updateTeam(root, teamId, (team) => {
+    findWorker(team, id);
+    const busy = activeTasksOf(team, id);
+    rule(busy.length === 0, `ワーカー${id}には担当中のタスク（${busy.map((t) => t.id).join("、")}）がある。外さずに gone で扱う`);
+    team.workers = workersOf(team).filter((w) => w.id !== id);
+    return { op: "decline", worker: id };
+  });
+  out.report = moveReport(root, teamId, id, "decline");
+  return out;
+};
+
+// Copilotのワーカーを、同じワーカーIDで招待し直す。担当中のタスクは assigned のまま残し、ワーカーの task にも残す。
+ops.reinvite = ({ root, teamId, pos }) => {
+  need(pos.length === 1, "reinvite <ワーカーID>");
+  const id = pos[0];
+  return updateTeam(root, teamId, (team) => {
+    const w = findWorker(team, id);
+    rule(w.session === COPILOT, `ワーカー${id}はCopilotのワーカーでない（${w.session}）。Claude Codeのワーカーは、gone のあとに invite で招待し直す`);
+    const busy = activeTasksOf(team, id);
+    w.status = "invited";
+    w.task = busy[0]?.id ?? "";
+    w.copilotSession = "";
+    w.lastRequest = { kind: "invite", task: "", answered: false };
+    return { op: "reinvite", worker: id, task: w.task };
+  });
+};
+
+// 参加し直したワーカーに、担当中のタスクの依頼（assign か answer）を送り直す。新しい割り当てではないので、割り当ての前の確認はしない。
+ops.resend = ({ root, teamId, pos, opts }) => {
+  need(pos.length === 1 || pos.length === 2, "resend <ワーカーID> [--kind assign|answer] [<答え>]");
+  need(opts.kind === undefined || ["assign", "answer"].includes(opts.kind), "--kind は assign か answer");
+  const [id, text] = pos;
+  let kind;
+  let taskId;
+  const out = updateTeam(root, teamId, (team) => {
+    const w = findWorker(team, id);
+    rule(w.status !== "gone" && w.status !== "invited", `ワーカー${id}はまだ参加していない（${w.status}）。join を記録してから送り直す`);
+    const busy = activeTasksOf(team, id);
+    rule(busy.length === 1, busy.length === 0 ? `ワーカー${id}に担当中のタスクが無い。新しい依頼なら assign を使う` : `ワーカー${id}の担当中のタスクが${busy.length}つある（${busy.map((t) => t.id).join("、")}）。突き合わせのスクリプトのずれを先に直す`);
+    const t = busy[0];
+    rule(t.status === "assigned", `タスク${t.id}は blocked。答えを送るなら answer を使う`);
+    const last = w.lastRequest;
+    const sameTask = (last?.kind === "assign" || last?.kind === "answer") && last.task === t.id;
+    rule(opts.kind !== undefined || sameTask, `ワーカー${id}の最後の依頼（${last?.kind ?? "無し"} ${last?.task ?? ""}）が、担当中のタスク${t.id}の assign か answer でない。--kind で送り直す種類を付ける`);
+    kind = opts.kind ?? last.kind;
+    taskId = t.id;
+    const sentAt = isoNow();
+    w.task = t.id;
+    w.status = "working";
+    w.lastRequest = { kind, task: t.id, answered: false, sentAt };
+    return { op: "resend", kind, task: t.id, worker: id, sentAt };
+  });
+  const path = taskFilePath(root, teamId, taskId).replace(/\\/gu, "/");
+  out.message = [`plan-dispatch ${teamId} ${kind} ${taskId}`, kind === "answer" && text !== undefined ? text : path];
+  return out;
+};
+
+// ワーカーのセッション名、参照、セッションのID、Copilotのセッションを書き換える（名前が変わったとき、Copilotのセッションを見つけたとき）。
+ops.rename = ({ root, teamId, pos, opts }) => {
+  const keys = ["session", "ref", "session-id", "copilot-session"];
+  need(pos.length === 1 && keys.some((k) => opts[k] !== undefined), "rename <ワーカーID> [--session <セッション名>] [--ref <参照>] [--session-id <ID>] [--copilot-session <ID>]（オプションを1つ以上）");
+  need(opts.session === undefined || opts.session !== "", "--session が空");
+  const id = pos[0];
+  return updateTeam(root, teamId, (team) => {
+    const w = findWorker(team, id);
+    const session = opts.session ?? w.session;
+    rule(opts["copilot-session"] === undefined || session === COPILOT, `--copilot-session は、Copilotのワーカー（セッション名が${COPILOT}）にだけ付ける`);
+    if (opts.session !== undefined) {
+      const other = workersOf(team).find((x) => x.id !== id && x.session === opts.session && x.status !== "gone");
+      rule(other === undefined, `セッション名${opts.session}は、ワーカー${other?.id}が使っている`);
+      w.session = opts.session;
+    }
+    if (opts.ref !== undefined) w.ref = opts.ref;
+    if (opts["session-id"] !== undefined) w.sessionId = opts["session-id"];
+    if (opts["copilot-session"] !== undefined) w.copilotSession = opts["copilot-session"];
+    return { op: "rename", worker: id, session: w.session, ref: w.ref ?? "", sessionId: w.sessionId ?? "", ...(w.copilotSession !== undefined ? { copilotSession: w.copilotSession } : {}) };
+  });
+};
+
+// リーダーのセッション名、参照、セッションのIDを書き換える（名前が変わったとき、引き継いだとき）。
+ops.leader = ({ root, teamId, pos, opts }) => {
+  need(pos.length === 1 && pos[0] !== "", "leader <セッション名> [--ref <参照>] [--session-id <ID>]");
+  return updateTeam(root, teamId, (team) => {
+    team.leader = pos[0];
+    if (opts.ref !== undefined) team.leaderRef = opts.ref;
+    if (opts["session-id"] !== undefined) team.leaderSessionId = opts["session-id"];
+    return { op: "leader", leader: team.leader, leaderRef: team.leaderRef ?? "", leaderSessionId: team.leaderSessionId ?? "" };
+  });
 };
 
 ops.add = ({ root, teamId, pos, opts }) => {
@@ -639,11 +748,61 @@ ops.close = ({ root, teamId, pos, opts }) => {
   return usesTodo ? updateBoth(root, teamId, body) : updateTeam(root, teamId, (team) => body(null, team));
 };
 
-ops.gone = ({ root, teamId, pos }) => {
-  need(pos.length === 1, "gone <ワーカーID>");
+// 担当中のタスクを pending に戻す（ワーカーが作業していないと分かったとき）。ワーカーを、報告を受けた状態にする。
+ops.unassign = ({ root, teamId, pos }) => {
+  need(pos.length === 1, "unassign <タスクID>");
+  const taskId = pos[0];
+  return updateTeam(root, teamId, (team) => {
+    const t = findTask(team, taskId);
+    rule(isActiveTask(t), `タスク${taskId}は担当中でない（${t.status}${t.closed ? "、closed" : ""}）`);
+    const w = workersOf(team).find((x) => x.id === t.worker);
+    const others = activeTasksOf(team, t.worker).filter((x) => x.id !== taskId);
+    rule(
+      w === undefined || w.task !== taskId || others.length === 0,
+      `タスク${taskId}は、ワーカー${t.worker}の task（今作業しているもの）。ほかの担当中のタスク（${others.map((x) => x.id).join("、")}）の方を戻す`,
+    );
+    const from = t.worker;
+    t.status = "pending";
+    t.worker = "";
+    if (w !== undefined) {
+      if (w.task === taskId) w.task = "";
+      if (others.length === 0 && w.status === "working") {
+        w.status = "idle";
+        w.task = "";
+      }
+      if (w.lastRequest?.task === taskId) w.lastRequest.answered = true;
+    }
+    return { op: "unassign", task: taskId, worker: from, workerStatus: w?.status ?? null };
+  });
+};
+
+// 担当中のタスクが無いのに working のワーカーを idle にする（突き合わせのスクリプトの idle-busy）。
+ops.idle = ({ root, teamId, pos }) => {
+  need(pos.length === 1, "idle <ワーカーID>");
   const id = pos[0];
   return updateTeam(root, teamId, (team) => {
     const w = findWorker(team, id);
+    rule(w.status === "working", `ワーカー${id}は working でない（${w.status}）`);
+    const busy = activeTasksOf(team, id);
+    rule(busy.length === 0, `ワーカー${id}には担当中のタスク（${busy.map((t) => t.id).join("、")}）がある`);
+    w.status = "idle";
+    w.task = "";
+    if (w.lastRequest !== undefined) w.lastRequest.answered = true;
+    return { op: "idle", worker: id };
+  });
+};
+
+ops.gone = ({ root, teamId, pos, opts }) => {
+  need(pos.length === 1, "gone <ワーカーID> [--keep]");
+  const id = pos[0];
+  return updateTeam(root, teamId, (team) => {
+    const w = findWorker(team, id);
+    // --keep：Copilotのセッションが開き直せるとき。担当中のタスクを戻さず、ワーカーの task も残す。
+    if (opts.keep) {
+      rule(w.session === COPILOT, `--keep は、Copilotのワーカーにだけ付ける（${w.session}）`);
+      w.status = "gone";
+      return { op: "gone", worker: id, pending: [], kept: activeTasksOf(team, id).map((t) => t.id) };
+    }
     const back = activeTasksOf(team, id).map((t) => {
       t.status = "pending";
       t.worker = "";
