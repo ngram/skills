@@ -9,14 +9,14 @@
 
 | 経路 | コマンド |
 | --- | --- |
-| Claude Code・Claude Desktop（プラグイン） | `/plugin marketplace add ngram/skills`のあと`/plugin install <name>@ngram-skills` |
+| Claude Code（プラグイン） | `/plugin marketplace add ngram/skills`のあと`/plugin install <name>@ngram-skills` |
 | claude.ai（Cowork・クラウドセッション） | [リリース](https://github.com/ngram/skills/releases/latest)に添付した`<name>.skill`の、セッションのファイルのカードの「Save skill」か、claude.aiのCustomize > Skillsのアップロードでの導入 |
 | GitHub CLI（gh 2.90以降） | `gh skill install ngram/skills <name> --agent claude-code --scope user` |
 | [APM](https://github.com/microsoft/apm) | `apm install -g ngram/skills/<name>` |
 | [skills CLI](https://github.com/vercel-labs/skills) | `npx skills add ngram/skills --skill <name>` |
 | フォルダのコピー | `npx degit ngram/skills/<name> ~/.claude/skills/<name>` |
 
-VS Code拡張のプロンプトでは`/plugin`を使えないので、ターミナルで`claude plugin marketplace add ngram/skills`と`claude plugin install <name>@ngram-skills`を実行する。ターミナルで入れたプラグインは、VS Code拡張でも読み込まれる。
+`/plugin`のコマンドを使えるのは、Claude CodeのCLI（ターミナルの`claude`）である。Claude DesktopとVS Code拡張では、ターミナルで`claude plugin marketplace add ngram/skills`と`claude plugin install <name>@ngram-skills`を実行する。Claude Desktopで`/plugin`を入力すると、設定の「Plugins」の画面が開く。ターミナルで入れたプラグインは、VS Code拡張でも読み込まれる。
 
 Claude Codeのプラグインとして入れたSkillは、`/<name>:<name>`の形で呼び出す。
 `/<name>`で呼び出したいときは、gh skill、APM、skills CLIのどれかで`~/.claude/skills/`に入れる。
