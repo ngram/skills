@@ -28,8 +28,10 @@
 // - idle-busy：ワーカーが working なのに、task が無いか、そのタスクがそのワーカーの担当中でない
 // - unreadable：担当中のタスクのファイルが無いか、読めない
 // - pr-merged（--gh のとき）：delivery が committed で、prs の PR がすべて MERGED
-// - pr-closed（--gh のとき）：delivery が committed で、prs にマージされずに閉じられた PR がある
+// - pr-closed（--gh のとき）：delivery が committed で、prs にマージされずに閉じられた PR がある。detail で unmerged の操作を案内する
 // - gh-unavailable（--gh のとき）：gh を実行できないか、PR の状態を読めない。このときは PR のずれを出さない
+// - chain-unclosed：同じ chain（一連のタスク）に、status が done で delivery が merged のタスクがあり、終わっていないタスク
+//   （status が done でなく、closed でない）が無いのに、status が done で、closed でなく、goal が planned か implemented のタスクがある。タスクごとに出す
 // - unrecorded-report：チームの reports/ に、記録していない報告のファイルがある（mod が、リーダーのタブに届いた報告を書く）。
 //   報告のファイルごとに出す。task は対象がタスクIDのとき、worker は担当のワーカー（対象がワーカーIDならそのID）
 // - open-ask：team.json の asks[] に、答えを待っている事項（answer が空で、heldAs が無い）がある。事項ごとに出す
@@ -139,6 +141,18 @@ function main(argv) {
     }
   }
 
+  // 一連のタスク（chain）に、マージ済みのタスクがあり、終わっていないタスクが無いのに、閉じていないタスク。
+  // team_update.mjs の closeChain と同じ条件（ファイルを読むだけのスクリプトなので、書き込みのあるスクリプトは読み込まない）。
+  const chains = new Set(tasks.map((t) => t.chain).filter((c) => typeof c === "string" && c !== ""));
+  for (const chain of chains) {
+    const members = tasks.filter((t) => t.chain === chain);
+    const merged = members.filter((t) => t.status === "done" && t.delivery === "merged");
+    if (merged.length === 0 || members.some((t) => t.status !== "done" && t.closed !== true)) continue;
+    for (const t of members.filter((x) => x.status === "done" && x.closed !== true && (x.goal === "planned" || x.goal === "implemented"))) {
+      emit("chain-unclosed", t.id, t.worker || null, `同じ一連のタスク（${chain}）の${merged.map((x) => x.id).join("、")}がマージ済みなのに、閉じていない`);
+    }
+  }
+
   // 記録していない報告（reports/ に残っているファイル）。
   const taskOf = new Map(tasks.map((t) => [t.id, t]));
   for (const r of listReports(root, teamId)) {
@@ -174,7 +188,8 @@ function main(argv) {
       if (!available) break;
       const closed = prs.filter((n) => states.get(n) === "CLOSED");
       if (closed.length > 0) {
-        emit("pr-closed", t.id, t.worker ?? null, `マージされずに閉じられた PR がある（${closed.map((n) => `#${n}`).join("、")}）`);
+        const how = "利用者に、Doneにするか作り直すかを尋ね、team_update.mjs の unmerged <PRの番号>（Doneにするなら --close）で prs から外す";
+        emit("pr-closed", t.id, t.worker ?? null, `マージされずに閉じられた PR がある（${closed.map((n) => `#${n}`).join("、")}）。${how}`);
       } else if (prs.length > 0 && prs.every((n) => states.get(n) === "MERGED")) {
         emit("pr-merged", t.id, t.worker ?? null, `PR がすべてマージされた（${prs.map((n) => `#${n}`).join("、")}）`);
       }

@@ -20,7 +20,8 @@
 //   resend <ワーカーID> [--kind assign|answer] [<答え>]
 //   rename <ワーカーID> [--session <セッション名>] [--ref <参照>] [--session-id <ID>] [--copilot-session <ID>]
 //   leader <セッション名> [--ref <参照>] [--session-id <ID>]
-//   add <タスクID> --title <題名> --problem <問題> --approach <対応方針> [--depends T01,T02] [--goal planned|implemented|merged]
+//   add <タスクID> --title <題名> --problem <問題> --approach <対応方針> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>]
+//   chain <最初のタスクID> [<タスクID>...]
 //   assign <タスクID> <ワーカーID>
 //   done <タスクID> <一言>
 //   blocked <タスクID> <一言>
@@ -29,6 +30,7 @@
 //   commit <タスクID>...
 //   pr <PRの番号> <タスクID>...
 //   merged <タスクID>... | merged --pr <PRの番号>
+//   unmerged <PRの番号> [--close]
 //   close <タスクID> [--hold <理由>] [--asks keep|drop|hold] [--summary <保留の理由>]
 //   unassign <タスクID>
 //   idle <ワーカーID>
@@ -107,9 +109,10 @@ const OPTIONS = {
   rename: { values: ["session", "ref", "session-id", "copilot-session"] },
   leader: { values: ["ref", "session-id"] },
   gone: { flags: ["keep"] },
-  add: { values: ["title", "problem", "approach", "depends", "goal"] },
+  add: { values: ["title", "problem", "approach", "depends", "goal", "chain"] },
   check: { values: ["goal"] },
   merged: { values: ["pr"] },
+  unmerged: { flags: ["close"] },
   close: { values: ["hold", "asks", "summary"] },
   ask: { values: ["plan"] },
   hold: { values: ["summary", "title", "problem", "approach"] },
@@ -291,6 +294,32 @@ function releaseWorker(team, task) {
     if (w.status === "working") w.status = "idle";
   }
   if (w.lastRequest?.task === task.id) w.lastRequest.answered = true;
+}
+
+// 一連のタスク（Planから始まり、答えの反映、実装、Planの修正と続くタスク）の印 chain は、最初のタスクのID。
+// 指定したタスクに chain があればその値を、無ければそのタスクのIDを返し、そのタスクにも chain を書く（同じ chain の値で、最初のタスクも数えるため）。
+function chainRoot(team, id) {
+  const t = findTask(team, id);
+  if (typeof t.chain === "string" && t.chain !== "") return t.chain;
+  t.chain = id;
+  return id;
+}
+
+// 同じ chain にマージ済みのタスクがあれば、作業を終えたコミットの対象の無いタスク（goal が planned か implemented）に closed を付ける。
+// 終わっていないタスクが残っていれば、どれも閉じずに、その一覧を返す。マージ済みのタスクが無ければ null。
+function closeChain(team, chain, at) {
+  const members = tasksOf(team).filter((t) => t.chain === chain);
+  if (!members.some((t) => t.status === "done" && t.delivery === "merged")) return null;
+  const waiting = members.filter((t) => !isFinished(t)).map((t) => t.id);
+  if (waiting.length > 0) return { chain, closed: [], waiting };
+  const closed = members
+    .filter((t) => t.status === "done" && t.closed !== true && (t.goal === "planned" || t.goal === "implemented"))
+    .map((t) => {
+      t.closed = true;
+      if (typeof t.doneAt !== "string" || t.doneAt === "") t.doneAt = at;
+      return t.id;
+    });
+  return { chain, closed, waiting };
 }
 
 // ---- git ----
@@ -516,7 +545,8 @@ ops.leader = ({ root, teamId, pos, opts }) => {
 };
 
 ops.add = ({ root, teamId, pos, opts }) => {
-  need(pos.length === 1 && /^T\d+$/u.test(pos[0]), "add <タスクID> --title <題名> --problem <問題> --approach <対応方針> [--depends T01,T02] [--goal planned|implemented|merged]");
+  need(pos.length === 1 && /^T\d+$/u.test(pos[0]), "add <タスクID> --title <題名> --problem <問題> --approach <対応方針> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>]");
+  need(opts.chain === undefined || opts.chain !== "", "--chain が空");
   const id = pos[0];
   checkTitle(opts.title, "題名（--title）");
   need(opts.problem, "問題（--problem）が無い");
@@ -541,8 +571,15 @@ ops.add = ({ root, teamId, pos, opts }) => {
     rule(!team.tasks.some((t) => t.id === id), `タスク${id}は既にある`);
     const dependsOn = list(opts.depends);
     for (const d of dependsOn) rule(team.tasks.some((t) => t.id === d), `先に終わる必要があるタスク${d}が team.json に無い`);
-    team.tasks.push({ id, title: opts.title, status: "pending", worker: "", dependsOn, problem: opts.problem, approach: opts.approach, delivery: "planned", goal, prs: [], closed: false });
-    return { op: "add", task: id, goal, dependsOn };
+    const entry = { id, title: opts.title, status: "pending", worker: "", dependsOn, problem: opts.problem, approach: opts.approach, delivery: "planned", goal, prs: [], closed: false };
+    let chain;
+    if (opts.chain !== undefined) {
+      rule(team.tasks.some((t) => t.id === opts.chain), `一連のタスクの元のタスク${opts.chain}が team.json に無い`);
+      chain = chainRoot(team, opts.chain);
+      entry.chain = chain;
+    }
+    team.tasks.push(entry);
+    return { op: "add", task: id, goal, dependsOn, ...(chain !== undefined ? { chain } : {}) };
   });
 };
 
@@ -694,7 +731,64 @@ ops.merged = ({ root, teamId, pos, opts }) => {
     for (const id of ids) findTask(team, id);
     const at = isoNow();
     for (const id of ids) Object.assign(findTask(team, id), { delivery: "merged", doneAt: at });
-    return { op: "merged", tasks: ids, doneAt: at };
+    // マージしたタスクの一連のタスクを閉じる。
+    const chains = [...new Set(ids.map((id) => findTask(team, id).chain).filter((c) => typeof c === "string" && c !== ""))]
+      .map((c) => closeChain(team, c, at))
+      .filter((r) => r !== null);
+    return { op: "merged", tasks: ids, doneAt: at, ...(chains.length > 0 ? { chains } : {}) };
+  });
+};
+
+// マージされずに閉じられたPRを、タスクの prs から closedPrs に移す。--close なら、そのタスクを閉じてDoneに移す。
+ops.unmerged = ({ root, teamId, pos, opts }) => {
+  need(pos.length === 1 && /^\d+$/u.test(pos[0]) && Number(pos[0]) > 0, "unmerged <PRの番号> [--close]");
+  const n = Number(pos[0]);
+  return updateTeam(root, teamId, (team) => {
+    const targets = tasksOf(team).filter((t) => Array.isArray(t.prs) && t.prs.includes(n));
+    rule(targets.length > 0, `PR #${n} を prs に持つタスクが無い`);
+    if (opts.close) {
+      const asked = targets.filter((t) => t.closed !== true && asksOf(team).some((a) => isOpenAsk(a) && a.task === t.id));
+      rule(asked.length === 0, `タスク（${asked.map((t) => t.id).join("、")}）に、答えを待っている事項がある。--close を外して実行し、close <タスクID> --asks で閉じる`);
+    }
+    const at = isoNow();
+    const out = { op: "unmerged", pr: n, tasks: targets.map((t) => t.id), implemented: [], closed: [] };
+    for (const t of targets) {
+      t.prs = t.prs.filter((x) => x !== n);
+      t.closedPrs = [...(Array.isArray(t.closedPrs) ? t.closedPrs.filter((x) => x !== n) : []), n];
+      // PRが残っていなければ、作業は終わっているが、まだどこにも入っていない。
+      if (t.prs.length === 0 && (t.delivery === "committed" || t.delivery === "merged")) {
+        if (t.delivery === "merged" && t.closed !== true) delete t.doneAt;
+        t.delivery = "implemented";
+        out.implemented.push(t.id);
+      }
+      if (opts.close && t.closed !== true) {
+        t.closed = true;
+        t.doneAt = at;
+        // ペインの状況の行に収めるため、close --hold と同じく、対応方針と合わせて38文字に切り詰める。
+        t.note = cut(`PR #${n}を閉じた（未マージ）`, Math.max(NOTE_MAX - len(t.approach), 8));
+        releaseWorker(team, t);
+        out.closed.push(t.id);
+      }
+    }
+    return out;
+  });
+};
+
+// 一連のタスクを結び付ける。タスクIDを省くと、結び付けずに、閉じられるタスクを閉じ直すだけにする。
+ops.chain = ({ root, teamId, pos }) => {
+  need(pos.length >= 1, "chain <最初のタスクID> [<タスクID>...]");
+  const [first, ...ids] = pos;
+  return updateTeam(root, teamId, (team) => {
+    for (const id of ids) findTask(team, id);
+    const chain = chainRoot(team, first);
+    for (const id of ids) {
+      const t = findTask(team, id);
+      rule(t.chain === undefined || t.chain === "" || t.chain === chain, `タスク${id}は、別の一連のタスク（${t.chain}）に結び付いている`);
+    }
+    for (const id of ids) findTask(team, id).chain = chain;
+    const members = tasksOf(team).filter((t) => t.chain === chain).map((t) => t.id);
+    const r = closeChain(team, chain, isoNow());
+    return { op: "chain", chain, tasks: members, closed: r?.closed ?? [], waiting: r?.waiting ?? [] };
   });
 };
 

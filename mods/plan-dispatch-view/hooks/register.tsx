@@ -88,9 +88,16 @@ function prParts(t: Task): { head: string; shown: number[]; more: number } | nul
   return null
 }
 const moreLabel = (more: number) => (more > 0 ? ` ほか${more}件` : '')
+const partsLabel = (pr: { head: string; shown: number[]; more: number }) => `${pr.head}${pr.shown.map(n => `#${n}`).join(', ')}${moreLabel(pr.more)}`
 const deliveryLabel = (t: Task): string => {
   const pr = prParts(t)
-  return pr ? `${pr.head}${pr.shown.map(n => `#${n}`).join(', ')}${moreLabel(pr.more)}` : DELIVERY_LABEL[t.delivery ?? 'planned']
+  return pr ? partsLabel(pr) : DELIVERY_LABEL[t.delivery ?? 'planned']
+}
+// マージされずに閉じられたPRのまま、Doneに移したタスクの右端の語（「未マージ #61」）。当てはまらなければ null。
+// 別のPRでマージ済みになったタスクは、実装状況の語にする。
+function unmergedParts(t: Task): { head: string; shown: number[]; more: number } | null {
+  if (!t.closed || t.closedPrs.length === 0 || t.delivery === 'merged') return null
+  return { head: '未マージ ', shown: t.closedPrs.slice(0, PR_SHOWN), more: Math.max(0, t.closedPrs.length - PR_SHOWN) }
 }
 // Doneの節に移すタスク。作業が終わり（status が done）マージ済みのものと、closed が付いたもの。
 // closed は、リーダーが、結果をほかのタスクかToDoに引き継いだときと、利用者が完了か保留を指示したときに付ける。
@@ -123,9 +130,12 @@ function situationOf(t: Task): string | null {
   const last = t.delivery === t.goal && t.goal !== 'merged' ? '（結果の確認待ち）' : ''
   return `${deliveryLabel(t)}${last}`
 }
-// Doneの節の行の右端の語。保留は「保留」、作業を終えたタスクは実装状況、作業を終えずに完了とされたタスクは「完了」。
+// Doneの節の行の右端の語。保留は「保留」、PRをマージせずに閉じたタスクは「未マージ」とPRの番号、
+// 作業を終えたタスクは実装状況、作業を終えずに完了とされたタスクは「完了」。
 function closedLabel(t: Task): string {
   if (isOnHold(t)) return '保留'
+  const unmerged = unmergedParts(t)
+  if (unmerged !== null) return partsLabel(unmerged)
   if (t.status === 'done' && t.delivery !== null) return deliveryLabel(t)
   return '完了'
 }
@@ -415,6 +425,7 @@ function toTeam(data: Record<string, unknown>): Team {
       delivery,
       goal: GOALS.find(g => g === t.goal) ?? 'merged',
       prs: Array.isArray(t.prs) ? t.prs.filter((n): n is number => Number.isInteger(n) && n > 0) : [],
+      closedPrs: Array.isArray(t.closedPrs) ? t.closedPrs.filter((n): n is number => Number.isInteger(n) && n > 0) : [],
       closed: t.closed === true,
       // Doneの節に移した日時（ミリ秒）。無いか、日時として読めなければ null。
       doneAt: typeof t.doneAt === 'string' && !Number.isNaN(Date.parse(t.doneAt)) ? Date.parse(t.doneAt) : null,
@@ -1137,8 +1148,8 @@ export const register: Register = (on, options) => {
     // PRの番号をリンクにした、状況の語のMarkdown。前後の文字（prefix、rest）も同じMarkdownに入れる（Textと横に並べると、次の行に回り込むため）。
     // リンクは、GitHubのPRのページの本当のURLにし、pressableLinks に入れない。入れないリンクは、画面が自分で開く。
     // VS Code拡張の画面でないとき、GitHubのURLが分からないとき、PRの無いタスクは null（文字で描く）。
-    const prMarkdown = (t: Task, prefix: string, rest: string): string | null => {
-      const pr = prParts(t)
+    const prMarkdown = (t: Task, prefix: string, rest: string, parts = prParts(t)): string | null => {
+      const pr = parts
       if (!linkable || githubUrl === '' || pr === null) return null
       const links = pr.shown.map(n => `[\\#${n}](${githubUrl}/pull/${n})`).join(', ')
       return `${escapeMarkdown(`${prefix}${pr.head}`)}${links}${escapeMarkdown(`${moreLabel(pr.more)}${rest}`)}`
@@ -1291,9 +1302,10 @@ export const register: Register = (on, options) => {
                     suffix=""
                     done
                     right={(() => {
-                      // コミット済みのままDoneに移したタスク（closed）の、右端のPRの番号もリンクにする。
+                      // コミット済みのままDoneに移したタスク（closed）と、PRをマージせずに閉じたタスクの、右端のPRの番号もリンクにする。
                       const label = closedLabel(t)
-                      const pr = label === deliveryLabel(t) ? prMarkdown(t, '', '') : null
+                      const unmerged = unmergedParts(t)
+                      const pr = unmerged !== null && label === partsLabel(unmerged) ? prMarkdown(t, '', '', unmerged) : label === deliveryLabel(t) ? prMarkdown(t, '', '') : null
                       return pr !== null ? <Markdown key={`pr-done-${t.id}`} dimColor text={pr} /> : label
                     })()}
                   />
