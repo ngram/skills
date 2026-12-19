@@ -206,6 +206,116 @@ test("commit、pr、merged：実装状況を進め、merged で doneAt を書く
   clean(root);
 });
 
+test("unmerged：閉じたPRを prs から closedPrs に移し、prs が空なら implemented に戻す。--close でDoneに移す", () => {
+  const root = setup({
+    workers: [worker("WA01")],
+    tasks: [
+      task("T01", { status: "done", delivery: "committed", prs: [61] }),
+      task("T02", { status: "done", delivery: "committed", prs: [61, 62], worker: "WA01" }),
+      task("T03", { status: "done", delivery: "committed", prs: [63] }),
+      task("T04", { status: "done", delivery: "committed", prs: [64] }),
+    ],
+    asks: [{ id: "Q01", task: "T04", text: "どうする", askedAt: "2026-12-01T00:00:00.000Z", answer: "", answeredAt: "" }],
+  });
+  const a = up(root, "unmerged", "61");
+  assert.equal(a.status, 0, a.stderr);
+  assert.deepEqual(a.json, { op: "unmerged", pr: 61, tasks: ["T01", "T02"], implemented: ["T01"], closed: [] });
+  assert.deepEqual(T(root, "T01").prs, []);
+  assert.deepEqual(T(root, "T01").closedPrs, [61]);
+  assert.equal(T(root, "T01").delivery, "implemented");
+  assert.equal(T(root, "T01").closed, false, "--close が無ければ閉じない（作り直す）");
+  // ほかのPRが残っているタスクは、committed のまま。
+  assert.deepEqual(T(root, "T02").prs, [62]);
+  assert.equal(T(root, "T02").delivery, "committed");
+  // --close：closed と doneAt と note を書く。
+  const c = up(root, "unmerged", "63", "--close");
+  assert.equal(c.status, 0, c.stderr);
+  assert.deepEqual(c.json.closed, ["T03"]);
+  const t3 = T(root, "T03");
+  assert.equal(t3.closed, true);
+  assert.equal(t3.note, "PR #63を閉じた（未マージ）");
+  assert.ok(Date.parse(t3.doneAt) > 0);
+  assert.deepEqual(t3.closedPrs, [63]);
+  // その番号を持つタスクが無ければ、終了コード2。
+  const before = readFileSync(join(root, "plan", ".dispatch", TEAM_ID, "team.json"), "utf8");
+  const none = up(root, "unmerged", "61");
+  assert.equal(none.status, 2);
+  assert.match(none.stderr, /PR #61 を prs に持つタスクが無い/u);
+  // 答えを待っている事項のあるタスクは、--close で閉じない。
+  const asked = up(root, "unmerged", "64", "--close");
+  assert.equal(asked.status, 2);
+  assert.match(asked.stderr, /close <タスクID> --asks/u);
+  assert.equal(readFileSync(join(root, "plan", ".dispatch", TEAM_ID, "team.json"), "utf8"), before, "止めたときは何も書かない");
+  assert.equal(up(root, "unmerged", "x").status, 1);
+  clean(root);
+});
+
+test("add --chain と chain：一連のタスクを最初のタスクのIDで結び付け、別の一連のタスクのものは終了コード2", () => {
+  const root = setup({ tasks: [task("T01", { goal: "planned" }), task("T02"), task("T05"), task("T06", { chain: "T05" })] });
+  const a = up(root, "add", "T03", "--title", "実装", "--problem", "p", "--approach", "a", "--goal", "merged", "--chain", "T01");
+  assert.equal(a.status, 0, a.stderr);
+  assert.equal(a.json.chain, "T01");
+  assert.equal(T(root, "T03").chain, "T01");
+  assert.equal(T(root, "T01").chain, "T01", "最初のタスクにも自分のIDを書く");
+  // 続くタスクを元にしても、最初のタスクのIDになる。
+  assert.equal(up(root, "add", "T04", "--title", "修正", "--problem", "p", "--approach", "a", "--goal", "planned", "--chain", "T03").json.chain, "T01");
+  assert.equal(up(root, "add", "T09", "--title", "x", "--problem", "p", "--approach", "a", "--goal", "merged", "--chain", "T99").status, 2);
+  const c = up(root, "chain", "T01", "T02");
+  assert.equal(c.status, 0, c.stderr);
+  assert.deepEqual(c.json, { op: "chain", chain: "T01", tasks: ["T01", "T02", "T03", "T04"], closed: [], waiting: [] });
+  const other = up(root, "chain", "T01", "T06");
+  assert.equal(other.status, 2);
+  assert.match(other.stderr, /別の一連のタスク（T05）/u);
+  assert.equal(T(root, "T06").chain, "T05");
+  clean(root);
+});
+
+test("merged と chain：一連のタスクのマージで、作業を終えたPlanのタスクを閉じる。終わっていないタスクがあれば閉じない", () => {
+  const root = setup({
+    tasks: [
+      task("T01", { status: "done", goal: "planned", chain: "T01" }),
+      task("T02", { status: "done", goal: "planned", delivery: "planned", chain: "T01" }),
+      task("T03", { status: "done", delivery: "committed", prs: [61], chain: "T01" }),
+      task("T04", { status: "assigned", goal: "planned", worker: "WA01", chain: "T01" }),
+      task("T05", { status: "done", goal: "planned" }),
+    ],
+  });
+  const m = up(root, "merged", "--pr", "61");
+  assert.equal(m.status, 0, m.stderr);
+  assert.deepEqual(m.json.chains, [{ chain: "T01", closed: [], waiting: ["T04"] }]);
+  assert.equal(T(root, "T01").closed, false, "T04 が終わるまで閉じない");
+  // T04 が終わったら、突き合わせのスクリプトの chain-unclosed を見て、chain で閉じる。
+  const t = team(root);
+  t.tasks.find((x) => x.id === "T04").status = "done";
+  writeFileSync(join(root, "plan", ".dispatch", TEAM_ID, "team.json"), JSON.stringify(t));
+  const c = up(root, "chain", "T01");
+  assert.equal(c.status, 0, c.stderr);
+  assert.deepEqual(c.json.closed, ["T01", "T02", "T04"]);
+  for (const id of ["T01", "T02", "T04"]) {
+    assert.equal(T(root, id).closed, true);
+    assert.ok(Date.parse(T(root, id).doneAt) > 0);
+  }
+  assert.equal(T(root, "T03").closed, false, "マージ済みのタスクには closed を付けない");
+  assert.equal(T(root, "T05").closed, false, "一連のタスクでないタスクは閉じない");
+  clean(root);
+});
+
+test("merged：一連のタスクで終わっていないタスクが無ければ、マージと同時に閉じる。chain の無いタスクは chains を出さない", () => {
+  const root = setup({
+    tasks: [
+      task("T01", { status: "done", goal: "planned", chain: "T01" }),
+      task("T02", { status: "done", delivery: "committed", chain: "T01" }),
+      task("T03", { status: "done", delivery: "committed" }),
+    ],
+  });
+  const m = up(root, "merged", "T02");
+  assert.deepEqual(m.json.chains, [{ chain: "T01", closed: ["T01"], waiting: [] }]);
+  assert.equal(T(root, "T01").closed, true);
+  assert.equal(T(root, "T01").doneAt, m.json.doneAt);
+  assert.equal(up(root, "merged", "T03").json.chains, undefined);
+  clean(root);
+});
+
 test("ask と resolve：事項に番号を振り、--plan で Plan の「未確定事項・要確認」を1件ずつ取り込む", () => {
   const root = setup({ tasks: [task("T01")] });
   writeFileSync(

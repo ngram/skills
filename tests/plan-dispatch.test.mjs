@@ -547,6 +547,24 @@ test("突き合わせのスクリプトの使い方、実行する時機、ず�
   assert.match(read(SKILL_DIR, "README.md"), /`team\.json`とタスクのファイルの結果の節、PRの状態を突き合わせて直す/u);
 });
 
+test("閉じたPRは利用者に尋ねて unmerged で外し、一連のタスクは --chain で結び付けてマージで閉じる", () => {
+  const record = section(skill, "実装状況の記録");
+  const line = (n) => record.split("\n").find((l) => l.startsWith(`${n}. `));
+  // 閉じたPR：Doneにするか作り直すかを尋ね、ask で記録し、unmerged で prs から外す。
+  assert.match(line(5), /そのタスクをDoneにするか、作り直すかを尋ねる。尋ねたら`ask`で記録する/u);
+  assert.match(line(5), /`unmerged <PRの番号>`で、そのPRの番号を`prs`から`closedPrs`に移す/u);
+  assert.match(line(5), /Doneにするなら`--close`を付ける/u);
+  assert.doesNotMatch(line(5), /`prs`から外し、利用者に示す/u);
+  // 一連のタスク：add --chain で結び付け、merged が閉じ、残ったタスクは chain-unclosed から chain で閉じる。
+  assert.match(line(8), /`add --chain <最初のタスクID>`を付けて、`chain`で結び付ける/u);
+  assert.match(line(8), /同じ`chain`に終わっていないタスクがあれば、どれも閉じずに/u);
+  assert.match(line(8), /`chain-unclosed`で見つかるので、`chain <最初のタスクID>`で閉じる/u);
+  assert.match(section(skill, "進行中のチームへのタスクの追加"), /Planのタスクから続くタスク（Planへの答えの反映、実装、Planの修正など）なら、`--chain <最初のタスクID>`を付ける/u);
+  const values = section(skill, "チームのファイル");
+  assert.match(values, /^ {2}- `closedPrs`：/mu);
+  assert.match(values, /^ {2}- `chain`：/mu);
+});
+
 test("worker.md で、作業中に2つ目の assign を受けたら、今のタスクを報告してから取りかかる", () => {
   const run = section(worker, "割り当てられたタスクを実行する");
   assert.match(run, /作業中に2つ目の`assign`を受け取ったら、今のタスクを終えて報告（`done`か`blocked`）を送ってから、2つ目に取りかかる/u);

@@ -149,6 +149,31 @@ test("worker-gone は、Copilot のワーカーには出さない。担当のワ
   rmSync(root, { recursive: true, force: true });
 });
 
+test("chain-unclosed：一連のタスクにマージ済みのタスクがあり、終わっていないタスクが無いのに、閉じていないタスクごとに出す", () => {
+  const team = {
+    workers: [],
+    tasks: [
+      // T01 の一連のタスク：T03 がマージ済みで、T01 と T02 が閉じていない。T04 は保留で閉じた（終わったとみなす）。
+      { id: "T01", status: "done", worker: "WA01", delivery: "planned", goal: "planned", chain: "T01" },
+      { id: "T02", status: "done", worker: "WA02", delivery: "implemented", goal: "implemented", chain: "T01" },
+      { id: "T03", status: "done", worker: "WA01", delivery: "merged", goal: "merged", chain: "T01" },
+      { id: "T04", status: "pending", worker: "", goal: "planned", closed: true, chain: "T01" },
+      // T05 の一連のタスク：T07 が終わっていないので出さない。
+      { id: "T05", status: "done", delivery: "planned", goal: "planned", chain: "T05" },
+      { id: "T06", status: "done", delivery: "merged", goal: "merged", chain: "T05" },
+      { id: "T07", status: "pending", goal: "planned", chain: "T05" },
+      // T08 の一連のタスク：マージ済みのタスクが無いので出さない。閉じ済みのタスクも出さない。
+      { id: "T08", status: "done", delivery: "planned", goal: "planned", chain: "T08" },
+      { id: "T09", status: "done", delivery: "committed", goal: "merged", chain: "T08" },
+    ],
+  };
+  const root = setup(team);
+  const r = run(root);
+  assert.deepEqual(kinds(r.lines), ["chain-unclosed:T01:WA01", "chain-unclosed:T02:WA02"]);
+  assert.match(r.lines[0].detail, /同じ一連のタスク（T01）のT03がマージ済み/u);
+  rmSync(root, { recursive: true, force: true });
+});
+
 test("idle-busy：working なのに task が無いか、そのタスクが担当中でない", () => {
   const team = {
     workers: [
@@ -188,6 +213,7 @@ test("--gh：すべて MERGED なら pr-merged、CLOSED があれば pr-closed�
   let r = runGh(root, gh);
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(kinds(r.lines), ["pr-closed:T02:-", "pr-merged:T01:-"]);
+  assert.match(r.lines.find((l) => l.kind === "pr-closed").detail, /unmerged <PRの番号>（Doneにするなら --close）/u);
 
   writeFileSync(gh, "process.exit(1);\n");
   r = runGh(root, gh);

@@ -25,6 +25,8 @@ export type Task = {
   goal: Delivery
   // そのタスクの変更を含むPRの番号。
   prs: number[]
+  // マージされずに閉じられたPRの番号。リーダーが unmerged の操作で prs から移す。無ければ空。
+  closedPrs: number[]
   // Doneの節に移す印。リーダーが、結果を引き継いだときと、利用者が完了か保留を指示したときに付ける。
   closed: boolean
   // Doneの節に移した日時（ミリ秒）。無いか、日時として読めなければ null。Doneの節を新しい順に並べるために使う。

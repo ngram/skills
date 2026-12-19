@@ -1443,6 +1443,42 @@ test('VS Code拡張の画面では、マージ済みと実装済みに添えたP
   expect((await ui.find({ key: 'done-T11' }))?.text).toMatch(/マージ済み$/u)
   await ui.unmount()
 })
+// PRをマージせずに閉じたタスク（unmerged --close）。T12は閉じたPRだけのタスク、T13は閉じたPRのほかに別のPRでマージ済みのタスク、
+// T14は閉じたPRがあるがDoneに移していない（作り直す）タスク。
+const WITH_CLOSED_PRS = {
+  ...TRACKED,
+  tasks: [
+    ...TRACKED.tasks,
+    { id: 'T12', title: '閉じたPR', status: 'done', worker: null, dependsOn: [], delivery: 'implemented', prs: [], closedPrs: [61], closed: true, note: 'PR #61を閉じた（未マージ）' },
+    { id: 'T13', title: '作り直してマージ', status: 'done', worker: null, dependsOn: [], delivery: 'merged', prs: [62], closedPrs: [61] },
+    { id: 'T14', title: '作り直し中', status: 'done', worker: null, dependsOn: [], delivery: 'implemented', prs: [], closedPrs: [63] },
+  ],
+}
+
+test('PRをマージせずに閉じてDoneに移したタスクは、右端を「未マージ」と閉じたPRの番号にする', async ($, on) => {
+  engine(on, one(JSON.stringify(WITH_CLOSED_PRS)), { gitConfig: ORIGIN('git@github.com:owner/repo.git') })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const url = (n: number) => `https://github.com/owner/repo/pull/${n}`
+  expect((await ui.find({ key: 'pr-done-T12' }))?.props.text).toBe(`未マージ [\\#61](${url(61)})`)
+  // 別のPRでマージ済みになったタスクは、今までどおりマージ済みのPRを示す。
+  expect((await ui.find({ key: 'pr-done-T13' }))?.props.text).toBe(`マージ済み [\\#62](${url(62)})`)
+  // Doneに移していないタスクは、Taskの節に残り、状況の行は実装済みのまま。
+  expect(await ui.find({ key: 'done-T14' })).toBeFalsy()
+  expect((await ui.find({ key: 'delivery-T14' }))?.text).toBe('状況: 実装済み')
+  await ui.unmount()
+})
+
+test('ターミナルでは、未マージの表示もリンクにしない', async ($, on) => {
+  engine(on, one(JSON.stringify(WITH_CLOSED_PRS)))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'done-T12' }))?.text).toMatch(/未マージ #61$/u)
+  expect(await ui.find({ key: 'pr-done-T12' })).toBeFalsy()
+  await ui.unmount()
+})
 // エンジンがリポジトリを答えない（session.repo が null）worktree のセッション。セッションのプロジェクトのルートは WORKTREE。
 for (const [name, gitdir, commondir] of [
   ['絶対パスの gitdir', 'gitdir: /work/repo/.git/worktrees/fix', '../..'],
