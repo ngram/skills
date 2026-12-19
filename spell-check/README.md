@@ -23,7 +23,7 @@ claude plugin install spell-check@ngram-skills
 
 導入後は`/spell-check:spell-check`で呼び出せる。
 
-すべてのSkillを1つにまとめたプラグイン`ngram`（`ngram@ngram-skills`）で入れると、`/ngram:spell-check`で呼び出せる。Skillごとのプラグインと`ngram`は、どちらか一方だけを入れる（ルートのREADMEの「すべてのSkillをまとめて入れる」）。
+すべてのSkillを1つにまとめたプラグイン`ngram`（`ngram@ngram-skills`）で入れると、`/ngram:spell-check`で呼び出せる。Skillごとのプラグインと`ngram`は、どちらか一方だけを入れる（ルートのREADMEの「Claude Codeのプラグインで入れる」）。
 
 ### claude.ai（Cowork・クラウドセッション）
 

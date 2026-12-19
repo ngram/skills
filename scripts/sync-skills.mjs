@@ -315,7 +315,7 @@ function skillReadmeBlock(s) {
     "",
     `導入後は\`/${s.name}:${s.name}\`で呼び出せる。`,
     "",
-    `すべてのSkillを1つにまとめたプラグイン\`${BUNDLE.name}\`（\`${BUNDLE.name}@${MARKETPLACE.name}\`）で入れると、\`/${BUNDLE.name}:${s.name}\`で呼び出せる。Skillごとのプラグインと\`${BUNDLE.name}\`は、どちらか一方だけを入れる（ルートのREADMEの「すべてのSkillをまとめて入れる」）。`,
+    `すべてのSkillを1つにまとめたプラグイン\`${BUNDLE.name}\`（\`${BUNDLE.name}@${MARKETPLACE.name}\`）で入れると、\`/${BUNDLE.name}:${s.name}\`で呼び出せる。Skillごとのプラグインと\`${BUNDLE.name}\`は、どちらか一方だけを入れる（ルートのREADMEの「Claude Codeのプラグインで入れる」）。`,
     "",
     ...claudeAiSection(s),
     "### GitHub CLI（gh skill、gh 2.90以降）",

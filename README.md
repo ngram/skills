@@ -5,25 +5,34 @@
 
 ## インストール
 
-`<name>`をSkill名に置き換える。Skillごとのコマンドは、各ディレクトリのREADMEにある。
+### Claude Codeのプラグインで入れる
 
-| 経路 | コマンド |
-| --- | --- |
-| Claude Code・Claude Desktop（プラグイン） | `/plugin marketplace add ngram/skills`のあと`/plugin install <name>@ngram-skills` |
-| claude.ai（Cowork・クラウドセッション） | [リリース](https://github.com/ngram/skills/releases/latest)に添付した`<name>.skill`の、セッションのファイルのカードの「Save skill」か、claude.aiのCustomize > Skillsのアップロードでの導入 |
-| GitHub CLI（gh 2.90以降） | `gh skill install ngram/skills <name> --agent claude-code --scope user` |
-| [APM](https://github.com/microsoft/apm) | `apm install -g ngram/skills/<name>` |
-| [skills CLI](https://github.com/vercel-labs/skills) | `npx skills add ngram/skills --skill <name>` |
-| フォルダのコピー | `npx degit ngram/skills/<name> ~/.claude/skills/<name>` |
+Claude Code（CLI、Claude Desktop、VS Code拡張）では、Skillを1つずつ入れるか、すべてのSkillをまとめたプラグイン`ngram`で入れる。呼び出す名前が違うので、次の表で選ぶ。
 
-VS Code拡張のプロンプトでは`/plugin`を使えないので、ターミナルで`claude plugin marketplace add ngram/skills`と`claude plugin install <name>@ngram-skills`を実行する。ターミナルで入れたプラグインは、VS Code拡張でも読み込まれる。
+| 入れ方 | 呼び出す名前 | 向いている場面 |
+| --- | --- | --- |
+| Skillごとのプラグイン | `/<name>:<name>`（`/plan-dispatch:plan-dispatch`など） | 使うSkillだけを入れるとき |
+| すべてのSkillをまとめたプラグイン（`ngram`） | `/ngram:<name>`（`/ngram:plan-dispatch`など） | すべてのSkillを短い名前で呼び出すとき |
+| gh skill、APM、skills CLIでの`~/.claude/skills/`への導入（「ほかの入れ方」） | `/<name>` | プラグインの名前を付けずに呼び出すとき |
 
-Claude Codeのプラグインとして入れたSkillは、`/<name>:<name>`の形で呼び出す。
-`/<name>`で呼び出したいときは、gh skill、APM、skills CLIのどれかで`~/.claude/skills/`に入れる。
+Claude CodeのCLIとClaude Desktopでは、プロンプトに`/plugin`のコマンドを入力する。VS Code拡張のプロンプトでは`/plugin`を使えないので、ターミナルで`claude plugin`のコマンドを実行する。ターミナルで入れたプラグインは、VS Code拡張でも読み込まれる。
 
-### すべてのSkillをまとめて入れる（プラグイン）
+**Skillを1つずつ入れる**：`<name>`をSkill名に置き換える。Skillごとのコマンドは、各ディレクトリのREADMEにある。
+```text
+/plugin marketplace add ngram/skills
+/plugin install <name>@ngram-skills
+```
 
-すべてのSkillを1つにまとめたプラグイン`ngram`もある。入れると、各Skillを`/ngram:<name>`（`/ngram:plan-dispatch`など）の短い名前で呼び出せる。Skillを足すと、このプラグインにも入る。modは含まない。
+```bash
+claude plugin marketplace add ngram/skills
+claude plugin install <name>@ngram-skills
+```
+
+**すべてのSkillをまとめて入れる**：Skillを足すと、このプラグインにも入る。modは含まない。
+```text
+/plugin marketplace add ngram/skills
+/plugin install ngram@ngram-skills
+```
 
 ```bash
 claude plugin marketplace add ngram/skills
@@ -33,7 +42,17 @@ claude plugin install ngram@ngram-skills
 - Skillごとのプラグインと`ngram`は、どちらか一方だけを入れる。両方を入れると、同じSkillが2つの名前（`/plan-dispatch:plan-dispatch`と`/ngram:plan-dispatch`）で出るか、どちらか1つの名前にまとめられる（このリポジトリのパスから入れたときは、`/ngram:plan-dispatch`だけが出た）
 - Skillごとのプラグインから移るときは、`claude plugin uninstall <name>@ngram-skills`で外してから入れる
 
-claude.aiに入れたSkillは、Coworkとクラウドセッション、claude.aiにログインした手元のClaude Codeにも同期される。クラウドセッションは手元の`~/.claude/skills/`とプラグインを読まないので、クラウドセッションで使うときはこの経路で入れる。
+### ほかの入れ方
+
+| 経路 | コマンド（`<name>`はSkill名） |
+| --- | --- |
+| claude.ai（Cowork・クラウドセッション） | [リリース](https://github.com/ngram/skills/releases/latest)に添付した`<name>.skill`の、セッションのファイルのカードの「Save skill」か、claude.aiのCustomize > Skillsのアップロードでの導入 |
+| GitHub CLI（gh 2.90以降） | `gh skill install ngram/skills <name> --agent claude-code --scope user` |
+| [APM](https://github.com/microsoft/apm) | `apm install -g ngram/skills/<name>` |
+| [skills CLI](https://github.com/vercel-labs/skills) | `npx skills add ngram/skills --skill <name>` |
+| フォルダのコピー | `npx degit ngram/skills/<name> ~/.claude/skills/<name>` |
+
+claude.aiに入れたSkillは、Coworkとクラウドセッション、claude.aiにログインした手元のClaude Codeにも同期される。クラウドセッションは手元の`~/.claude/skills/`とプラグインを読まないので、クラウドセッションで使うときはclaude.aiに入れる。
 
 ### バージョンを指定したインストール
 
