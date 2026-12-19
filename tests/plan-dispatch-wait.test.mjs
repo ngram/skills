@@ -27,6 +27,16 @@ function start(...args) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// 条件がそろうまで、短い間隔で確かめて待つ。Windows では子プロセスの起動に1秒より長くかかることがあり、
+// 決まった時間だけ待つと、スクリプトが印を置く前に次の手順に進んでしまう。
+async function until(check, timeoutMs = 10000) {
+  const end = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > end) throw new Error(`${timeoutMs}ms 待っても条件がそろわなかった`);
+    await sleep(50);
+  }
+}
+
 test("既に届いているメッセージがあれば、待たずにそのパスを出力して0で終わる", () => {
   const dir = box();
   writeFileSync(join(dir, "20261129T010203000Z-assign-T01.md"), "plan-dispatch t assign T01\n");
@@ -97,7 +107,7 @@ test("--mark を付けると、待っている間だけ印 .waiting.json を置�
   const dir = box();
   const mark = join(dir, ".waiting.json");
   const { done } = start(dir, "20", "--mark");
-  await sleep(1000);
+  await until(() => existsSync(mark));
   const record = JSON.parse(readFileSync(mark, "utf8"));
   assert.equal(typeof record.pid, "number");
   assert.equal(record.limitSeconds, 20);
@@ -124,7 +134,8 @@ test("--mark の印は、上限で終わったときと、ディレクトリが�
 test("--mark の印は、ほかの待機が書き直していれば消さない。--mark が無ければ印を置かない", async () => {
   const dir = box();
   const { done } = start(dir, "3", "--mark");
-  await sleep(1000);
+  // スクリプトが自分の印を置いてから書き直す。先に書き直すと、あとから置かれた印に上書きされる。
+  await until(() => existsSync(join(dir, ".waiting.json")));
   const other = { pid: 999999, startedAt: new Date().toISOString(), heartbeatAt: new Date().toISOString(), limitSeconds: 900 };
   writeFileSync(join(dir, ".waiting.json"), JSON.stringify(other));
   assert.equal((await done).status, 2);
