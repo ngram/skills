@@ -9,9 +9,10 @@
 // 使い方: node team_update.mjs <ルート> <チームIDか-> <操作> <引数>... [--<名前> <値>]...
 //
 // - <ルート>：plan/.dispatch/ のあるディレクトリ（gitのメインの作業ツリーのルート）
-// - <チームIDか->：ToDo の操作（todo add、todo remove）は、チームに属さないので - を受け付ける
+// - <チームIDか->：ToDo の操作（todo add、todo remove）は、チームに属さないので - を受け付ける。create は、チームIDを自分で決めるので - だけを受け付ける
 //
 // 操作（詳しいことは plan-dispatch/SKILL.md と、plan/20261207_plan-dispatch-leader-ledger.md の「記録のスクリプトの操作」）：
+//   create --leader <名前> --ref <参照> --sessions <名前,名前,...> --invoked-as <呼ばれた名前（先頭の / は省ける）> [--plan <Planのファイル>] [--max-agents <数>] [--new]
 //   invite <ワーカーID> <セッション名> [--ref <参照>]
 //   join <ワーカーID> <セッション名> <セッションのID> [--ref <参照>] [--copilot-session <ID>]
 //   decline <ワーカーID>
@@ -49,8 +50,9 @@
 // 先に todo.json を書き、team.json の書き込みが失敗したら todo.json を元に戻す。
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   activeTasksOf,
   asksOf,
@@ -98,6 +100,7 @@ const list = (s) => (s === undefined || s === "" ? [] : String(s).split(/[,、]/
 
 // 操作ごとの、値を取るオプションと、値を取らないオプション。
 const OPTIONS = {
+  create: { values: ["leader", "ref", "sessions", "invoked-as", "plan", "max-agents"], flags: ["new"] },
   invite: { values: ["ref"] },
   join: { values: ["ref", "copilot-session"] },
   resend: { values: ["kind"] },
@@ -947,6 +950,167 @@ ops["todo remove"] = ({ root, pos, opts }) => {
   });
 };
 
+// ---- チームを作る ----
+
+const ASSETS = join(dirname(fileURLToPath(import.meta.url)), "..", "assets");
+// ほかの操作が受け付けるチームID（main の確認と同じ）。
+const TEAM_ID_RE = /^[\w.-]+$/u;
+const DEFAULT_MAX_AGENTS = 10;
+// Copilotのワーカーの受信箱と送信箱のディレクトリ名。チームIDには使わない。
+const RESERVED_TEAM_IDS = [COPILOT];
+
+const pad2 = (n) => String(n).padStart(2, "0");
+// 手元の日時の YYYYMMDDHHMM（今までのチームIDと同じく、手元の時刻で作る）。
+const localStamp = (d = new Date()) => `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}${pad2(d.getHours())}${pad2(d.getMinutes())}`;
+
+// チームの文字：0 → A、25 → Z、26 → AA…
+function letterOf(n) {
+  let s = "";
+  for (let i = n + 1; i > 0; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + ((i - 1) % 26)) + s;
+  return s;
+}
+
+// 1以上の整数か。
+const positiveInt = (v) => typeof v === "string" && /^\d+$/u.test(v.trim()) && Number(v) >= 1;
+
+// git status --porcelain の行から、plan/.dispatch/ の下の行を除く。gitのリポジトリでなければ空。
+function baselineOf(root, notices) {
+  const r = spawnSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8", shell: false });
+  if (r.error || r.status !== 0) {
+    if (!r.error && /not a git repository/iu.test(r.stderr ?? "")) return [];
+    notices.push("git status を実行できないので、baselineStatus を空にした");
+    return [];
+  }
+  return r.stdout
+    .split(/\r?\n/u)
+    .filter((l) => l.trim() !== "")
+    .filter((l) => !/(?:^.. |"| -> )plan\/\.dispatch\//u.test(l));
+}
+
+// plan/.dispatch/ の下のチームの team.json を読む。読めないものは notices に書いて飛ばす。
+function readTeams(root, notices) {
+  let names;
+  try {
+    names = readdirSync(dispatchDir(root), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+  } catch {
+    return [];
+  }
+  const teams = [];
+  for (const name of names.sort()) {
+    if (!existsSync(teamPath(root, name))) continue;
+    try {
+      teams.push(readTeam(root, name));
+    } catch {
+      notices.push(`${name}/team.json を読めないので、チームの文字と重なりの確認から外した`);
+    }
+  }
+  return teams;
+}
+
+ops.create = ({ root, pos, opts }) => {
+  need(pos.length === 0, "create --leader <名前> --ref <参照> --sessions <名前,名前,...> --invoked-as <呼ばれた名前> [--plan <Planのファイル>] [--max-agents <数>] [--new]");
+  for (const k of ["leader", "ref", "sessions", "invoked-as"]) need(typeof opts[k] === "string" && opts[k] !== "", `--${k} が無い`);
+  const notices = [];
+  // 1. ロックの外で決める値。
+  let base = localStamp();
+  let planRel = "";
+  if (opts.plan !== undefined) {
+    const abs = isAbsolute(opts.plan) ? opts.plan : resolve(root, opts.plan);
+    need(existsSync(abs), `Planのファイルが無い: ${abs}`);
+    planRel = toRelative(root, abs) ?? abs.replace(/\\/gu, "/");
+    base = basename(abs, extname(abs)).replace(/\s+/gu, "-");
+    rule(TEAM_ID_RE.test(base), `Planのファイル名（${basename(abs)}）から作ったチームID（${base}）に、英数字と _ . - のほかの文字がある。Planのファイル名を英数字に変えるよう、利用者に示す`);
+  }
+  let maxAgents = DEFAULT_MAX_AGENTS;
+  const candidates = [
+    ["--max-agents", opts["max-agents"]],
+    ["PLAN_DISPATCH_MAX_AGENTS", process.env.PLAN_DISPATCH_MAX_AGENTS],
+  ];
+  for (const [what, v] of candidates) {
+    if (v === undefined || v === "") continue;
+    if (positiveInt(v)) {
+      maxAgents = Number(v);
+      break;
+    }
+    notices.push(`${what} の値（${v}）は1以上の整数でないので無視した`);
+  }
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID ?? "";
+  if (sessionId === "") notices.push("CLAUDE_CODE_SESSION_ID が無いので、leaderSessionId を空にした（進捗のペインはこのチームを表示しない）。呼び出しの重なりも確かめていない");
+  const baselineStatus = baselineOf(root, notices);
+  const sessionsAtStart = opts.sessions.split(",").map((x) => x.trim()).filter(Boolean);
+  const template = JSON.parse(readFileSync(join(ASSETS, "team.json"), "utf8"));
+  const workerMd = join(ASSETS, "worker.md");
+  need(existsSync(workerMd), `worker.md の雛形が無い: ${workerMd}`);
+
+  // 2〜6. ロックの中で、重なりを確かめ、チームの文字とチームIDを決めて作る。
+  mkdirSync(dispatchDir(root), { recursive: true });
+  return withLock(join(dispatchDir(root), "create"), () => {
+    const active = readTeams(root, notices).filter((t) => t.status === "active");
+    if (sessionId !== "") {
+      const asWorker = active.find((t) => workersOf(t).some((w) => w.sessionId === sessionId));
+      rule(asWorker === undefined, `このセッションは、進行中のチーム${asWorker?.teamId}にワーカーとして参加している。参加中のチームが終わってからにする`);
+      const asLeader = active.find((t) => t.leaderSessionId === sessionId);
+      rule(
+        asLeader === undefined || opts.new === true,
+        `このセッションは、進行中のチーム${asLeader?.teamId}のリーダー。続きから進めるか、今のチームにタスクを足す。利用者が別のチームを明示的に頼んだときだけ --new を付ける`,
+      );
+    }
+    const used = new Set(active.map((t) => t.teamLetter).filter((x) => typeof x === "string" && x !== ""));
+    let li = 0;
+    while (used.has(letterOf(li))) li++;
+    const teamLetter = letterOf(li);
+    let teamId = base;
+    let dir;
+    for (let n = RESERVED_TEAM_IDS.includes(base) ? 2 : 1; ; n++) {
+      teamId = n === 1 ? base : `${base}-${n}`;
+      dir = teamDir(root, teamId);
+      if (existsSync(dir)) continue;
+      try {
+        mkdirSync(dir);
+        break;
+      } catch (err) {
+        if (err?.code === "EEXIST") continue;
+        throw err;
+      }
+    }
+    try {
+      mkdirSync(join(dir, "tasks"));
+      copyFileSync(workerMd, join(dir, "worker.md"));
+      const team = Object.assign(template, {
+        version: 1,
+        teamId,
+        teamLetter,
+        status: "active",
+        plan: planRel,
+        leader: opts.leader,
+        leaderRef: opts.ref,
+        leaderSessionId: sessionId,
+        // 先頭の / は補う。Git Bash は / で始まる引数をパスとみなして書き換える（/plan-dispatch が C:/Program Files/Git/plan-dispatch になる）ため、/ を除いて渡せるようにする。
+        invokedAs: opts["invoked-as"].startsWith("/") ? opts["invoked-as"] : `/${opts["invoked-as"]}`,
+        maxAgents,
+        sessionsAtStart,
+        baselineStatus,
+        workers: [],
+        tasks: [],
+        asks: [],
+      });
+      writeTeam(root, teamId, team);
+    } catch (err) {
+      rmSync(dir, { recursive: true, force: true });
+      throw err;
+    }
+    return {
+      op: "create",
+      teamId,
+      dir: resolve(dir).replace(/\\/gu, "/"),
+      teamLetter,
+      maxAgents,
+      leaderSessionId: sessionId,
+      ...(notices.length > 0 ? { notice: notices.join("。") } : {}),
+    };
+  });
+};
+
 // ---- 入口 ----
 
 function main(argv) {
@@ -961,8 +1125,8 @@ function main(argv) {
     console.error(`操作 ${op} は無い。${USAGE}`);
     return 1;
   }
-  if (root === "" || (teamId === "-" && !op.startsWith("todo ")) || teamId === "" || (teamId !== "-" && !/^[\w.-]+$/u.test(teamId))) {
-    console.error(teamId === "-" ? `${op} にはチームIDが要る（- はToDoの操作だけ）` : USAGE);
+  if (root === "" || (teamId === "-" && !op.startsWith("todo ") && op !== "create") || (op === "create" && teamId !== "-") || teamId === "" || (teamId !== "-" && !/^[\w.-]+$/u.test(teamId))) {
+    console.error(op === "create" && teamId !== "-" ? "create のチームIDの位置には - を書く（チームIDはスクリプトが決める）" : teamId === "-" ? `${op} にはチームIDが要る（- はToDoの操作と create だけ）` : USAGE);
     return 1;
   }
   try {

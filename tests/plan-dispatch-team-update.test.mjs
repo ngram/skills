@@ -434,6 +434,149 @@ test("gone --keep：Copilotのワーカーだけ、担当中のタスクを戻�
   clean(root);
 });
 
+// ---- create ----
+
+// create を、環境変数を決めて動かす（テストを動かすセッションの CLAUDE_CODE_SESSION_ID と PLAN_DISPATCH_MAX_AGENTS を持ち込まない）。
+const createArgs = ["create", "--leader", "me", "--ref", "r1", "--sessions", "me,other", "--invoked-as", "plan-dispatch:plan-dispatch"];
+function create(root, extra = [], env = {}) {
+  const base = { ...process.env };
+  delete base.CLAUDE_CODE_SESSION_ID;
+  delete base.PLAN_DISPATCH_MAX_AGENTS;
+  const r = spawnSync(process.execPath, [SCRIPT, root, "-", ...createArgs, ...extra], { encoding: "utf8", env: { ...base, ...env } });
+  return { ...r, json: r.status === 0 ? JSON.parse(r.stdout.split("\n")[0]) : null };
+}
+const emptyRoot = (plans = []) => {
+  const root = mkdtempSync(join(tmpdir(), "plan-dispatch-team-create-"));
+  mkdirSync(join(root, "plan"));
+  for (const p of plans) writeFileSync(join(root, "plan", p), "# Plan\n");
+  return root;
+};
+const teamAt = (root, id) => JSON.parse(readFileSync(join(root, "plan", ".dispatch", id, "team.json"), "utf8"));
+const TEMPLATE_KEYS = Object.keys(JSON.parse(readFileSync(join(dirname(SCRIPT), "..", "assets", "team.json"), "utf8")));
+
+test("create：Planから、雛形のキーの順で team.json を作り、worker.md と tasks/ を置く", () => {
+  const root = emptyRoot(["20261219_foo bar.md"]);
+  const r = create(root, ["--plan", "plan/20261219_foo bar.md"], { CLAUDE_CODE_SESSION_ID: "sid1" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.json.teamId, "20261219_foo-bar");
+  assert.equal(r.json.dir, join(root, "plan", ".dispatch", "20261219_foo-bar").replace(/\\/gu, "/"));
+  const t = teamAt(root, "20261219_foo-bar");
+  assert.deepEqual(Object.keys(t), TEMPLATE_KEYS);
+  assert.deepEqual(
+    { teamLetter: t.teamLetter, status: t.status, plan: t.plan, leader: t.leader, leaderRef: t.leaderRef, leaderSessionId: t.leaderSessionId, invokedAs: t.invokedAs, maxAgents: t.maxAgents, sessionsAtStart: t.sessionsAtStart, workers: t.workers, tasks: t.tasks, asks: t.asks },
+    { teamLetter: "A", status: "active", plan: "plan/20261219_foo bar.md", leader: "me", leaderRef: "r1", leaderSessionId: "sid1", invokedAs: "/plan-dispatch:plan-dispatch", maxAgents: 10, sessionsAtStart: ["me", "other"], workers: [], tasks: [], asks: [] },
+  );
+  assert.ok(existsSync(join(r.json.dir, "worker.md")));
+  assert.ok(existsSync(join(r.json.dir, "tasks")));
+  // 作ったチームに、ほかの操作がそのまま使える。
+  assert.equal(run(root, r.json.teamId, "invite", "WA01", "w1").status, 0);
+  clean(root);
+});
+
+test("create：Planが無ければ日時のチームIDにし、既にあるIDと copilot には -2 以降を付ける", () => {
+  const root = emptyRoot(["copilot.md"]);
+  const a = create(root);
+  assert.equal(a.status, 0, a.stderr);
+  assert.match(a.json.teamId, /^\d{12}(?:-\d+)?$/u);
+  assert.equal(teamAt(root, a.json.teamId).plan, "");
+  assert.match(a.json.notice, /CLAUDE_CODE_SESSION_ID/u);
+  const c1 = create(root, ["--plan", "plan/copilot.md"]);
+  const c2 = create(root, ["--plan", "plan/copilot.md"]);
+  assert.deepEqual([c1.json.teamId, c2.json.teamId], ["copilot-2", "copilot-3"]);
+  // 進行中のチームの文字を飛ばす。
+  assert.deepEqual([a.json.teamLetter, c1.json.teamLetter, c2.json.teamLetter], ["A", "B", "C"]);
+  clean(root);
+});
+
+test("create：完了したチームの文字は使い直し、進行中のチームの文字は飛ばす", () => {
+  const root = emptyRoot(["p.md"]);
+  for (const [id, status, teamLetter] of [["old", "done", "A"], ["live", "active", "B"]]) {
+    mkdirSync(join(root, "plan", ".dispatch", id), { recursive: true });
+    writeFileSync(join(root, "plan", ".dispatch", id, "team.json"), JSON.stringify({ teamId: id, status, teamLetter, workers: [] }));
+  }
+  assert.equal(create(root, ["--plan", "plan/p.md"]).json.teamLetter, "A");
+  assert.equal(create(root, ["--plan", "plan/p.md"]).json.teamLetter, "C");
+  clean(root);
+});
+
+test("create：baselineStatus から plan/.dispatch/ の行を除く", (t) => {
+  if (spawnSync("git", ["--version"]).status !== 0) return t.skip("git が無い");
+  const root = emptyRoot(["p.md"]);
+  spawnSync("git", ["init", "-q"], { cwd: root });
+  writeFileSync(join(root, "a.txt"), "a");
+  mkdirSync(join(root, "plan", ".dispatch", "x"), { recursive: true });
+  writeFileSync(join(root, "plan", ".dispatch", "x", "f.txt"), "x");
+  writeFileSync(join(root, ".gitignore"), "");
+  spawnSync("git", ["add", "plan/p.md"], { cwd: root });
+  const r = create(root, ["--plan", "plan/p.md"]);
+  assert.equal(r.status, 0, r.stderr);
+  const lines = teamAt(root, "p").baselineStatus;
+  assert.ok(lines.includes("?? a.txt"), lines.join("|"));
+  assert.ok(lines.includes("A  plan/p.md"), lines.join("|"));
+  assert.ok(!lines.some((l) => l.includes("plan/.dispatch/")), lines.join("|"));
+  clean(root);
+});
+
+test("create：maxAgents を引数、環境変数、既定の順に決め、無視した値を notice に出す", () => {
+  const root = emptyRoot(["p.md"]);
+  assert.equal(create(root, ["--plan", "plan/p.md", "--max-agents", "3"], { PLAN_DISPATCH_MAX_AGENTS: "5" }).json.maxAgents, 3);
+  assert.equal(create(root, ["--plan", "plan/p.md"], { PLAN_DISPATCH_MAX_AGENTS: "5" }).json.maxAgents, 5);
+  const r = create(root, ["--plan", "plan/p.md", "--max-agents", "0"], { PLAN_DISPATCH_MAX_AGENTS: "x" });
+  assert.equal(r.json.maxAgents, 10);
+  assert.match(r.json.notice, /--max-agents の値（0）.*PLAN_DISPATCH_MAX_AGENTS の値（x）/u);
+  clean(root);
+});
+
+test("create：ワーカーとして参加中か、自分がリーダーの進行中のチームがあれば終了コード2。--new で作れる", () => {
+  const root = emptyRoot(["p.md"]);
+  mkdirSync(join(root, "plan", ".dispatch", "w"), { recursive: true });
+  writeFileSync(join(root, "plan", ".dispatch", "w", "team.json"), JSON.stringify({ teamId: "w", status: "active", teamLetter: "A", leaderSessionId: "x", workers: [{ id: "WA01", sessionId: "sidW" }] }));
+  const asWorker = create(root, ["--plan", "plan/p.md", "--new"], { CLAUDE_CODE_SESSION_ID: "sidW" });
+  assert.equal(asWorker.status, 2);
+  assert.match(asWorker.stderr, /ワーカーとして参加している/u);
+  assert.ok(create(root, ["--plan", "plan/p.md"], { CLAUDE_CODE_SESSION_ID: "sidL" }).json);
+  const again = create(root, ["--plan", "plan/p.md"], { CLAUDE_CODE_SESSION_ID: "sidL" });
+  assert.equal(again.status, 2);
+  assert.match(again.stderr, /--new/u);
+  assert.equal(create(root, ["--plan", "plan/p.md", "--new"], { CLAUDE_CODE_SESSION_ID: "sidL" }).json.teamId, "p-2");
+  clean(root);
+});
+
+test("create：日本語のPlanのファイル名と、--sessions の区切りと、引数の誤り", () => {
+  const root = emptyRoot(["計画.md", "p.md"]);
+  const r = create(root, ["--plan", "plan/計画.md"]);
+  assert.equal(r.status, 2);
+  assert.ok(!existsSync(join(root, "plan", ".dispatch")) || readdirSync(join(root, "plan", ".dispatch")).filter((n) => !n.endsWith(".lock")).length === 0);
+  // 区切りは , だけで、、を含む名前は1つの名前にする。
+  const s = spawnSync(process.execPath, [SCRIPT, root, "-", "create", "--leader", "me", "--ref", "r", "--sessions", "me,ほか、名前", "--invoked-as", "/plan-dispatch", "--plan", "plan/p.md"], { encoding: "utf8", env: { ...process.env, CLAUDE_CODE_SESSION_ID: "" } });
+  assert.equal(s.status, 0, s.stderr);
+  assert.deepEqual(teamAt(root, "p").sessionsAtStart, ["me", "ほか、名前"]);
+  assert.equal(teamAt(root, "p").invokedAs, "/plan-dispatch");
+  assert.equal(create(root, ["--plan", "plan/none.md"]).status, 1);
+  assert.equal(run(root, "202612190000", ...createArgs).status, 1);
+  const noLeader = spawnSync(process.execPath, [SCRIPT, root, "-", "create", "--ref", "r", "--sessions", "me", "--invoked-as", "x"], { encoding: "utf8" });
+  assert.equal(noLeader.status, 1);
+  clean(root);
+});
+
+test("create：同時に実行しても、チームIDとチームの文字が重ならない", async () => {
+  const root = emptyRoot(["p.md"]);
+  const one = () =>
+    new Promise((ok) => {
+      const env = { ...process.env };
+      delete env.CLAUDE_CODE_SESSION_ID;
+      const c = spawn(process.execPath, [SCRIPT, root, "-", ...createArgs, "--plan", "plan/p.md"], { env });
+      let out = "";
+      c.stdout.on("data", (d) => (out += d));
+      c.on("close", (code) => ok({ code, json: code === 0 ? JSON.parse(out.split("\n")[0]) : null }));
+    });
+  const rs = await Promise.all([one(), one(), one()]);
+  assert.deepEqual(rs.map((r) => r.code), [0, 0, 0]);
+  assert.equal(new Set(rs.map((r) => r.json.teamId)).size, 3);
+  assert.equal(new Set(rs.map((r) => r.json.teamLetter)).size, 3);
+  clean(root);
+});
+
 test("引数の誤りと、読めないファイルは終了コード1", () => {
   const root = setup({ tasks: [task("T01")] });
   assert.equal(up(root, "nope").status, 1);
