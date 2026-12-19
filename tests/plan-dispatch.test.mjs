@@ -71,7 +71,8 @@ test("リーダーはタスクを自分で実行せず、プロジェクトの�
 
 test("セッションの数の上限を、引数、環境変数、既定の10の順に決める", () => {
   const steps = section(skill, "リーダーの手順");
-  const m = steps.match(/上限は、引数`--max-agents`、環境変数`PLAN_DISPATCH_MAX_AGENTS`[^、]*、既定の10の順に決める/u);
+  // 上限は create が決める（リーダーの手順の4と、team_update.mjs の create）。
+  const m = steps.match(/`create`は、引数`--max-agents`、環境変数`PLAN_DISPATCH_MAX_AGENTS`、既定の10の順に、1以上の整数である最初の値を上限にする/u);
   assert.ok(m, "上限の決め方が、引数、環境変数、既定の10の順で書かれていない");
 });
 
@@ -562,7 +563,7 @@ test("記録のスクリプトの使い方と、すべての操作を SKILL.md �
   const rows = [...record.matchAll(/^\| `([a-z ]+)` \|/gmu)].map((m) => m[1]);
   assert.deepEqual([...rows].sort(), [...new Set(ops)].sort(), "SKILL.md の操作の表と、スクリプトの操作が違う");
   // 終了コード2（rule）で止まる操作を、すべて止める決まりの一覧に持つ。done と blocked は report() の中で止める。
-  const rulesList = record.slice(record.indexOf("スクリプトが決まりを守る操作は"), record.indexOf("次のときだけは"));
+  const rulesList = record.slice(record.indexOf("スクリプトが決まりを守る操作は"), record.indexOf("`team.json`を手で書く場面は無い"));
   const bodies = source.split(/^ops(?:\.([a-z]+)|\["([a-z ]+)"\]) = /mu);
   const ruled = ["done", "blocked"];
   // 指定したIDが無いだけの決まり（「どの操作も」の行）は除く。
@@ -574,22 +575,22 @@ test("記録のスクリプトの使い方と、すべての操作を SKILL.md �
   assert.ok(ruled.length >= 14, `rule で止まる操作を読み取れない: ${ruled.join(", ")}`);
   for (const op of ruled) assert.match(rulesList, new RegExp(`^- .*\`${op}(?: --[a-z]+)?\``, "mu"), `止める決まりの一覧に ${op} が無い`);
   assert.match(rulesList, /終了コード1で止まる/u);
-  // 手で書く場面を限り、それ以外はスクリプトで書く。
-  assert.match(record, /次のときだけは、操作が無いので、リーダーが`team\.json`を手で書く/u);
-  // 手で書くのはチームを作るときだけ。名前の書き換え、decline、ずれの直し、送り直し、Copilotの記録は操作で書く。
-  const handList = record.slice(record.indexOf("次のときだけは")).split("\n").filter((l) => l.startsWith("- "));
-  assert.equal(handList.length, 1, handList.join("\n"));
-  assert.match(handList[0], /チームを作るとき/u);
-  const handWrites = skill.split("\n").filter((l) => /手で(?:書|外|`gone`)/u.test(l) && !/雛形から手で書き|手で書く場面|手で書いて済ませない|手で書くと|手では書かず|リーダーが`team\.json`を手で書く/u.test(l));
+  // team.json を手で書く場面は無い。チームを作るときも create で書く。
+  assert.match(record, /`team\.json`を手で書く場面は無い。チームを作るときも、`create`で書く/u);
+  const handWrites = skill.split("\n").filter((l) => /手で(?:書|外|`gone`)/u.test(l) && !/手で書いて済ませない|手で書くと|手では書かず|手で書く場面は無い/u.test(l));
   assert.deepEqual(handWrites, []);
-  assert.match(section(skill, "守る決まり"), /手で書く場面（「記録のスクリプト」）を除いて、記録のスクリプトで書く/u);
+  assert.match(section(skill, "守る決まり"), /リーダーも、記録のスクリプトだけで書く/u);
   assert.doesNotMatch(section(skill, "チームのファイル"), /いつもファイル全体を書き直す/u);
 });
 
 test("リーダーの手順の記録を、記録のスクリプトの操作で行い、出力のメッセージを送る", () => {
   const steps = section(skill, "リーダーの手順");
   const line = (n) => steps.split("\n").find((l) => l.startsWith(`${n}. `));
-  assert.match(line(5), /`tasks\[\]`と`workers\[\]`は空にする.*`add`で`tasks\[\]`に足す/u);
+  assert.match(steps, /1\. `create --leader <自分の名前> --ref <自分の参照> --sessions <2で取ったセッション名を,で区切ったもの> --invoked-as <呼ばれた名前>`を実行する/u);
+  assert.match(steps, /`tasks\[\]`と`workers\[\]`は空になる/u);
+  assert.match(steps, /書き終えたら、タスクごとに`add`で`tasks\[\]`に足す/u);
+  assert.match(line(6), /欠番/u);
+  assert.match(line(4), /5の`create`のあとに行う/u);
   assert.match(steps, /1\. `assign <タスクID> <ワーカーID>`を実行する/u);
   assert.match(steps, /2\. 出力の2行目と3行目を`assign`のメッセージとして/u);
   assert.match(steps, /`done <タスクID> <一言>`で記録し、続けて`check <タスクID>`で`delivery`と`goal`を書き直す/u);
