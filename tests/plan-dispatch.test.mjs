@@ -420,7 +420,7 @@ test("Copilot のセッションが切れたとき、状態のスクリプトで
   assert.match(copilot, /wait_message\.mjs <待つディレクトリ> <上限の秒数> \[--mark\]/u);
   assert.match(copilot, /上限900秒（15分）で、`--mark`を付けて待つ/u);
   assert.match(copilot, /copilot_status\.mjs <ルート> <チームID> <ワーカーID> \[--session <copilotSession>\]/u);
-  assert.match(copilot, /`join`を処理したときは、状態のスクリプトを`--session`無しで実行し、見つかった`copilotSession`をワーカーに書く/u);
+  assert.match(copilot, /`join`を処理するときは、先に状態のスクリプトを`--session`無しで実行し、見つかった`copilotSession`を`join`の`--copilot-session`に付けて記録する/u);
   const lost = section(skill, "Copilotのセッションが切れたとき");
   // 確かめる時機。
   for (const when of [/リーダーの手順の10〜13の冒頭/u, /`\/plan-dispatch`で続きから進めるとき/u, /「状況を確かめて」と頼まれたとき/u, /`assign`か`answer`を受信箱に書く前/u]) {
@@ -429,7 +429,7 @@ test("Copilot のセッションが切れたとき、状態のスクリプトで
   assert.match(lost, /`wait`が`stopped`で、Copilotの`lastRequest\.answered`が`false`なら、送信箱の待機を始め直す/u);
   // 3つの場面と、unknown の扱い。
   assert.match(lost, /\| 動いている \| `session`が`running` \|/u);
-  assert.match(lost, /\| 開き直せる \| `session`が`shutdown` \| ワーカーの`status`を手で`gone`にし/u);
+  assert.match(lost, /\| 開き直せる \| `session`が`shutdown` \| `gone <ワーカーID> --keep`でワーカーの`status`を`gone`にし/u);
   assert.match(lost, /\| 開き直せない \| `session`が`missing`か/u);
   assert.match(lost, /`unknown`のとき：/u);
   assert.match(lost, /進捗のペインは、`gone`のCopilotのワーカーに「要再接続」と表示する/u);
@@ -511,14 +511,14 @@ test("担当中のタスクへの報告は lastRequest に対応しなくても�
   const copilot = section(skill, "Copilotのワーカー");
   assert.match(copilot, /Copilotの担当中のタスクへの`done`か`blocked`は、`lastRequest`に対応しなくても処理する/u);
   assert.doesNotMatch(copilot, /Copilotの`lastRequest`に対応しない報告/u);
-  assert.match(section(skill, "Copilotのセッションが切れたとき"), /ワーカーの`lastRequest`を書き直したメッセージの種類（`task`はそのタスク、`answered`は`false`、`sentAt`は書き直す日時）にし、`status`を`working`にする/u);
+  assert.match(section(skill, "Copilotのセッションが切れたとき"), /`resend <ワーカーID> --kind <2で移したメッセージの種類>`.*ワーカーの`lastRequest`を書き直すメッセージの種類（`task`はそのタスク、`answered`は`false`、`sentAt`は書き直す日時）にし、`status`を`working`にする/u);
 });
 
 test("参加し直しと、作業中のタスクの保留では、ワーカーの記録を担当中のタスクに合わせる", () => {
   const join = section(skill, "参加の受け付け");
   assert.match(join, /担当中のタスク（「割り当てと報告の決まり」）があるワーカーの参加し直し/u);
   assert.match(join, /`idle`にせず、`answered`も`true`にしない/u);
-  assert.match(join, /`assign`を送り直す/u);
+  assert.match(join, /`resend <ワーカーID>`で依頼を送り直す/u);
   assert.match(section(skill, "実装状況の記録"), /`closed`を`true`にしたとき、担当のワーカーの`task`が同じタスクなら、ワーカーの`task`を空にし、`status`を`idle`にし、`lastRequest\.answered`を`true`にする/u);
 });
 
@@ -576,6 +576,12 @@ test("記録のスクリプトの使い方と、すべての操作を SKILL.md �
   assert.match(rulesList, /終了コード1で止まる/u);
   // 手で書く場面を限り、それ以外はスクリプトで書く。
   assert.match(record, /次のときだけは、操作が無いので、リーダーが`team\.json`を手で書く/u);
+  // 手で書くのはチームを作るときだけ。名前の書き換え、decline、ずれの直し、送り直し、Copilotの記録は操作で書く。
+  const handList = record.slice(record.indexOf("次のときだけは")).split("\n").filter((l) => l.startsWith("- "));
+  assert.equal(handList.length, 1, handList.join("\n"));
+  assert.match(handList[0], /チームを作るとき/u);
+  const handWrites = skill.split("\n").filter((l) => /手で(?:書|外|`gone`)/u.test(l) && !/雛形から手で書き|手で書く場面|手で書いて済ませない|手で書くと|手では書かず|リーダーが`team\.json`を手で書く/u.test(l));
+  assert.deepEqual(handWrites, []);
   assert.match(section(skill, "守る決まり"), /手で書く場面（「記録のスクリプト」）を除いて、記録のスクリプトで書く/u);
   assert.doesNotMatch(section(skill, "チームのファイル"), /いつもファイル全体を書き直す/u);
 });

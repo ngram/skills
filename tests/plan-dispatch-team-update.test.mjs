@@ -341,6 +341,99 @@ test("gone と discard：ワーカーがいなくなったら担当中のタス�
   clean(root);
 });
 
+test("decline：ワーカーを外し、報告のファイルを移す。担当中のタスクがあれば終了コード2", () => {
+  const root = setup({ workers: [worker("WA01", { status: "invited" }), worker("WA02", { status: "working", task: "T01" })], tasks: [task("T01", { status: "assigned", worker: "WA02" })] });
+  const reports = join(root, "plan", ".dispatch", TEAM_ID, "reports");
+  mkdirSync(reports);
+  writeFileSync(join(reports, "20261207T010000000Z-WA01-decline.json"), "{}");
+  const r = up(root, "decline", "WA01");
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.json.report, "20261207T010000000Z-WA01-decline.json");
+  assert.deepEqual(team(root).workers.map((w) => w.id), ["WA02"]);
+  const busy = up(root, "decline", "WA02");
+  assert.equal(busy.status, 2);
+  assert.match(busy.stderr, /gone/u);
+  assert.equal(up(root, "decline", "WA09").status, 2);
+  clean(root);
+});
+
+test("reinvite と resend：Copilotを招待し直してもタスクは assigned のまま、参加し直したら依頼を送り直す", () => {
+  const copilot = worker("WA03", { session: "copilot", ref: "", sessionId: "", status: "working", task: "T01", copilotSession: "old", lastRequest: { kind: "answer", task: "T01", answered: false, sentAt: "2026-12-01T00:00:00.000Z" } });
+  const root = setup({ workers: [copilot, worker("WA01")], tasks: [task("T01", { status: "assigned", worker: "WA03" })] });
+  assert.equal(up(root, "reinvite", "WA01").status, 2);
+  assert.equal(up(root, "reinvite", "WA03").status, 0);
+  assert.deepEqual(W(root, "WA03"), { ...copilot, status: "invited", task: "T01", copilotSession: "", lastRequest: { kind: "invite", task: "", answered: false } });
+  assert.equal(T(root, "T01").status, "assigned");
+  // 参加の前は送り直せない。
+  assert.match(up(root, "resend", "WA03").stderr, /まだ参加していない/u);
+  // --copilot-session は Copilot だけ。
+  assert.equal(up(root, "join", "WA01", "WA01", "s", "--copilot-session", "x").status, 2);
+  assert.equal(up(root, "join", "WA03", "copilot", "", "--copilot-session", "new").status, 0);
+  assert.equal(W(root, "WA03").copilotSession, "new");
+  assert.equal(W(root, "WA03").status, "working");
+  // 最後の依頼が invite なので、--kind が要る。
+  assert.match(up(root, "resend", "WA03").stderr, /--kind/u);
+  const r = up(root, "resend", "WA03", "--kind", "answer", "答えの本文");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.message, [`plan-dispatch ${TEAM_ID} answer T01`, "答えの本文"]);
+  assert.deepEqual(W(root, "WA03").lastRequest, { kind: "answer", task: "T01", answered: false, sentAt: r.json.sentAt });
+  clean(root);
+});
+
+test("resend：Claude Codeのワーカーは最後の assign をそのまま送り直す。担当中でなければ終了コード2", () => {
+  const w = worker("WA01", { status: "working", task: "T01", lastRequest: { kind: "assign", task: "T01", answered: false, sentAt: "2026-12-01T00:00:00.000Z" } });
+  const root = setup({ workers: [w, worker("WA02")], tasks: [task("T01", { status: "assigned", worker: "WA01" }), task("T02", { status: "blocked", worker: "WA02" })] });
+  const r = up(root, "resend", "WA01");
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.message[0], `plan-dispatch ${TEAM_ID} assign T01`);
+  assert.notEqual(W(root, "WA01").lastRequest.sentAt, "2026-12-01T00:00:00.000Z");
+  assert.match(up(root, "resend", "WA02", "--kind", "assign").stderr, /answer を使う/u);
+  clean(root);
+});
+
+test("rename と leader：名前、参照、セッションのIDを書き換える。使われている名前は終了コード2", () => {
+  const root = setup({ leader: "old", leaderRef: "r0", leaderSessionId: "s0", workers: [worker("WA01"), worker("WA02")] });
+  assert.equal(up(root, "rename", "WA01", "--session", "new-name", "--ref", "r1").status, 0);
+  assert.equal(W(root, "WA01").session, "new-name");
+  assert.equal(W(root, "WA01").ref, "r1");
+  assert.equal(up(root, "rename", "WA02", "--session", "new-name").status, 2);
+  assert.equal(up(root, "rename", "WA01", "--copilot-session", "x").status, 2);
+  assert.equal(up(root, "rename", "WA01").status, 1);
+  assert.equal(up(root, "leader", "me", "--ref", "r9", "--session-id", "s9").status, 0);
+  const t = team(root);
+  assert.deepEqual([t.leader, t.leaderRef, t.leaderSessionId], ["me", "r9", "s9"]);
+  clean(root);
+});
+
+test("unassign と idle：タスクを pending に、ワーカーを idle に戻す。今作業しているタスクと、担当中のあるワーカーは終了コード2", () => {
+  const root = setup({
+    workers: [worker("WA01", { status: "working", task: "T01", lastRequest: { kind: "assign", task: "T02", answered: false } }), worker("WA02", { status: "working", task: "" })],
+    tasks: [task("T01", { status: "assigned", worker: "WA01" }), task("T02", { status: "assigned", worker: "WA01" })],
+  });
+  assert.match(up(root, "unassign", "T01").stderr, /今作業している/u);
+  assert.equal(up(root, "unassign", "T02").status, 0);
+  assert.equal(T(root, "T02").status, "pending");
+  assert.equal(W(root, "WA01").status, "working");
+  assert.equal(W(root, "WA01").lastRequest.answered, true);
+  assert.equal(up(root, "unassign", "T01").status, 0);
+  assert.deepEqual([W(root, "WA01").status, W(root, "WA01").task], ["idle", ""]);
+  assert.equal(up(root, "unassign", "T01").status, 2);
+  assert.equal(up(root, "idle", "WA02").status, 0);
+  assert.equal(W(root, "WA02").status, "idle");
+  assert.equal(up(root, "idle", "WA02").status, 2);
+  clean(root);
+});
+
+test("gone --keep：Copilotのワーカーだけ、担当中のタスクを戻さずに gone にする", () => {
+  const root = setup({ workers: [worker("WA01", { status: "working", task: "T01" }), worker("WA03", { session: "copilot", status: "working", task: "T02" })], tasks: [task("T01", { status: "assigned", worker: "WA01" }), task("T02", { status: "assigned", worker: "WA03" })] });
+  assert.equal(up(root, "gone", "WA01", "--keep").status, 2);
+  const r = up(root, "gone", "WA03", "--keep");
+  assert.deepEqual(r.json.kept, ["T02"]);
+  assert.equal(T(root, "T02").status, "assigned");
+  assert.deepEqual([W(root, "WA03").status, W(root, "WA03").task], ["gone", "T02"]);
+  clean(root);
+});
+
 test("引数の誤りと、読めないファイルは終了コード1", () => {
   const root = setup({ tasks: [task("T01")] });
   assert.equal(up(root, "nope").status, 1);
