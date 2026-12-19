@@ -38,12 +38,14 @@ zipに入っていたこのgistのクローン（`.git`）は収録していな�
 
 | 経路 | 利用者の操作 | リポジトリ側に要るもの |
 |---|---|---|
-| Claude Code・Claude Desktop（プラグイン） | `/plugin marketplace add ngram/skills`のあと`/plugin install <name>@ngram-skills` | `.claude-plugin/marketplace.json` |
+| Claude Code（プラグイン） | `/plugin marketplace add ngram/skills`のあと`/plugin install <name>@ngram-skills` | `.claude-plugin/marketplace.json` |
 | claude.ai（Cowork・クラウドセッション） | リリースに添付した`<name>.skill`を、セッションのファイルのカードの「Save skill」か、claude.aiのCustomize > Skillsのアップロードで入れる | リリースへの`.skill`の添付（`release.yml`、`release-assets.yml`） |
 | GitHub CLI（gh 2.90以降） | `gh skill install ngram/skills <name> --agent claude-code --scope user` | `<name>/SKILL.md`。検索には`agent-skills`トピック、版の固定にはGitHub Release |
 | APM（Microsoft Agent Package Manager） | `apm install -g ngram/skills/<name>` | `<name>/SKILL.md` |
 | skills CLI（`npx skills`） | `npx skills add ngram/skills --skill <name>` | `<name>/SKILL.md` |
 | フォルダのコピー（degit） | `npx degit ngram/skills/<name> ~/.claude/skills/<name>` | `<name>/SKILL.md` |
+
+`/plugin`のコマンドを使えるのは、Claude CodeのCLI（ターミナルの`claude`）である。Claude DesktopとVS Code拡張では、ターミナルで`claude plugin marketplace add ngram/skills`と`claude plugin install <name>@ngram-skills`を実行する。
 
 「apx」は、APM（`apm`）か`npx skills`のことと解釈した。どちらにも対応している。
 
@@ -157,7 +159,7 @@ ZIPは添付しない。理由は次のとおり。
 - `${CLAUDE_SKILL_DIR}`の初出への一文の追加：「このSKILL.mdのあるディレクトリを指す。Claude Code以外で展開されないときは、そのディレクトリのパスに置き換える」
 - `japanese-tech-writing`での点検を「入っていれば」に変更。入っていなくても、元の手順で「特に」として挙げていた2点は見る
 - `check_message.mjs`の正規表現に生の文字で入っていたBOM（U+FEFF）の、エスケープ（`/^\uFEFF/`）への書き換え。動作は同じで、APMの「hidden characters」の警告が消えた
-- プルリクエストのタイトルと本文の手順と書式（「5. プルリクエストのタイトルと本文を作る」と「書式」の「プルリクエスト」の節）の追加。コミットメッセージと同じ箇条書きで書く
+- プルリクエストのタイトルと本文の手順と書式（手順5の「プルリクエストのタイトルと本文を作る」と「書式」の「プルリクエスト」の節）の追加。コミットメッセージと同じ箇条書きで書く
 - `check_message.mjs`への、1行目と箇条書きの体言止めの検査と、本文の段落と表の検査の追加。語の終わりの形（「〜する」「〜が無い」など）で判断する目安で、このリポジトリの過去のコミットメッセージでは、指摘はすべて体言止めでない行に当たった
 - 箇条書きの終え方の、変更や作業は体言止め、事実や状態は常体の用言止めへの変更。すべての項目に体言止めを求めると、「〜で使えない状態」のように、述語の後ろに「状態」を足した項目が増えたため。`check_message.mjs`は、体言止めを1行目だけに求め、箇条書きでは、述語の後ろに足した「状態」と、です・ます調を指摘する。`readme-writing`のREADMEの箇条書きも同じ規則にし、`readme_stats.mjs`も同じ形を指摘する（表のセルは体言止めのまま）
 - 「問題」の節の、問題（何が起きていて、何が困るか）と、一段下げた原因（「〜が原因」）への分け方の追加。起きていることだけを並べると、何が困るのかと、どれが原因なのかが読み取れなかったため。`check_message.mjs`は、「問題」の節の一段下げた項目が「〜が原因」で終わっているかを見る
@@ -180,7 +182,7 @@ ZIPは添付しない。理由は次のとおり。
 ### plan-review
 
 - frontmatterへの`compatibility`の追加（Claude Code向けで、引数の置換と`disable-model-invocation`を使い、bashと、codex CLIかclaude CLIが要る）
-- 説明文の「ユーザーが /plan-review と明示的に指示したときだけ使う」は残した。`disable-model-invocation`を解さないホストでも、自動で呼ばれにくくなる
+- 説明文の「ユーザーが/plan-reviewと明示的に指示したときだけ使う」は残した。`disable-model-invocation`を解さないホストでも、自動で呼ばれにくくなる
 - レビューする側を、Codex（`codex exec -s read-only`）とClaude（`claude -p --tools "Read,Grep,Glob" --restricted --strict-mcp-config --no-session-persistence`）から選べるようにした。選ぶ順は、引数`--reviewer`、環境変数`PLAN_REVIEW_REVIEWER`、既定の`auto`（`codex`にログイン済みならCodex、そうでなければClaude）。Codexの無いクラウドセッションでも使うためで、Claudeも、Planを書いたセッションとは文脈を共有しない別のプロセスでレビューする
   - Claudeには、読むツール（Read、Grep、Glob）だけを渡す。Codexの`-s read-only`と同じく、Planの記述をリポジトリと照らし合わせられる。ツールを1つも渡さない（`--tools ""`）と、モデルがツールを呼ぼうとしたときに終了コード1で失敗することがあった
   - `--tools`が絞るのは組み込みのツールだけなので、`--restricted`（利用者とプロジェクトの設定ファイルを読まず、ファイルのツールを作業ディレクトリの中に限る）と`--strict-mcp-config`（MCPサーバーを読み込まない）も付ける。Claude Code 2.1.302で、リポジトリの中のファイルは読めて、外のファイルは拒否されることを確かめた
