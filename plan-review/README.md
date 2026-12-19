@@ -7,14 +7,14 @@
 
 ## インストール
 
-### Claude Code・Claude Desktop（プラグイン）
+### Claude Code（プラグイン）
 
 ```text
 /plugin marketplace add ngram/skills
 /plugin install plan-review@ngram-skills
 ```
 
-VS Code拡張のプロンプトでは`/plugin`を使えないので、ターミナルで次を実行する。ターミナルで入れたプラグインは、VS Code拡張でも読み込まれる。
+`/plugin`のコマンドを使えるのは、Claude CodeのCLI（ターミナルの`claude`）である。Claude DesktopとVS Code拡張では、ターミナルで次を実行する。Claude Desktopで`/plugin`を入力すると、設定の「Plugins」の画面が開く。ターミナルで入れたプラグインは、VS Code拡張でも読み込まれる。
 
 ```bash
 claude plugin marketplace add ngram/skills
