@@ -23,6 +23,8 @@ claude plugin install repo-privacy-audit@ngram-skills
 
 導入後は`/repo-privacy-audit:repo-privacy-audit`で呼び出せる。
 
+すべてのSkillを1つにまとめたプラグイン`ngram`（`ngram@ngram-skills`）で入れると、`/ngram:repo-privacy-audit`で呼び出せる。Skillごとのプラグインと`ngram`は、どちらか一方だけを入れる（ルートのREADMEの「すべてのSkillをまとめて入れる」）。
+
 ### claude.ai（Cowork・クラウドセッション）
 
 [最新のリリース](https://github.com/ngram/skills/releases/latest)に添付した`repo-privacy-audit.skill`を、claude.aiに入れる。最新版は次のURLで取得できる。

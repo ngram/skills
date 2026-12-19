@@ -120,11 +120,34 @@ test("mods/ の下の mod を、マーケットプレイスと README の mod �
   assert.deepEqual(catalog.plugins.map((p) => [p.name, p.source]), [
     ["sample", "./sample"],
     ["sample-mod", "./mods/sample-mod"],
+    ["ngram", "./"],
   ]);
+  // まとめたプラグインには、Skill だけを入れ、mod は入れない。
+  assert.deepEqual(catalog.plugins[2].skills, ["./sample"]);
   assert.equal(catalog.plugins[1].description, "進捗を表示するペイン");
   const readme = readFileSync(join(dir, "README.md"), "utf8");
   assert.match(readme, /^\| \[sample-mod\]\(mods\/sample-mod\/\) \| 進捗を表示するペイン \| \[MIT\]\(LICENSE\) \|$/mu);
   assert.equal(sync(dir, "--check").status, 0, "生成したあとの --check が通る");
+});
+
+test("すべての Skill をまとめたプラグインを、ルートを source にして生成し、Skill の README に呼び出し名を書く", () => {
+  const dir = fixture("計画の作成。");
+  mkdirSync(join(dir, "other"));
+  writeFileSync(join(dir, "other", "SKILL.md"), "---\nname: other\ndescription: 確認の手順。\nlicense: MIT\n---\n\n# other\n");
+  assert.equal(sync(dir).status, 0);
+  const bundle = JSON.parse(readFileSync(join(dir, ".claude-plugin", "marketplace.json"), "utf8")).plugins.find((p) => p.name === "ngram");
+  assert.equal(bundle.source, "./");
+  assert.deepEqual(bundle.skills, ["./other", "./sample"], "Skill を足すと、まとめたプラグインにも入る");
+  assert.match(readFileSync(join(dir, "sample", "README.md"), "utf8"), /`\/ngram:sample`で呼び出せる/u);
+});
+
+test("Skill の name が、まとめたプラグインの名前と同じなら失敗する", () => {
+  const dir = fixture("計画の作成。");
+  mkdirSync(join(dir, "ngram"));
+  writeFileSync(join(dir, "ngram", "SKILL.md"), "---\nname: ngram\ndescription: 確認の手順。\nlicense: MIT\n---\n\n# ngram\n");
+  const r = sync(dir);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /ngram: name「ngram」が、すべての Skill をまとめたプラグインの名前と同じ/u);
 });
 
 test("mod の plugin.json の name、description、license を検査する", () => {

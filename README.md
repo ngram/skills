@@ -21,6 +21,18 @@ VS Code拡張のプロンプトでは`/plugin`を使えないので、ターミ�
 Claude Codeのプラグインとして入れたSkillは、`/<name>:<name>`の形で呼び出す。
 `/<name>`で呼び出したいときは、gh skill、APM、skills CLIのどれかで`~/.claude/skills/`に入れる。
 
+### すべてのSkillをまとめて入れる（プラグイン）
+
+すべてのSkillを1つにまとめたプラグイン`ngram`もある。入れると、各Skillを`/ngram:<name>`（`/ngram:plan-dispatch`など）の短い名前で呼び出せる。Skillを足すと、このプラグインにも入る。modは含まない。
+
+```bash
+claude plugin marketplace add ngram/skills
+claude plugin install ngram@ngram-skills
+```
+
+- Skillごとのプラグインと`ngram`は、どちらか一方だけを入れる。両方を入れると、同じSkillが2つの名前（`/plan-dispatch:plan-dispatch`と`/ngram:plan-dispatch`）で出るか、どちらか1つの名前にまとめられる（このリポジトリのパスから入れたときは、`/ngram:plan-dispatch`だけが出た）
+- Skillごとのプラグインから移るときは、`claude plugin uninstall <name>@ngram-skills`で外してから入れる
+
 claude.aiに入れたSkillは、Coworkとクラウドセッション、claude.aiにログインした手元のClaude Codeにも同期される。クラウドセッションは手元の`~/.claude/skills/`とプラグインを読まないので、クラウドセッションで使うときはこの経路で入れる。
 
 ### バージョンを指定したインストール
