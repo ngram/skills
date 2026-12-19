@@ -23,6 +23,8 @@ claude plugin install japanese-tech-writing@ngram-skills
 
 導入後は`/japanese-tech-writing:japanese-tech-writing`で呼び出せる。
 
+すべてのSkillを1つにまとめたプラグイン`ngram`（`ngram@ngram-skills`）で入れると、`/ngram:japanese-tech-writing`で呼び出せる。Skillごとのプラグインと`ngram`は、どちらか一方だけを入れる（ルートのREADMEの「すべてのSkillをまとめて入れる」）。
+
 ### claude.ai（Cowork・クラウドセッション）
 
 [最新のリリース](https://github.com/ngram/skills/releases/latest)に添付した`japanese-tech-writing.skill`を、claude.aiに入れる。最新版は次のURLで取得できる。

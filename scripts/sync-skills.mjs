@@ -26,6 +26,14 @@ const MARKETPLACE = {
   description: "日本語の技術文書とGitの作業手順のSkill",
   owner: { name: "ngram" },
 };
+// すべての Skill を1つにまとめたプラグイン。Skill ごとのプラグインでは呼び出し名が /plan-dispatch:plan-dispatch のように
+// 同じ名前が重なるので、短い名前のプラグインにまとめて /ngram:plan-dispatch で呼べるようにする。
+// source をリポジトリのルートにし、skills に各 Skill のディレクトリを並べる（ディレクトリを動かしたりコピーしたりしない）。
+// ルートを指すエントリで skills を並べると、並べたディレクトリだけが読み込まれる。mod は含めない。
+const BUNDLE = {
+  name: "ngram",
+  description: "ngram/skillsのすべてのSkillを1つにまとめたプラグイン",
+};
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SKILL_BEGIN = "<!-- skills:readme:begin（scripts/sync-skills.mjs が生成する。このブロックは手で編集しない） -->";
@@ -307,6 +315,8 @@ function skillReadmeBlock(s) {
     "",
     `導入後は\`/${s.name}:${s.name}\`で呼び出せる。`,
     "",
+    `すべてのSkillを1つにまとめたプラグイン\`${BUNDLE.name}\`（\`${BUNDLE.name}@${MARKETPLACE.name}\`）で入れると、\`/${BUNDLE.name}:${s.name}\`で呼び出せる。Skillごとのプラグインと\`${BUNDLE.name}\`は、どちらか一方だけを入れる（ルートのREADMEの「すべてのSkillをまとめて入れる」）。`,
+    "",
     ...claudeAiSection(s),
     "### GitHub CLI（gh skill、gh 2.90以降）",
     "",
@@ -392,6 +402,11 @@ function marketplaceJson(skills, mods) {
         source: `./${m.rel}`,
         description: firstSentence(m.description),
       })),
+      {
+        ...BUNDLE,
+        source: "./",
+        skills: skills.map((s) => `./${s.dir}`),
+      },
     ],
   };
   return `${JSON.stringify(catalog, null, 2)}\n`;
@@ -433,6 +448,10 @@ function main(argv) {
   const check = argv.includes("--check");
   const skills = findSkills().map(inspectSkill);
   const mods = findMods().map(inspectMod);
+  // まとめたプラグインの名前は、マーケットプレイスの中で Skill と mod の名前と重ねられない（Duplicate plugin name）。
+  for (const x of [...skills, ...mods]) {
+    if (x.name === BUNDLE.name) x.problems.push(`name「${x.name}」が、すべての Skill をまとめたプラグインの名前と同じ`);
+  }
   const outputs = new Map();
   const read = (p) => (existsSync(p) ? readFileSync(p, "utf8") : null);
 
