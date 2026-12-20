@@ -127,6 +127,7 @@ Copilotは、受信箱を待つために、待機のスクリプト（`wait_mess
 ```
 
 - コマンドの照合は、VS Codeのドキュメントでも、確実なものではないとされている。足すのは、待機のスクリプトの行だけにする
+- リーダーは、`--copilot`で始めるときと「状況を確かめて」のときに、Skillと進捗のペイン（mod）に更新があるかを、GitHubの公開の情報で確かめる（24時間に1回まで。利用者の情報は送らない）。止めるときは、環境変数`PLAN_DISPATCH_REMOTE_CHECK`を`0`にする
 - 進捗のペイン（mod）では、Copilotのワーカーは`Copilot`の名前で、リーダーのタブだけに表示される。Copilotのタブへのジャンプはできない
 
 ### Copilotのセッションが切れたとき
@@ -152,7 +153,7 @@ Copilotの`agentStop`のフック（プレビューの機能）を設定する�
 
 設定は、次の順に行う。
 
-1. `--copilot`でチームを作ったあと、リーダーが置いた`plan/.dispatch/copilot/stop_hook.mjs`を、`%USERPROFILE%\.copilot\hooks\plan-dispatch-stop-hook.mjs`にコピーする。フックはリポジトリをまたいで動き、Skillの置き場所は入れ方で変わるので、ユーザーの設定のディレクトリに置いたコピーを使う。Skillを更新したら、コピーし直す
+1. `--copilot`でチームを作ったあと、リーダーが置いた`plan/.dispatch/copilot/stop_hook.mjs`を、`%USERPROFILE%\.copilot\hooks\plan-dispatch-stop-hook.mjs`にコピーする。フックはリポジトリをまたいで動き、Skillの置き場所は入れ方で変わるので、ユーザーの設定のディレクトリに置いたコピーを使う。Skillを更新したら、コピーし直す。コピーが古くなっていれば、リーダーが「状況を確かめて」のときなどに気付き、コピーし直すコマンドを示す
 2. 同じディレクトリに`plan-dispatch.json`を置き、次の内容を書く。パスは、1でコピーしたファイルの絶対パスにする
    ```json
    {
