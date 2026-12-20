@@ -1,4 +1,4 @@
-// git-commit/scripts/check_message.mjs の一部をコピーしたスクリプトが、元と同じかの確認。node --test tests/*.test.mjs で実行する。
+// ほかのスクリプトの一部（主に git-commit/scripts/check_message.mjs）をコピーしたスクリプトが、元と同じかの確認。node --test tests/*.test.mjs で実行する。
 // Skill のディレクトリは別々に配布されるので、ほかの Skill のスクリプトを import できない。そのため、使う側にコピーを置いている。
 
 import { test } from "node:test";
@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ORIGINAL = "git-commit/scripts/check_message.mjs";
 
-// コピーの一覧。names は元のトップレベルの定義の名前、to はコピー先のファイル。
+// コピーの一覧。from は元のファイル（省くと check_message.mjs）、names は元のトップレベルの定義の名前、to はコピー先のファイル。
 const COPIES = [
   { names: ["WIDE_RANGES", "isFull"], to: ["readme-writing/scripts/readme_stats.mjs", "japanese-tech-writing/scripts/fix_spacing.mjs"] },
   { names: ["width"], to: ["readme-writing/scripts/readme_stats.mjs"] },
@@ -19,6 +19,7 @@ const COPIES = [
     to: ["readme-writing/scripts/readme_stats.mjs", "scripts/sync-skills.mjs"],
   },
   { names: ["POLITE_END", "PADDING_END"], to: ["readme-writing/scripts/readme_stats.mjs"] },
+  { from: "scripts/check-skill-updates.mjs", names: ["unzip", "readTree", "normalize"], to: ["plan-dispatch/scripts/copilot_setup.mjs"] },
 ];
 
 const read = (file) => readFileSync(join(ROOT, file), "utf8").replace(/\r\n?/gu, "\n");
@@ -38,29 +39,33 @@ function scripts() {
   return dirs.flatMap((d) => readdirSync(join(ROOT, d)).filter((f) => f.endsWith(".mjs")).map((f) => `${d}/${f}`));
 }
 
-test("コピー先の定義は、元の check_message.mjs と同じ", () => {
-  const original = read(ORIGINAL);
-  for (const { names, to } of COPIES) {
+test("コピー先の定義は、元のスクリプトと同じ", () => {
+  for (const { from = ORIGINAL, names, to } of COPIES) {
+    const original = read(from);
     for (const name of names) {
       const want = definition(original, name);
-      assert.ok(want, `${ORIGINAL} に ${name} が無い`);
+      assert.ok(want, `${from} に ${name} が無い`);
       for (const file of to) {
-        assert.equal(definition(read(file), name), want, `${file} の ${name} が ${ORIGINAL} と違う`);
+        assert.equal(definition(read(file), name), want, `${file} の ${name} が ${from} と違う`);
       }
     }
   }
 });
 
 test("元と同じ定義を持つスクリプトは、すべてコピーの一覧にある", () => {
-  const original = read(ORIGINAL);
-  const names = [...original.matchAll(/^(?:const|function) ([\w$]+)/gmu)].map((m) => m[1]);
   const listed = new Set(COPIES.flatMap(({ names: n, to }) => n.flatMap((name) => to.map((file) => `${file} ${name}`))));
-  for (const file of scripts().filter((f) => f !== ORIGINAL)) {
-    const text = read(file);
-    for (const name of names) {
-      const def = definition(text, name);
-      if (def !== null && def === definition(original, name)) {
-        assert.ok(listed.has(`${file} ${name}`), `${file} の ${name} は ${ORIGINAL} のコピーなので、COPIES に足す`);
+  for (const from of new Set(COPIES.map((c) => c.from ?? ORIGINAL))) {
+    const original = read(from);
+    // 1行の const（リポジトリの名前やルートのパス）は、コピーでなくても同じになるので、check_message.mjs のほかでは関数だけを見る。
+    const pattern = from === ORIGINAL ? /^(?:const|function) ([\w$]+)/gmu : /^function ([\w$]+)/gmu;
+    const names = [...original.matchAll(pattern)].map((m) => m[1]);
+    for (const file of scripts().filter((f) => f !== from)) {
+      const text = read(file);
+      for (const name of names) {
+        const def = definition(text, name);
+        if (def !== null && def === definition(original, name)) {
+          assert.ok(listed.has(`${file} ${name}`), `${file} の ${name} は ${from} のコピーなので、COPIES に足す`);
+        }
       }
     }
   }

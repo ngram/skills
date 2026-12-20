@@ -445,6 +445,33 @@ test("Copilot のセッションが切れたとき、状態のスクリプトで
   assert.match(readme, /「要再接続」/u);
 });
 
+test("Copilotのセットアップを、依頼を記録する前などに点検し、作業していない間だけ入れ替え、利用者の設定は書き換えない", () => {
+  const setup = section(skill, "セットアップの点検");
+  // スクリプトの使い方が、SKILL.md と同じ。
+  const usage = read(SKILL_DIR, "scripts", "copilot_setup.mjs").match(/copilot_setup\.mjs (<ルート>.*)"/u)[1];
+  assert.ok(setup.includes(`copilot_setup.mjs ${usage}`));
+  // 時機。
+  assert.match(setup, /`--copilot`の準備（上の1） \| `--prepare --fix --remote`/u);
+  assert.match(setup, /`assign`、`answer`、`reinvite`、`resend`の記録の操作の前 \| `--items copies --fix`/u);
+  assert.match(setup, /続きから進めるとき、引き継いだとき \| 無し/u);
+  assert.match(setup, /「状況を確かめて」と頼まれたとき.* \| `--remote`/u);
+  // 手順から指す。
+  const copilot = section(skill, "Copilotのワーカー");
+  assert.match(copilot, /点検のスクリプトを`--prepare --fix --remote`で実行して/u);
+  assert.match(copilot, /記録の操作の前にコピーを点検し（「セットアップの点検」）/u);
+  const lost = section(skill, "Copilotのセッションが切れたとき");
+  assert.match(lost, /コピーを点検してから（「セットアップの点検」）、`reinvite/u);
+  assert.match(lost, /コピーを点検してから（「セットアップの点検」）、`resend/u);
+  assert.match(section(skill, "引き継ぎ"), /セットアップを点検する（「セットアップの点検」）/u);
+  // 入れ替えの条件と、利用者への促し方。
+  assert.match(setup, /Copilotが作業していないとき、つまり、`lastRequest\.answered`が`true`、担当中のタスクが無い、/u);
+  assert.match(setup, /VS Codeの設定は、リーダーが書き換えず、コマンドも実行しない/u);
+  assert.match(setup, /「更新が必要」と断定せず/u);
+  assert.match(setup, /`ask - "\[setup:<項目>\] <内容>"`/u);
+  assert.match(setup, /PLAN_DISPATCH_REMOTE_CHECK/u);
+  assert.match(read(SKILL_DIR, "README.md"), /`PLAN_DISPATCH_REMOTE_CHECK`を`0`にする/u);
+});
+
 test("Copilot が報告を outbox/done/ に置いても、リーダーが待機の上限と始め直しの前に確かめて拾う", () => {
   // Copilot の手順：報告は outbox/ の直下に置き、自分で outbox/done/ に移さない。
   const files = section(copilotWorker, "メッセージのファイル");
