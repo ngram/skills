@@ -1,17 +1,18 @@
-// plan-review/SKILL.md の、レビューする側を決めるコードブロックと、レビューさせるコードブロックの動作確認。
-// node --test tests/*.test.mjs で実行する。SKILL.md からコードブロックを取り出し、偽の codex と claude を PATH に置いて
-// bash で実行する。Windows では Git Bash を使い、見つからなければ飛ばす（WSL の bash.exe を避けるため）。
+// plan-review/scripts/plan_review.sh の動作確認。
+// node --test tests/*.test.mjs で実行する。偽の codex、claude、copilot を PATH に置き、サブコマンドごとに bash で実行する。
+// Windows では Git Bash を使い、見つからなければ飛ばす（WSL の bash.exe を避けるため）。
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const SKILL = readFileSync(join(ROOT, "plan-review", "SKILL.md"), "utf8");
+const SCRIPT = join(ROOT, "plan-review", "scripts", "plan_review.sh");
+const REVIEW_DIR = "plan/.reviews/sample";
 
 function findBash() {
   if (process.platform !== "win32") return "bash";
@@ -20,13 +21,6 @@ function findBash() {
 }
 const BASH = findBash();
 const skip = BASH ? false : "Git Bash が見つからない";
-
-// 先頭の行が marker のコメントである bash のコードブロックを取り出す。
-function block(marker) {
-  const m = SKILL.match(new RegExp("```bash\\n(# " + marker + "\\n[\\s\\S]*?)\\n```", "u"));
-  assert.ok(m, `SKILL.md に「# ${marker}」で始まるコードブロックが無い`);
-  return m[1];
-}
 
 // 偽の codex と claude。受け取った引数と標準入力を記録し、FAKE_* の環境変数で決めた出力と終了コードを返す。
 const FAKE_CODEX = `#!/bin/bash
@@ -50,7 +44,8 @@ while [ $# -gt 0 ]; do
 done
 echo "model: fake-codex-model" >&2
 echo "reasoning effort: fake-effort" >&2
-printf '%s\\n' "\${FAKE_CODEX_OUTPUT:-\${FAKE_OUTPUT:-指摘なし。}}" > "$OUT"
+# 本物の codex と同じく、応答の末尾に改行を付けない。
+printf '%s' "\${FAKE_CODEX_OUTPUT:-\${FAKE_OUTPUT:-指摘なし。}}" > "$OUT"
 # FAKE_CODEX_STATUS は codex だけの終了コード（Claude への切り替えを確かめるため）。無ければ FAKE_STATUS を使う。
 exit "\${FAKE_CODEX_STATUS:-\${FAKE_STATUS:-0}}"
 `;
@@ -85,6 +80,11 @@ printf '%s\\n' "\${FAKE_COPILOT_OUTPUT:-\${FAKE_OUTPUT:-指摘なし。}}"
 exit "\${FAKE_COPILOT_STATUS:-\${FAKE_STATUS:-0}}"
 `;
 
+// 偽の code。受け取った引数を記録する。
+const FAKE_CODE = `#!/bin/bash
+printf '%s\\n' "$*" >> "$FAKE_DIR/code.calls"
+`;
+
 // 偽の uname。テストを動かす OS によらず、FAKE_UNAME（既定は Linux）を返す。
 const FAKE_UNAME = `#!/bin/bash
 echo "\${FAKE_UNAME:-Linux}"
@@ -106,7 +106,7 @@ function workspace(commands) {
   mkdirSync(join(dir, "fakebin"));
   mkdirSync(join(dir, "fake"));
   const always = ["uname", "git"];
-  for (const [name, body] of [["codex", FAKE_CODEX], ["claude", FAKE_CLAUDE], ["copilot", FAKE_COPILOT], ["uname", FAKE_UNAME], ["git", FAKE_GIT]]) {
+  for (const [name, body] of [["codex", FAKE_CODEX], ["claude", FAKE_CLAUDE], ["copilot", FAKE_COPILOT], ["code", FAKE_CODE], ["uname", FAKE_UNAME], ["git", FAKE_GIT]]) {
     if (!always.includes(name) && !commands.includes(name)) continue;
     writeFileSync(join(dir, "fakebin", name), body);
     chmodSync(join(dir, "fakebin", name), 0o755);
@@ -114,13 +114,13 @@ function workspace(commands) {
   return dir;
 }
 
-// コードブロックを bash で実行する。vars は実行の前に設定するシェルの変数、env は環境変数。
+// スクリプトのサブコマンドを実行する。args は引数の配列、env は環境変数、script はスクリプトのパス。
 // Windows の判定が、テストを動かす OS で変わらないよう、環境変数 OS は空にする（env で上書きできる）。
-function runBlock(dir, script, { vars = {}, env = {} } = {}) {
-  const preset = Object.entries(vars).map(([k, v]) => `${k}='${v}'`).join("\n");
-  const body = `export PATH="$PWD/fakebin:/usr/bin:/bin"\nexport FAKE_DIR="$PWD/fake"\n${preset}\n${script}\n`;
-  const file = join(dir, "run.sh");
-  writeFileSync(file, body);
+// Git Bash の bash.exe は起動のときに PATH を足すので、PATH は run.sh の中で決める。
+const shellQuote = (s) => `'${s.replaceAll("'", "'\\''")}'`;
+function runScript(dir, args, { env = {}, script = SCRIPT } = {}) {
+  const command = [script.replaceAll("\\", "/"), ...args].map(shellQuote).join(" ");
+  writeFileSync(join(dir, "run.sh"), `export PATH="$PWD/fakebin:/usr/bin:/bin"\nexport FAKE_DIR="$PWD/fake"\nbash ${command}\n`);
   const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("PLAN_REVIEW_")));
   // Codexが使えなかった記録は、テストごとの一時的なディレクトリに置く（利用者の ~/.cache を使わない）。
   return spawnSync(BASH, ["run.sh"], { cwd: dir, encoding: "utf8", env: { ...clean, OS: "", PLAN_REVIEW_CACHE_DIR: join(dir, "cache"), ...env } });
@@ -128,24 +128,23 @@ function runBlock(dir, script, { vars = {}, env = {} } = {}) {
 
 const read = (dir, path) => readFileSync(join(dir, path), "utf8");
 
-// Claude Code がSkillを呼ぶときの置き換えをまねる。$ARGUMENTS を引数の全体に、ドル記号と数字（$0、$1 など）を
-// 引数のn番目（0から数える）に置き換える。n番目が無ければ、そのまま残す。
-function substitute(text, args) {
-  const words = args.split(/\s+/u).filter(Boolean);
-  return text.replaceAll("$ARGUMENTS", args).replace(/\$(\d+)/gu, (all, n) => words[Number(n)] ?? all);
-}
-
-// レビューする側を決めるコードブロックを、引数を置き換えて実行する。
-function choose(args, { commands = ["codex", "claude"], env = {}, cache = null } = {}) {
+// prepare を実行し、選ばれた側と Plan を取り出す。plans は plan/ に置くファイルの名前。
+const SECTIONS = "\n## 外部との入出力\n\n## 実現すること・しないこと\n";
+function choose(args, { commands = ["codex", "claude"], env = {}, cache = null, plans = ["20250621_x.md"] } = {}) {
   const dir = workspace(commands);
   if (cache !== null) {
     mkdirSync(join(dir, "cache"), { recursive: true });
     writeFileSync(join(dir, "cache", "codex-unavailable"), cache);
   }
-  const script = `${substitute(block("レビューする側を決める"), args)}\necho "RESULT=$REVIEWER|$PLAN_ARG"`;
-  const r = runBlock(dir, script, { env });
-  const result = r.stdout.match(/^RESULT=(.*)\|(.*)$/mu);
-  return { ...r, dir, reviewer: result?.[1], planArg: result?.[2] };
+  mkdirSync(join(dir, "plan"));
+  for (const name of plans) writeFileSync(join(dir, "plan", name), `# x\n${SECTIONS}`);
+  const r = runScript(dir, ["prepare", args], { env });
+  return {
+    ...r, dir,
+    reviewer: r.stdout.match(/^レビューする側: (\S+?)（/mu)?.[1],
+    planArg: r.stdout.match(/^Plan: plan\/(.+)\.md（/mu)?.[1],
+    next: r.stdout.match(/^次のコマンド: (.+)$/mu)?.[1],
+  };
 }
 
 test("レビューする側は、引数、環境変数、auto の順に決まる", { skip }, () => {
@@ -235,47 +234,47 @@ test("Codex でレビューするときは、git のリポジトリでなけれ�
   assert.match(r.stdout, /エラー: git init -b mainに失敗しました/u);
 });
 
-test("前の版の PLAN_REVIEW_MODEL と PLAN_REVIEW_EFFORT は読まず、新しい名前を示す", { skip }, () => {
+test("前のバージョンの PLAN_REVIEW_MODEL と PLAN_REVIEW_EFFORT は読まず、新しい名前を示す", { skip }, () => {
   const r = choose("--reviewer claude", { env: { PLAN_REVIEW_MODEL: "old", PLAN_REVIEW_EFFORT: "old" } });
   assert.equal(r.status, 0);
   assert.match(r.stdout, /PLAN_REVIEW_MODELは読みません。PLAN_REVIEW_CODEX_MODELかPLAN_REVIEW_CLAUDE_MODEL/u);
   assert.match(r.stdout, /PLAN_REVIEW_EFFORTは読みません/u);
 });
 
-// 必須の節を確かめるコードブロックを、plan/sample.md を対象にして実行する。
+// prepare に、plan/sample.md の必須の節を確かめさせる。
 function sections(plan) {
-  const dir = workspace([]);
+  const dir = workspace(["claude"]);
   mkdirSync(join(dir, "plan"));
   writeFileSync(join(dir, "plan", "sample.md"), plan);
-  return runBlock(dir, block("必須の節を確かめる"), { vars: { PLAN_FILE: "plan/sample.md" } });
+  const r = runScript(dir, ["prepare", "sample"]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  return r.stdout.match(/^必須の節: (.+)$/mu)?.[1];
 }
 
-test("必須の節は、新しい2つの節と前の版の「保証の水準」の有無を示す", { skip }, () => {
-  let r = sections("# sample\n\n## 外部との入出力\n\n## 実現すること・しないこと\n");
-  assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.equal(r.stdout, "外部との入出力: あり\n実現すること・しないこと: あり\n保証の水準: なし\n");
-
-  r = sections("# sample\n\n## 目的・背景\n\n## 保証の水準\n");
-  assert.equal(r.stdout, "外部との入出力: なし\n実現すること・しないこと: なし\n保証の水準: あり\n");
-
+test("必須の節は、2つの節か、前のバージョンの「保証の水準」があればそろっているとする", { skip }, () => {
+  assert.equal(sections(`# sample\n${SECTIONS}`), "そろっている");
+  assert.equal(sections("# sample\n\n## 目的・背景\n\n## 保証の水準\n"), "そろっている");
+  assert.match(sections("# sample\n\n## 外部との入出力\n"), /^「実現すること・しないこと」が無い/u);
   // 見出しでない行や、深い見出しは数えない。
-  r = sections("# sample\n\n外部との入出力の説明\n\n### 実現すること・しないこと\n");
-  assert.equal(r.stdout, "外部との入出力: なし\n実現すること・しないこと: なし\n保証の水準: なし\n");
+  assert.match(sections("# sample\n\n外部との入出力の説明\n\n### 実現すること・しないこと\n"), /^「外部との入出力」、「実現すること・しないこと」が無い/u);
 });
 
-// レビューさせるコードブロックを、plan/sample.md を対象にして実行する。
-function review(reviewer, { round = "01", env = {}, files = {}, plan = "", commands = ["codex", "claude"] } = {}) {
+// plan/sample.md と、files の履歴を置く。
+function history(commands, files = {}, plan = "") {
   const dir = workspace(commands);
-  const reviewDir = "plan/.reviews/sample";
-  mkdirSync(join(dir, reviewDir), { recursive: true });
-  writeFileSync(join(dir, "plan", "sample.md"), `# sample\n\n## 実現すること・しないこと\n\n- 実現すること：Planの本文\n${plan}`);
-  for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, reviewDir, name), text);
-  const r = runBlock(dir, block("レビューする側にレビューさせる"), {
-    vars: { REVIEWER: reviewer, PLAN_FILE: "plan/sample.md", REVIEW_DIR: reviewDir, ROUND: round },
-    env,
-  });
-  const out = join(dir, reviewDir, `r${round}_review.md`);
-  return { ...r, dir, out, log: read(dir, `${reviewDir}/r${round}_review.log`) };
+  mkdirSync(join(dir, REVIEW_DIR), { recursive: true });
+  writeFileSync(join(dir, "plan", "sample.md"), `# sample\n\n## 外部との入出力\n\n## 実現すること・しないこと\n\n- 実現すること：Planの本文\n${plan}`);
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, REVIEW_DIR, name), text);
+  return dir;
+}
+
+// run で plan/sample.md をレビューさせる。round は、files の履歴から決まるはずの回の番号。
+function review(reviewer, { round = "01", env = {}, files = {}, plan = "", commands = ["codex", "claude"] } = {}) {
+  const dir = history(commands, files, plan);
+  const r = runScript(dir, ["run", "plan/sample.md", "--reviewer", reviewer], { env });
+  const log = join(dir, REVIEW_DIR, `r${round}_review.log`);
+  assert.ok(existsSync(log), `r${round}の実行ログが無い: ${r.stdout}${r.stderr}`);
+  return { ...r, dir, out: join(dir, REVIEW_DIR, `r${round}_review.md`), log: readFileSync(log, "utf8") };
 }
 
 test("Claude には、読むツールだけを渡し、既定の opus と high でプロンプトを標準入力から渡す", { skip }, () => {
@@ -308,8 +307,8 @@ test("Codex には、-s read-only と -o で呼び、PLAN_REVIEW_CODEX_* を渡�
   assert.deepEqual(read(r.dir, "fake/codex.args").trim().split("\n"), [
     "exec", "-s", "read-only", "-m", "m1", "-c", "model_reasoning_effort=xhigh", "-o", "plan/.reviews/sample/r01_review.md.tmp", "-",
   ]);
-  assert.equal(readFileSync(r.out, "utf8"), "VERDICT: REVISE\n");
-  assert.match(r.stdout, /model: fake-codex-model/u);
+  assert.equal(readFileSync(r.out, "utf8"), "VERDICT: REVISE");
+  assert.match(r.stdout, /^VERDICT: REVISE\n=== 使ったモデル ===\nmodel: fake-codex-model$/mu, "応答の末尾に改行が無くても、見出しを次の行に書く");
   assert.match(r.log, /^plan-review reviewer: codex\nplan-review model: m1\nplan-review effort: xhigh\n/u);
 });
 
@@ -372,14 +371,15 @@ test("Codex がコマンドを起動できなかった跡があれば、実行�
   assert.doesNotMatch(r.stdout, /注意: Codexがコマンドを起動できず/u);
 });
 
-// 判定のコードブロックを、応答と実行ログを置いて実行し、判定を返す。
-function verdict(response, log = "") {
-  const dir = workspace([]);
-  if (response !== null) writeFileSync(join(dir, "out.md"), response);
-  writeFileSync(join(dir, "out.log"), log);
-  const r = runBlock(dir, block("VERDICTを確かめる"), { vars: { REVIEW_OUT: "out.md", REVIEW_LOG: "out.log" } });
+// verdict を実行し、判定、次の行動、出力を返す。
+function judge(files) {
+  const dir = history([], files);
+  const r = runScript(dir, ["verdict", "sample"]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  return r.stdout.match(/^判定: (\S+?)（/mu)?.[1];
+  return { ...r, verdict: r.stdout.match(/^判定: (\S+?)（/mu)?.[1], next: r.stdout.match(/^次の行動: (\S+)$/mu)?.[1] };
+}
+function verdict(response, log = "") {
+  return judge({ "r01_review.log": log, ...(response === null ? {} : { "r01_review.md": response }) }).verdict;
 }
 
 test("判定は APPROVED、REVISE、UNVERIFIED を読み、実行ログに印があれば UNVERIFIED にする", { skip }, () => {
@@ -423,7 +423,7 @@ test("2回目以降は前の回の応答を添付し、rNN_review.md が無け�
   });
   assert.match(read(r.dir, "fake/claude.stdin"), /【前回のレビュー結果】\n新しい名前の指摘/u);
 
-  r = review("claude", { round: "03", files: { "r01_review.md": "1回目の指摘\n" } });
+  r = review("claude", { round: "03", files: { "r01_review.md": "1回目の指摘\n", "r02_before.md": "" } });
   assert.match(read(r.dir, "fake/claude.stdin"), /【前回のレビュー結果】\n1回目の指摘/u, "失敗した2回目を飛ばして1回目を添付する");
 
   r = review("claude");
@@ -545,4 +545,186 @@ test("claude が無ければ、Copilot が失敗しても切り替えずに注�
   assert.match(r.stdout, /注意: Copilotが使えませんでした（終了コード1）。claudeコマンドが見つからないので/u);
   assert.match(r.stdout, /copilotが終了コード1で終わりました/u);
   assert.ok(!existsSync(r.out));
+});
+// 回の番号。
+const rounds = (dir) => readdirSync(join(dir, REVIEW_DIR)).filter((n) => n.endsWith("_before.md")).sort();
+
+test("回の番号は、最も大きい番号に1を足す。途中が欠けていても、既にある回と重ならない", { skip }, () => {
+  for (const [files, round] of [
+    [{}, "01"],
+    [{ "r01_before.md": "1", "r02_before.md": "2" }, "03"],
+    [{ "r01_before.md": "1", "r03_before.md": "3", "r03_review.log": "前のログ" }, "04"],
+    [{ "r09_before.md": "9" }, "10"],
+    [{ "r01_codex.md": "前のバージョンの応答", "r02_codex.md": "前のバージョンの応答" }, "03"],
+    [{ "r01_before.md": "1", "r02_review.log": "ログだけの回" }, "03"],
+  ]) {
+    const r = review("claude", { round, files });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, new RegExp(`^今回の回: r${round}（`, "mu"));
+    assert.equal(read(r.dir, `${REVIEW_DIR}/r${round}_before.md`), read(r.dir, "plan/sample.md"));
+    for (const [name, text] of Object.entries(files)) assert.equal(read(r.dir, `${REVIEW_DIR}/${name}`), text, `${name} が変わった`);
+  }
+  const dir = history(["claude"], { "r99_before.md": "" });
+  const r = runScript(dir, ["run", "sample", "--reviewer", "claude"]);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /回の番号が99に達しています/u);
+});
+
+test("失敗した回のあとに run を実行すると、新しい回になり、前のログが残る", { skip }, () => {
+  const dir = history(["claude"]);
+  let r = runScript(dir, ["run", "sample"], { env: { FAKE_STATUS: "1", FAKE_OUTPUT: "limit" } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /^次の行動: ask-unknown$/mu);
+  const log = read(dir, `${REVIEW_DIR}/r01_review.log`);
+  r = runScript(dir, ["run", "sample"], { env: { FAKE_OUTPUT: "VERDICT: APPROVED" } });
+  assert.match(r.stdout, /^次の行動: finish$/mu);
+  assert.deepEqual(rounds(dir), ["r01_before.md", "r02_before.md"]);
+  assert.equal(read(dir, `${REVIEW_DIR}/r01_review.log`), log);
+});
+
+test("2回目の run は、auto なら使えなかった記録に従って Claude を選び、codex を明示していればもう一度試す", { skip }, () => {
+  const env = { FAKE_CODEX_STATUS: "1", FAKE_OUTPUT: "VERDICT: REVISE" };
+  for (const [args, second] of [[[], "claude"], [["--reviewer", "codex"], "codex"]]) {
+    const dir = history(["codex", "claude"]);
+    let r = runScript(dir, ["run", "sample", ...args], { env });
+    assert.match(r.stdout, /^レビューする側: codex（/mu);
+    assert.equal(/ --reviewer codex$/mu.test(r.stdout), args.length > 0, "明示した側だけを次のコマンドに引き継ぐ");
+    r = runScript(dir, ["run", "sample", ...args], { env });
+    assert.match(r.stdout, new RegExp(`^レビューする側: ${second}（`, "mu"));
+  }
+});
+
+test("必須の節が無い Plan では、run はレビューする側を呼ばず、回も作らない", { skip }, () => {
+  const dir = workspace(["codex", "claude"]);
+  mkdirSync(join(dir, "plan"));
+  writeFileSync(join(dir, "plan", "sample.md"), "# sample\n\n## 外部との入出力\n");
+  const r = runScript(dir, ["run", "sample"], { env: { FAKE_GIT_INSIDE: "128" } });
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /必須の節の「実現すること・しないこと」がありません/u);
+  assert.deepEqual(readdirSync(join(dir, "fake")), [], "CLI か git を呼んだ");
+  assert.ok(!existsSync(join(dir, REVIEW_DIR)));
+});
+
+// 次の行動。
+const triage = (answer) => `# r01 指摘の仕分け\n\n## 足した仕組み\n\n- ロックのファイル\n\n## 削った仕組み\n\n- 再試行\n\n## 集計\n\n- 足した仕組みの数：1\n${answer}`;
+const TALLY = "- 「重大」の指摘が、どれも直前の修正で足した仕組みの細部か：";
+const REVISE = "1. 指摘\nVERDICT: REVISE\n";
+
+test("次の行動は、判定、応答のあった回の数、前回の仕分けの集計から決まる", { skip }, () => {
+  const next = (files) => judge(files).next;
+  assert.equal(next({ "r01_review.md": "VERDICT: APPROVED\n" }), "finish");
+  assert.equal(next({ "r01_review.md": "VERDICT: UNVERIFIED\n" }), "ask-unverified");
+  assert.equal(next({ "r01_review.log": "失敗" }), "ask-unknown");
+  assert.equal(next({ "r01_review.md": REVISE }), "triage", "1回目");
+  assert.equal(next({ "r01_review.md": REVISE, "r02_review.md": REVISE }), "triage", "前回の仕分けが無い");
+
+  // 3回目以降は、集計より先に当てはめる。失敗した回は数えない。
+  const three = { "r01_codex.md": REVISE, "r02_review.md": REVISE, "r02_triage.md": triage(`${TALLY}はい\n`), "r03_review.md": REVISE };
+  assert.equal(next(three), "ask-limit");
+  assert.equal(next({ ...three, "r03_review.md": "VERDICT: APPROVED\n" }), "finish", "3回目でも APPROVED なら終える");
+  assert.equal(next({ "r01_review.md": REVISE, "r02_before.md": "", "r03_review.md": REVISE }), "triage");
+});
+
+test("前回の仕分けの集計は、注記が付いていても読み、読み取れなければ Claude に判断させる", { skip }, () => {
+  const second = (text) => judge({ "r01_review.md": REVISE, "r01_triage.md": text, "r02_review.md": REVISE });
+  assert.equal(second(triage(`${TALLY}はい\n`)).next, "judge-convergence");
+  assert.equal(second(triage(`${TALLY}はい（2件とも）\r\n`)).next, "judge-convergence");
+  assert.equal(second(triage(`${TALLY}いいえ\n`)).next, "triage");
+  assert.equal(second(triage(`${TALLY}いいえ（1回目のため）\n`)).next, "triage");
+  for (const answer of [`${TALLY}<はい／いいえ>\n`, `${TALLY}はい／いいえ\n`, `${TALLY}\n`, ""]) {
+    const r = second(triage(answer));
+    assert.equal(r.next, "judge-convergence", answer);
+    assert.match(r.stdout, /集計を読み取れません/u);
+  }
+  const yes = second(triage(`${TALLY}はい\n`)).stdout;
+  assert.match(yes, /--- 前回足した仕組み ---\n\n- ロックのファイル\n/u);
+  assert.doesNotMatch(yes, /再試行|集計を読み取れません/u);
+
+  // 失敗した2回目をはさんでも、1回目の仕分けを読む。
+  const skipped = judge({ "r01_review.md": REVISE, "r01_triage.md": triage(`${TALLY}はい\n`), "r02_before.md": "", "r03_review.md": REVISE });
+  assert.equal(skipped.next, "judge-convergence");
+});
+
+test("finish は、差分と最後の回のファイルを示し、code があればエディタで開く", { skip }, () => {
+  const files = { "r01_before.md": "# 最初\n", "r01_review.md": REVISE, "r02_before.md": "# 途中\n", "r02_review.md": "VERDICT: APPROVED\n", "r02_review.log": "plan-review reviewer: codex\nplan-review model: m1\nplan-review effort: high\n----\nmodel: used\nreasoning effort: high\n" };
+  let dir = history(["code"], files);
+  let r = runScript(dir, ["finish", "sample"]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /=== 差分（r02_before → 今のPlan） ===\n1c1/u);
+  assert.match(r.stdout, /^レビューする側  : codex$/mu);
+  assert.match(r.stdout, /^指定した model: m1$/mu);
+  assert.match(r.stdout, /^Codexが使った model: used$/mu);
+  assert.equal(read(dir, "fake/code.calls"), `-r ${REVIEW_DIR}/r02_review.md\n--diff ${REVIEW_DIR}/r01_before.md plan/sample.md\n`);
+
+  // code が無く、Plan を変えていないとき。
+  dir = history([], files);
+  writeFileSync(join(dir, REVIEW_DIR, "r02_before.md"), read(dir, "plan/sample.md"));
+  r = runScript(dir, ["finish", "sample"]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /差は無い/u);
+
+  r = runScript(history([]), ["finish", "sample"]);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /レビューの履歴がありません/u);
+});
+
+test("Plan を指定しなければ最も新しいものを選び、候補の数を示す。無ければ中断する", { skip }, () => {
+  let r = choose("--reviewer claude", { plans: ["20250621_a.md", "20250622_b.md", "memo.md"] });
+  assert.match(r.stdout, /^Plan: plan\/2025062\d_[ab]\.md（最も新しいもの。候補は2件）$/mu);
+  assert.match(r.next, / run 'plan\/2025062\d_[ab]\.md' --reviewer claude$/u);
+  r = choose("plan/20250621_x.md");
+  assert.equal(r.planArg, "20250621_x");
+  assert.doesNotMatch(r.next, /--reviewer/u, "指定していない側を次のコマンドに書かない");
+  r = choose("", { plans: ["memo.md"] });
+  assert.equal(r.status, 1);
+  r = choose("20250101_none");
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /Planが見つかりません: plan\/20250101_none\.md/u);
+  r = runScript(workspace(["claude"]), ["prepare", ""]);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /plan\/ディレクトリが見つかりません/u);
+});
+
+test("空白、日本語、引用符を含む Plan の名前と、空白を含む Skill のディレクトリでも、示したコマンドをそのまま実行できる", { skip }, () => {
+  const dir = workspace(["claude"]);
+  const skill = join(dir, "my skills", "plan-review");
+  mkdirSync(skill, { recursive: true });
+  const script = join(skill, "plan_review.sh");
+  copyFileSync(SCRIPT, script);
+  mkdirSync(join(dir, "plan"));
+  const name = "20250621_計画 it's $(touch pwned)";
+  writeFileSync(join(dir, "plan", `${name}.md`), `# x\n${SECTIONS}`);
+  let r = runScript(dir, ["prepare", ""], { script });
+  const next = r.stdout.match(/^次のコマンド: (.+)$/mu)?.[1];
+  assert.ok(next, r.stdout + r.stderr);
+  const file = join(dir, "run.sh");
+  writeFileSync(file, readFileSync(file, "utf8").replace(/^bash .+$/mu, () => next));
+  r = spawnSync(BASH, ["run.sh"], { cwd: dir, encoding: "utf8", env: { ...process.env, PLAN_REVIEW_CACHE_DIR: join(dir, "cache") } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(existsSync(join(dir, "plan", ".reviews", name, "r01_review.md")));
+  assert.ok(!existsSync(join(dir, "pwned")), "Plan の名前がシェルで展開された");
+});
+
+test("呼び出し方の誤りは終了コード2、使えない値は1で終わる", { skip }, () => {
+  const dir = history(["claude"]);
+  for (const args of [[], ["unknown"], ["run"], ["run", "sample", "--unknown"], ["run", "sample", "other"], ["prepare", "a", "b"]]) {
+    const r = runScript(dir, args);
+    assert.equal(r.status, 2, args.join(" "));
+    assert.match(r.stderr, /plan_review\.sh prepare/u);
+  }
+  for (const args of [["run", "sample", "--reviewer"], ["run", "sample", "--reviewer="], ["verdict", "sample", "--reviewer", "gemini"]]) {
+    assert.equal(runScript(dir, args).status, 1, args.join(" "));
+  }
+});
+
+test("SKILL.md に書いたサブコマンドと次の行動が、スクリプトにある", () => {
+  const skill = readFileSync(join(ROOT, "plan-review", "SKILL.md"), "utf8");
+  const script = readFileSync(SCRIPT, "utf8");
+  const commands = [...skill.matchAll(/plan_review\.sh" (\w+)/gu)].map((m) => m[1]);
+  assert.deepEqual([...new Set(commands)].sort(), ["finish", "prepare", "run", "verdict"]);
+  for (const c of commands) assert.match(script, new RegExp(`^cmd_${c}\\(\\) \\{$`, "mu"));
+
+  const written = [...skill.matchAll(/^\| `([a-z-]+)` \|/gmu)].map((m) => m[1]).sort();
+  const actions = [...script.matchAll(/NEXT="([a-z-]+)"/gu)].map((m) => m[1]);
+  assert.deepEqual(written, [...new Set(actions)].sort());
 });

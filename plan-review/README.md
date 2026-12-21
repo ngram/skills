@@ -84,6 +84,7 @@ Skillの内容は[SKILL.md](./SKILL.md)にある。
 - レビューする側の指定：`/plan-review --reviewer claude 20250621_my-feature`。指定しないときは、`codex`にログイン済みならCodex、そうでなければClaude
 - Copilotでレビューする：`/plan-review --reviewer copilot`。Copilot CLI（`npm install -g @github/copilot`で入れ、`copilot login`でログイン）とCopilotの契約が要る。1回のレビューでプレミアムリクエストを使い、今の契約ではモデルが自動で選ばれる（`PLAN_REVIEW_COPILOT_MODEL`で指定もできる）。指定しないとき（`auto`）は、Copilotを選ばない。Copilotが使えなければ、同じ回のままClaudeでレビューし直す
 - Codexが使えないとき（利用上限、使えないモデル、認証の失敗など）：同じ回のままClaudeでレビューし直す。その日（手元の日付）のうちは、指定しなければCodexを呼ばずにClaudeを選ぶ。`/plan-review --recheck`で、Codexを確かめ直す。Codexの実行ログは`plan/.reviews/<Plan>/rNN_review.codex.log`に残る
+- 2回目以降のレビューする側：回ごとに同じ規則で選び直す。`auto`でCodexが失敗すれば、次の回からその日のうちはClaudeになる。`codex`を明示したときは、次の回もCodexを試す
 
 モデルと推論の強さを変える環境変数は、[SKILL.md](./SKILL.md)の「レビューする側とモデルの選び方」にある。
 
