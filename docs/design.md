@@ -11,7 +11,10 @@ zipを展開した3つのSkillを、1つのGitHubリポジトリ（`ngram/skills
 | `spell-check` | `SKILL.md`、`scripts/check_spelling.mjs` | ngram・MIT | Node.js 18以降、typos。ステージした内容の確認にはgit |
 | `japanese-tech-writing` | `SKILL.md`、`scripts/fix_spacing.mjs`、`LICENSE.txt`、`LICENSE-MIT.txt` | keiichiro shikano・Unlicense（ngram/skillsで足した部分はngram・MIT） | なし（スクリプトにはNode.js 18以降） |
 | `plan-review` | `SKILL.md`、`scripts/plan_review.sh` | ngram・MIT | bash、codex CLI、claude CLI、copilot CLIのどれか |
-| `plan-dispatch` | `SKILL.md`、`assets/team.json`、`assets/task.md`、`assets/worker.md` | ngram・MIT | Claude Code（同じマシンのセッション間のメッセージ。ネイティブのWindowsではv2.1.234以降） |
+| `plan-dispatch` | `SKILL.md`、`scripts/team_update.mjs`、`scripts/team_check.mjs`、`scripts/team_report.mjs`、`scripts/team_review.mjs`、`scripts/team_file.mjs`、`scripts/worker_report.mjs`、`scripts/wait_message.mjs`、`scripts/copilot_status.mjs`、`scripts/copilot_setup.mjs`、`scripts/stop_hook.mjs`、`assets/team.json`、`assets/todo.json`、`assets/task.md`、`assets/worker.md`、`assets/copilot-worker.md` | ngram・MIT | Claude Code（同じマシンのセッション間のメッセージ。ネイティブのWindowsではv2.1.234以降）。スクリプトにはNode.js 18以降 |
+| `plan-create` | `SKILL.md` | ngram・MIT | なし |
+| `readme-writing` | `SKILL.md`、`scripts/readme_stats.mjs`、`references/`の`budget.md`、`placement.md`、`survey.md`、`templates.md`、`lang/go.md` | ngram・MIT | なし（スクリプトにはNode.js 18以降） |
+| `repo-privacy-audit` | `SKILL.md`、`scripts/scan.mjs`、`references/patterns.md`、`references/remediation.md` | ngram・MIT | git、Node.js 18以降。公開済みのパッケージの検査には、各レジストリのコマンドとネットワーク接続 |
 
 Skillのほかに、mod（Claude Codeの画面に表示を足すフックモジュールのプラグイン）を1つ収録している。
 
@@ -102,6 +105,19 @@ ZIPは添付しない。理由は次のとおり。
 │   ├── scripts/stop_hook.mjs       利用者が任意で設定する、Copilotのフックのスクリプト
 │   ├── assets/                 雛形（team.json、todo.json、task.md）とワーカーの手順（worker.md、copilot-worker.md）
 │   └── README.md               生成するブロックの後に、手書きの使い方を置く
+├── plan-create/
+│   ├── SKILL.md                Planの節の構成と書き方
+│   └── README.md
+├── readme-writing/
+│   ├── SKILL.md
+│   ├── scripts/readme_stats.mjs    READMEの分量の計測、リンクの検査、内容を移したあとの漏れの検査
+│   ├── references/             分量の予算、移す先、調査の要約、雛形と、言語ごとの決まり（lang/）
+│   └── README.md
+├── repo-privacy-audit/
+│   ├── SKILL.md
+│   ├── scripts/scan.mjs        ファイル、履歴、作成者の情報の検査と、値を伏せた報告
+│   ├── references/             検査のパターン（patterns.md）と、見つかったときの対処（remediation.md）
+│   └── README.md
 ├── mods/
 │   └── plan-dispatch-view/     plan-dispatchの進捗を表示するmod。READMEは手書き
 ├── scripts/sync-skills.mjs     生成と検査のスクリプト
@@ -213,14 +229,16 @@ ZIPは添付しない。理由は次のとおり。
 
 ### plan-review
 
-- frontmatterへの`compatibility`の追加（Claude Code向けで、引数の置換と`disable-model-invocation`を使い、bashと、codex CLIかclaude CLIが要る）
+- frontmatterへの`compatibility`の追加（Claude Code向けで、引数の置換と`disable-model-invocation`を使い、bashと、codex CLI、claude CLI、copilot CLIのどれかが要る）
 - 説明文の「ユーザーが/plan-reviewと明示的に指示したときだけ使う」は残した。`disable-model-invocation`を解さないホストでも、自動で呼ばれにくくなる
 - 準備、レビューの実行、判定、完了の表示を、`scripts/plan_review.sh`に分けた。`SKILL.md`のコードブロックをClaudeが毎回書き直すと、前の回の応答の検索などの手順が抜けることがあったため。Claudeには、指摘の仕分け、Planの修正、収束していない兆候の判断、ユーザーへの確認を残した
   - Node.jsではなくbashで書いた。もとのコードをそのまま移せて、必要なものにNode.jsを足さずに済む。Windowsのnpmで入れた`codex`と`copilot`も、シェルの引用符の扱いを作らずに起動できる
   - 回の番号は、最も大きい番号に1を足して決める。ファイルの数から決めると、途中の回を消したときに、既にある回を上書きするため
   - レビューする側は、回ごとに同じ規則で選び直す。`auto`でCodexが失敗すれば、記録に従って、その日のうちは次の回からClaudeになる
   - 呼び出しをまたぐ値は引数だけで渡し、状態のファイルは作らない。古いファイルの値を読むことを防ぐため
-- レビューする側を、Codex（`codex exec -s read-only`）とClaude（`claude -p --tools "Read,Grep,Glob" --restricted --strict-mcp-config --no-session-persistence`）から選べるようにした。選ぶ順は、引数`--reviewer`、環境変数`PLAN_REVIEW_REVIEWER`、既定の`auto`（`codex`にログイン済みならCodex、そうでなければClaude）。Codexの無いクラウドセッションでも使うためで、Claudeも、Planを書いたセッションとは文脈を共有しない別のプロセスでレビューする
+- レビューする側を、Codex（`codex exec -s read-only`）とClaude（`claude -p --tools "Read,Grep,Glob" --restricted --strict-mcp-config --no-session-persistence`）、Copilot（`copilot -p`）から選べるようにした。選ぶ順は、引数`--reviewer`、環境変数`PLAN_REVIEW_REVIEWER`、既定の`auto`（`codex`にログイン済みならCodex、そうでなければClaude）。Codexの無いクラウドセッションでも使うためで、Claudeも、Planを書いたセッションとは文脈を共有しない別のプロセスでレビューする
+  - Copilotは、明示したときだけ使い、`auto`では選ばない。今の契約ではモデルが自動で選ばれ、レビューの質と費用を予測しにくいため。読むツール（`view`、`grep`、`glob`）だけを渡し、シェルと書き込みを`--deny-tool`で禁止する。`-p`と標準入力を一緒に使うと標準入力をプロンプトとして読まないので、プロンプトをレビューのディレクトリのファイルに書いて読ませ、実行のあとに消す
+  - CodexかCopilotが使えなかったとき（0以外で終わった、応答が空、Codexがコマンドを起動できなかった）は、同じ回のままClaudeでレビューし直す。明示して選んだときも切り替える。レビューを止めるより、別の側で続けるほうが利用者の目的に合うため。Codexのときは、その日は使えないと記録し、その日のうちは`auto`でClaudeを選ぶ
   - Claudeには、読むツール（Read、Grep、Glob）だけを渡す。Codexの`-s read-only`と同じく、Planの記述をリポジトリと照らし合わせられる。ツールを1つも渡さない（`--tools ""`）と、モデルがツールを呼ぼうとしたときに終了コード1で失敗することがあった
   - `--tools`が絞るのは組み込みのツールだけなので、`--restricted`（利用者とプロジェクトの設定ファイルを読まず、ファイルのツールを作業ディレクトリの中に限る）と`--strict-mcp-config`（MCPサーバーを読み込まない）も付ける。Claude Code 2.1.302で、リポジトリの中のファイルは読めて、外のファイルは拒否されることを確かめた
   - 応答は一時ファイルに書き、0で終わり空でないときだけ`rNN_review.md`にする。0以外で終わったときは、応答をレビュー結果として扱わず、実行ログに移す。`claude -p`はエラーの文も標準出力に書き、途中で止まると途中までの応答が残るため
@@ -231,7 +249,7 @@ ZIPは添付しない。理由は次のとおり。
   - モデルと推論の強さの環境変数を、`PLAN_REVIEW_CODEX_*`と`PLAN_REVIEW_CLAUDE_*`に分けた。前の版の`PLAN_REVIEW_MODEL`と`PLAN_REVIEW_EFFORT`は読まない。Claudeの既定は`opus`と`high`
   - Codexの既定を、CLIの既定から`gpt-6.1-sol`と`high`に変えた。CLIの既定に任せると、CLIが古いと古いモデルになり、推論の強さも`gpt-6.1-sol`の既定の`low`になるため。`gpt-6.1-sol`は、Codex CLI 0.164.0に同梱のモデルの一覧で、優先度が最も高い（既定の）モデルである
   - Windowsでは、Codexのサンドボックスを既定で`unelevated`にした（`PLAN_REVIEW_CODEX_WINDOWS_SANDBOX`、`config`で`config.toml`に従う）。`elevated`では、Codexのデスクトップアプリが動いていると、コマンドを起動する前の準備（setup refresh）が「別のプロセスが使用中」で失敗し、Codexがリポジトリを読めないまま終了コード0で応答を返した（Windows 11、Codex CLI 0.162.1で、利用者が確かめた）。`unelevated`でも`-s read-only`の書き込みの禁止が保たれることも、利用者が確かめた。まず`config.toml`に従い、失敗したら`unelevated`でやり直す方式は、失敗する環境では毎回レビューの時間が倍になるので採らなかった。`unelevated`の隔離の弱さ（ネットワークの遮断が環境の側の対策だけで、利用者本人の権限で読む）は、READMEに書いた
-  - Codexがコマンドを起動できなかった跡（`ERROR … error=exec_command failed`か`Failed to create unified exec process`で始まる行）が実行ログにあれば、判定を`UNVERIFIED`にして、ユーザーに確かめる。Codexは`helper_unknown_error`のほかにも`helper_*`の失敗の種類を持つので、種類ではなく、この2つの行の書き出しで見る。Codexは実行ログにプロンプトも書くので、プロンプトと同じ行は除いて探す。自動ではやり直さない。同じ設定でやり直しても、同じく失敗するため
+  - Codexがコマンドを起動できなかった跡（`ERROR … error=exec_command failed`か`Failed to create unified exec process`で始まる行）が実行ログにあれば、Codexの応答を採らず、同じ回のままClaudeでレビューし直す。`claude`が無ければ、判定を`UNVERIFIED`にして、ユーザーに確かめる。Codexは`helper_unknown_error`のほかにも`helper_*`の失敗の種類を持つので、種類ではなく、この2つの行の書き出しで見る。Codexは実行ログにプロンプトも書くので、プロンプトと同じ行は除いて探す。Codexでは自動でやり直さない。同じ設定でやり直しても、同じく失敗するため
   - プロンプトの出力形式に`VERDICT: UNVERIFIED`を足し、ツールのエラーでリポジトリを読めなかったときは、レビューする側がそう書くようにした。Claudeの読むツール（Read、Grep、Glob）はCodexのサンドボックスを通らないので、Claudeでは実行ログを探さず、この行だけで見る（Windowsでは確かめていない）
   - Codexでレビューするときに、今のフォルダがgitのリポジトリでなければ、レビューする側を選ぶときに`git init -b main`を実行するようにした。Codexは、gitのリポジトリの外では「Not inside a trusted directory」と示して止まり、作ったばかりでまだ`git init`していないフォルダのPlanをレビューできなかったため。Codexの`--skip-git-repo-check`で確かめを外す方法は採らず、`git-commit`と同じく`git init -b main`で作る。Claudeでレビューするときは、リポジトリが無くても動くので作らない
 - 前の版ではclaude.aiのサポート外（`metadata`の`claude-ai: unsupported`）だったが、その印を外した。claude.aiに入れると、クラウドセッションに同期され、`/plan-review:plan-review`（2026-12-16より前の同期では`/anthropic-skills:plan-review`）で呼べる。claude.aiのチャットでは、Bashと`codex`・`claude`のコマンドが無いので動かない（`compatibility`に書いた）
@@ -264,7 +282,7 @@ Claude Codeのエージェントチームは、VS Code拡張では使えない�
 
 - セッション間のやり取りは、`SendMessage`の短いメッセージ（1行目が`plan-dispatch <チームID> <種類> <対象>`）で行い、中身は`plan/.dispatch/<チームID>/`のファイルに置く。メッセージが届かなかったときも、ファイルを読めば続きから進められる
 - チームの状態（`team.json`）を書くのは、リーダーだけにする。進捗のペイン（mod）は、どのタブでも同じ`team.json`を読むので、同じ状態を示す
-- チームのファイルは、gitのメインの作業ツリーのルートの`plan/.dispatch/`に置き、メッセージには絶対パスを書く。セッションごとの作業ディレクトリを基準にすると、worktreeに移ったセッションとmodが、チームのファイルを見失ったため。modは`$.session.repo()`でこのルートを取る（worktreeの中でも、メインの作業ツリーのルートが返る）
+- チームのファイルは、gitのメインの作業ツリーのルートの`plan/.dispatch/`に置き、メッセージには絶対パスを書く。セッションごとの作業ディレクトリを基準にすると、worktreeに移ったセッションとmodが、チームのファイルを見失ったため。modは、`$.session.repo()`が返すルート（返らなければ、セッションのプロジェクトのルート）から、`.git`をたどってメインの作業ツリーのルートを求める。`$.session.repo()`の結果だけに頼らないのは、Claude Code 2.1.332のVS Code拡張で、リポジトリのフォルダーの外に作ったworktreeのセッションでは、worktreeのフォルダーが返ったため
 - `team.json`には、リーダーとワーカーの、`ListAgents`の参照（名前の後ろの`[]`の中の値）も書く。`/rename`でセッションの名前を変えると、メッセージの宛先も変わり、古い名前では届かなくなる。参照は名前を変えても変わらないので、送り先が見つからないときは、参照で新しい名前を探す（Claude Code 2.1.327、VS Code拡張で確かめた）。参照は、VS Codeのウィンドウを読み込み直すと変わる。そのときは、Claude Codeのセッションの記録（`~/.claude/sessions/`）のセッションのIDで照らし合わせる。記録は公開された形式ではないので、読めないときは書き換えず、利用者に確かめる
 - `team.json`には、リーダーとワーカーのセッションのID（`CLAUDE_CODE_SESSION_ID`）を書く。modは、そのタブのセッションのID（`$.session.id()`と同じ値）が書かれたチームを表示する。modからは`ListAgents`のセッション名を取れないので、セッション名ではチームを見分けられないため
 - `notify_when_idle`の通知は、依頼に1つずつ対応付けない。相手が止まる前に付けた複数の購読は、1回止まったときに1つの通知にまとまることを確かめたため。通知を受けたら、`ListAgents`の出力を`team_update.mjs`の`sync`の操作に渡し、依頼に応えずに止まっているワーカー（出力の`stalled`）だけを利用者に知らせる
@@ -276,7 +294,7 @@ Claude Codeのエージェントチームは、VS Code拡張では使えない�
 
 ### Copilotのワーカーとファイルでのやり取り
 
-`--copilot`で加えるVS CodeのChat欄のGitHub Copilotとは、`plan/.dispatch/copilot/`の受信箱と送信箱のファイルでやり取りする。Copilotには、Claude Codeのセッション間のメッセージ（`SendMessage`と`ListAgents`）が無いためである。また、Copilotはファイルの変化では動き出さない。自動化（automations）の起動は、手動とスケジュールだけである。そのため、Copilotが受信箱を読むのは、利用者が1行の指示か「続けて」を送ったときに限る。Copilotの手順（`assets/copilot-worker.md`）は、1回の依頼で1つのタスクを処理し、報告を書いたらターンを終える形にした。
+`--copilot`で加えるVS CodeのChat欄のGitHub Copilotとは、`plan/.dispatch/copilot/`の受信箱と送信箱のファイルでやり取りする。Copilotには、Claude Codeのセッション間のメッセージ（`SendMessage`と`ListAgents`）が無いためである。また、Copilotはファイルの変化では動き出さない。自動化（automations）の起動は、手動とスケジュールだけである。そのため、Copilotが受信箱を読み始めるのは、利用者が1行の指示か「続けて」を送ったときと、利用者が任意で設定したフックがターンを続けさせたときである。Copilotの手順（`assets/copilot-worker.md`）は、1回の依頼で1つのタスクを処理し、報告を書いたらターンを終える形にした。
 
 Copilotの待ち方は、2026-11-29に手元のVS Code 1.148.0のChat欄（Copilotハーネス）で試した結果で決めた。
 
@@ -284,11 +302,16 @@ Copilotの待ち方は、2026-11-29に手元のVS Code 1.148.0のChat欄（Copil
 - Copilotは、目的の分からない同じコマンドを何十回も繰り返す依頼を、安全の判断で止めた（52回目のあと）。そのため、待機の繰り返しは10回までにし、`copilot-worker.md`の冒頭に手順の目的と、待機のコマンドが受信箱を読むだけであることを書いた
 - Copilotは、`.gitignore`で除外した`plan/.dispatch/`の下のファイルを、パスを指定すれば読み書きできた。受信箱と送信箱をチームのファイルと同じ`plan/.dispatch/`の下に置き、`.gitignore`の案内を増やさない
 
-Copilotへの手順の渡し方には、リーダーが示す1行の指示（`worker.md`の絶対パスを含む）を使い、Copilotの指示のファイル（`.github/copilot-instructions.md`、`AGENTS.md`）とエージェントのフック（`.github/hooks/`）は使わない。
+Copilotへの手順の渡し方には、リーダーが示す1行の指示（`worker.md`の絶対パスを含む）を使い、Copilotの指示のファイル（`.github/copilot-instructions.md`、`AGENTS.md`）とリポジトリのフック（`.github/hooks/`）は使わない。
 
 - 指示のファイルは、Copilotへのほかの依頼にも読み込まれ、利用者がコミットするファイルに残る。Copilotハーネスでは、指示のファイルがどの依頼に読み込まれるかをドキュメントで確かめられず、読み込みを止める設定も無い
-- フック（`agentStop`で`decision: "block"`を返すと、Copilotのターンを続けさせられる）は、プレビューの機能である。リポジトリの`.github/hooks/`に置くと、Copilotへのほかの依頼にも働く
+- リポジトリのフックは、利用者がコミットするファイルに残り、Copilotへのほかの依頼にも働く
 - 1行の指示は、Claude Codeのワーカーへの招待（`worker.md`のパスを書いたメッセージ）と同じ形になる
+
+「続けて」を送る手間を減らすために、`agentStop`のフックのスクリプト（`scripts/stop_hook.mjs`）を用意し、利用者が任意で、ユーザーの設定（`~/.copilot/hooks/`）に置けるようにした。フックは、Copilotがターンを終えたあとに受信箱を待ち、メッセージが届けば`decision: "block"`を返してターンを続けさせる。
+
+- プレビューの機能で、利用者の設定を変えることにもなるので、既定の手順には含めない。リーダーは設定の有無によらず「続けて」の案内を出し、Copilotが既に動き出していれば送らなくてよいことを添える
+- ユーザーのフックは、すべてのリポジトリのCopilotのセッションで動く。スクリプトは、受信箱が無い、Copilotのワーカーのいる進行中のチームが無い、1行の指示で始めたセッションでない、のどれかに当たるか、判定できないときは、何もせずに終える
 
 受信箱と送信箱は、チームごとではなくルートに1つ置く。Copilotへの1行の指示に書くパスを、チームが変わっても同じにするためである。そのため、Copilotのワーカーはルートごとに同時に1つまでとし、チームID`copilot`は使わない（`copilot-2`にする）。
 
@@ -299,7 +322,7 @@ Copilotへの手順の渡し方には、リーダーが示す1行の指示（`wo
 - このリポジトリの決まり（Skillのディレクトリに`hooks/`を作らない）に従い、modは`mods/<name>/`に置き、`.skill`にも含めない
 - 版のずれは、`team.json`の`version`をmodが確かめ、知らない版なら表示せずに更新を促すことで扱う
 
-modは、Skillを呼んだプロンプト（`prompt.submit`の`e.command.name`が3つの呼び出し名のどれか）で自動でペインを開く（`userConfig`の`autoOpen`で無効にできる）。`team.json`の変更を知らせる仕組みがmodに無いので、ペインを開いている間、3秒ごとに読み直す。
+modは、Skillを呼んだプロンプト（`prompt.submit`の`e.command.name`が3つの呼び出し名のどれか）で自動でペインを開く（`userConfig`の`autoOpen`で無効にできる）。`join`で参加したワーカーのタブでは、自動では開かない。利用者が、ワーカーのタブでは開かないことを選んだためである。このときは表示するチームだけを覚え、`/plan-dispatch-view`で開いたときに、そのチームを表示する。`team.json`の変更を知らせる仕組みがmodに無いので、ペインを開いている間、3秒ごとに読み直す。
 
 ## frontmatterの扱い
 
