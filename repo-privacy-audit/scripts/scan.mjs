@@ -8,6 +8,9 @@
 //     コミットとタグのメッセージ、作成者・コミッター・タグの作成者、過去に置かれたファイルの名前を調べる
 //   node scan.mjs --dir <パス> [オプション]
 //     ディレクトリの中のファイルを調べる（展開した公開済みのパッケージなど）
+//   node scan.mjs --staged [--repo <パス>] [オプション]
+//     ステージした内容を調べる。足したファイルは全体を、変更したファイルは足した行だけを見る。
+//     既にコミットした行の値を、コミットのたびに指摘しないためである。コミットのメッセージと作成者は見ない
 //
 // オプション:
 //   --term <文字列>       探す語を足す（大文字と小文字を区別しない）。繰り返し指定できる
@@ -24,10 +27,11 @@ import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 
-const USAGE = `使い方: node scan.mjs [--repo <パス> | --dir <パス>] [オプション]
+const USAGE = `使い方: node scan.mjs [--repo <パス> | --dir <パス> | --staged [--repo <パス>]] [オプション]
 
   --repo <パス>         git リポジトリの全参照から辿れる全履歴を調べる（既定は現在のディレクトリ）
   --dir <パス>          ディレクトリの中のファイルを調べる（展開した公開済みのパッケージなど）
+  --staged              ステージした内容だけを調べる（足したファイルの全体と、変更したファイルの足した行）
   --term <文字列>       探す語を足す（大文字と小文字を区別しない）。繰り返し指定できる
   --terms-file <パス>   探す語を1行に1つ書いたファイル（# で始まる行と空行は読み飛ばす）
   --pattern <正規表現>  探す正規表現を足す（大文字と小文字を区別しない）。繰り返し指定できる
@@ -121,6 +125,9 @@ const CONTENT_RULES = [
   { id: "npm-token", token: true, label: "npm のトークン", severity: "高", re: /\bnpm_[A-Za-z0-9]{36}\b/g },
   { id: "pypi-token", token: true, label: "PyPI のトークン", severity: "高", re: /\bpypi-AgE[A-Za-z0-9_-]{50,}/g },
   { id: "rubygems-key", token: true, label: "RubyGems の API キー", severity: "高", re: /\brubygems_[0-9a-f]{48}\b/g },
+  // 今の形（ntn_）は、長さが変わっても見逃しにくいよう、長さに幅を持たせる。古い形（secret_）は、
+  // secret_key のような名前と区別するため、43文字ちょうどにする。
+  { id: "notion-token", token: true, label: "Notion のトークン", severity: "高", re: /\b(?:ntn_[A-Za-z0-9]{40,}|secret_[A-Za-z0-9]{43}(?![A-Za-z0-9_]))/g },
   { id: "jwt", label: "JWT", severity: "中", re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g },
   {
     id: "url-credentials", label: "URL に埋め込んだパスワード", severity: "高",
@@ -219,7 +226,7 @@ function escapeRegExp(s) {
 // 引数
 
 function parseArgs(argv) {
-  const opts = { repo: null, dir: null, terms: [], patterns: [], excludes: [], maxBytes: 2_000_000, show: false };
+  const opts = { repo: null, dir: null, staged: false, terms: [], patterns: [], excludes: [], maxBytes: 2_000_000, show: false };
   const need = (i, name) => {
     if (i >= argv.length) throw new Error(`${name} の値が無い`);
     return argv[i];
@@ -228,6 +235,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--repo") opts.repo = need(++i, a);
     else if (a === "--dir") opts.dir = need(++i, a);
+    else if (a === "--staged") opts.staged = true;
     else if (a === "--term") opts.terms.push(need(++i, a));
     else if (a === "--terms-file") {
       const lines = readFileSync(need(++i, a), "utf8").replace(/^\uFEFF/, "").split(/\r?\n/);
@@ -242,6 +250,7 @@ function parseArgs(argv) {
     else throw new Error(`知らないオプション: ${a}`);
   }
   if (opts.repo && opts.dir) throw new Error("--repo と --dir は同時に指定できない");
+  if (opts.staged && opts.dir) throw new Error("--staged と --dir は同時に指定できない");
   return opts;
 }
 
@@ -311,12 +320,14 @@ function lineFinder(text) {
   };
 }
 
-function scanText(text, rules, findings, location) {
+// keep: 一致の始まりと終わりの行を受け取り、記録するかを返す。省くと、すべて記録する。
+function scanText(text, rules, findings, location, keep = null) {
   const lineAt = lineFinder(text);
   for (const rule of rules) {
     for (const m of text.matchAll(rule.re)) {
       const verdict = rule.check ? rule.check(m) : true;
       if (!verdict) continue;
+      if (keep && !keep(lineAt(m.index), lineAt(m.index + Math.max(m[0].length - 1, 0)))) continue;
       const severity = verdict === true ? rule.severity : verdict;
       const value = rule.value ? rule.value(m) : m[0];
       const prefix = rule.prefix ? rule.prefix(m) : "";
@@ -338,7 +349,7 @@ const isBinary = (buf) => buf.subarray(0, 8000).includes(0);
 
 function makeGit(cwd) {
   return (args, { input, buffer = false, maxBuffer = 1 << 30, allowFail = false } = {}) => {
-    const r = spawnSync("git", ["-c", "core.quotePath=false", ...args], {
+    const r = spawnSync("git", ["-c", "core.quotePath=false", "-c", "diff.relative=false", ...args], {
       cwd, input, maxBuffer, ...(buffer ? {} : { encoding: "utf8" }),
     });
     if (r.error) throw new Error(`git を実行できない: ${r.error.message}`);
@@ -542,6 +553,78 @@ function annotateLocations(git, findings) {
 }
 
 // ---------------------------------------------------------------------------
+// ステージした内容
+
+const REGULAR_MODES = new Set(["100644", "100755"]);
+
+// ステージした通常のファイル。before は変更前の blob で、足したファイル（通常のファイルでなかったものを含む）では null。
+function stagedEntries(git) {
+  const fields = git(["diff", "--cached", "--raw", "-z", "--no-abbrev", "-M"]).stdout.split("\0");
+  const entries = [];
+  for (let i = 0; i < fields.length; ) {
+    const m = fields[i++].match(/^:(\d+) (\d+) ([0-9a-f]+) ([0-9a-f]+) ([A-Z])/);
+    if (!m) continue;
+    const [, oldMode, mode, before, sha, status] = m;
+    // 名前の変更とコピーは、変更前と変更後の2つのパスが続く。
+    if (status === "R" || status === "C") i += 1;
+    const path = fields[i++];
+    if (REGULAR_MODES.has(mode)) entries.push({ path, sha, before: REGULAR_MODES.has(oldMode) ? before : null });
+  }
+  return entries;
+}
+
+// 2つの blob の差分で足した行の範囲（[始まり, 終わり] の列）。利用者の git の設定で差分の形が変わらないようにする。
+function addedRanges(git, before, after) {
+  if (before === after) return [];
+  const diff = git(["diff", "-U0", "--inter-hunk-context=0", "--text", "--no-color", "--no-ext-diff", "--no-textconv", before, after]).stdout;
+  const ranges = [];
+  for (const line of diff.split("\n")) {
+    const m = line.match(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/);
+    if (!m) continue;
+    const start = Number(m[1]);
+    const count = m[2] === undefined ? 1 : Number(m[2]);
+    if (count) ranges.push([start, start + count - 1]);
+  }
+  return ranges;
+}
+
+function scanStaged(repo, opts, rules, findings) {
+  const git = makeGit(repo);
+  git(["rev-parse", "--git-dir"]);
+  const entries = stagedEntries(git);
+  const summary = [`対象: ${repo}（ステージした内容）`];
+  if (!entries.length) {
+    summary.push("ステージした通常のファイルが無い");
+    return summary;
+  }
+  const sizes = git(["cat-file", "--batch-check=%(objectsize)"], { input: `${entries.map((e) => e.sha).join("\n")}\n` }).stdout.split("\n");
+  let large = 0;
+  let excluded = 0;
+  let binary = 0;
+  const targets = [];
+  entries.forEach((e, i) => {
+    scanPath(e.path, findings, { kind: "file", path: e.path });
+    const size = Number(sizes[i]);
+    if (opts.excludes.some((re) => re.test(e.path))) excluded += 1;
+    else if (size > opts.maxBytes) large += 1;
+    else targets.push({ ...e, size });
+  });
+  for (const e of readBlobs(git, targets)) {
+    if (isBinary(e.data)) {
+      binary += 1;
+      continue;
+    }
+    // 足した行だけを取り出さず、全体に規則を当ててから絞る。前後の行にまたがる一致も見つけるためである。
+    const ranges = e.before === null ? null : addedRanges(git, e.before, e.sha);
+    const keep = ranges && ((from, to) => ranges.some(([start, end]) => from <= end && start <= to));
+    scanText(e.data.toString("utf8"), rules, findings, { kind: "file", path: e.path }, keep);
+  }
+  summary.push(`ファイル ${entries.length}（中身を調べた ${targets.length - binary}、バイナリ ${binary}、${opts.maxBytes} バイト超 ${large}、除外 ${excluded}）`);
+  summary.push("変更したファイルは、足した行だけを調べた。行の番号はステージした内容のもので、git show :<パス> で開ける");
+  return summary;
+}
+
+// ---------------------------------------------------------------------------
 // ディレクトリ
 
 function listFiles(dir) {
@@ -659,7 +742,10 @@ function main(argv) {
   const findings = new Findings(opts.show);
   let summary;
   try {
-    summary = opts.dir ? scanDir(resolve(opts.dir), opts, rules, findings) : scanRepo(resolve(opts.repo ?? "."), opts, rules, findings);
+    const repo = resolve(opts.repo ?? ".");
+    if (opts.dir) summary = scanDir(resolve(opts.dir), opts, rules, findings);
+    else if (opts.staged) summary = scanStaged(repo, opts, rules, findings);
+    else summary = scanRepo(repo, opts, rules, findings);
   } catch (e) {
     console.error(e.message);
     return 2;

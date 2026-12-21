@@ -7,7 +7,7 @@ zipを展開した3つのSkillを、1つのGitHubリポジトリ（`ngram/skills
 
 | Skill | ファイル | 作者・ライセンス | 実行に必要なもの |
 |---|---|---|---|
-| `git-commit` | `SKILL.md`、`scripts/check_message.mjs`、`assets/gitmessage` | ngram・MIT | git、Node.js 18以降。スペルの確認には`spell-check` |
+| `git-commit` | `SKILL.md`、`scripts/check_message.mjs`、`scripts/check_draft.mjs`、`scripts/check_staged.mjs`、`scripts/pr_draft.mjs`、`scripts/skill_paths.mjs`、`assets/gitmessage` | ngram・MIT | git、Node.js 18以降。スペルの確認には`spell-check`、秘密情報の検査には`repo-privacy-audit` |
 | `spell-check` | `SKILL.md`、`scripts/check_spelling.mjs` | ngram・MIT | Node.js 18以降、typos。ステージした内容の確認にはgit |
 | `japanese-tech-writing` | `SKILL.md`、`scripts/fix_spacing.mjs`、`LICENSE.txt`、`LICENSE-MIT.txt` | keiichiro shikano・Unlicense（ngram/skillsで足した部分はngram・MIT） | なし（スクリプトにはNode.js 18以降） |
 | `plan-review` | `SKILL.md` | ngram・MIT | bash、codex CLIかclaude CLI |
@@ -70,7 +70,11 @@ ZIPは添付しない。理由は次のとおり。
 ├── git-commit/
 │   ├── SKILL.md
 │   ├── README.md               インストール手順のブロックを生成する
-│   ├── scripts/check_message.mjs
+│   ├── scripts/check_message.mjs   案の書式の検査
+│   ├── scripts/check_draft.mjs     案の、textlint、綴り、書式の検査の一括の実行
+│   ├── scripts/check_staged.mjs    ステージした内容の、パスと秘密情報の検査
+│   ├── scripts/pr_draft.mjs        PRの案の作成と、タイトルと本文の取り出し
+│   ├── scripts/skill_paths.mjs     ほかのSkillのスクリプトを探す共通の処理
 │   └── assets/gitmessage
 ├── spell-check/
 │   ├── SKILL.md
@@ -93,6 +97,9 @@ ZIPは添付しない。理由は次のとおり。
 ├── scripts/package-skills.mjs  claude.ai向けのSkillごとの.skillを作るスクリプト
 ├── scripts/check-skill-updates.mjs  claude.aiに入っているSkillと最新のリリースの.skillを比べるスクリプト
 ├── tests/check_message.test.mjs
+├── tests/check_draft.test.mjs
+├── tests/check_staged.test.mjs
+├── tests/pr_draft.test.mjs
 ├── tests/check_spelling.test.mjs
 ├── tests/fix_spacing.test.mjs
 ├── tests/package-skills.test.mjs
@@ -167,6 +174,10 @@ ZIPは添付しない。理由は次のとおり。
 - `spell-check`のSkillでの、ステージしたファイルとメッセージ案、プルリクエストの本文の綴りの確認の追加（入っていれば）。英単語の綴りの誤りが、残ったまま入っていたため。一部だけステージしたファイルの誤字を直さないことと、変更していない行の誤字も直すことは、コミットに固有の決まりなので、このSkillに残した
 - 箇条書きの項目の間の空行を入れない決まりと、`check_message.mjs`でのその検査の追加。GitHubのMarkdownは、項目の間に空行が1つでもあると、その箇条書きのすべての項目を段落の間隔で表示するため。見出しの前後と、字下げしていないコードブロックの前後の空行は、箇条書きを区切るので見ない
 - 1行目を「<対象>の<変えたもの>の<変更の種類の語>」で終える決まりと、変更の種類ごとの語（追加、修正、更新、削除、利用、変更、名前の変更、移動、改善、防止、対応）の表の追加。何でも「追加」「削除」で済ませると、何をしたのかが分からないため。表は、英語のコミットの1行目を意図ごとに分けた例文集（mono0926さんのgist）の動詞の使い分けをもとにした。あわせて、対象と内容を「の、」で区切らず、2つの変更を「と、」で結ばない決まりと、`check_message.mjs`でのその検査を足した
+- 案の検査（`check_draft.mjs`）、PRの案の作成（`pr_draft.mjs`）、ステージした内容の検査（`check_staged.mjs`）のスクリプトの追加。手順の文章を読んで1つずつ実行する形では、実行し忘れと、セッションごとの検索の語の差が起きるため。案の直し方、誤検知の判断、複数のコミットのまとめ直しは、モデルに残す
+  - ほかのSkillは入っているとは限らないので、`skill_paths.mjs`で置き場所を探し、見つからなければ検査を省いて、省いたことを必ず表示する
+  - 秘密情報の規則は`git-commit`にコピーせず、`repo-privacy-audit`の`scan.mjs --staged`を使う。規則は20を超え、コピーすると、直すたびに2つのSkillを変えることになるため
+  - textlintの設定が無いリポジトリでは、`check_message.mjs`の`--spacing`で、日本語と英数字の間の空白も指摘する。`fix_spacing.mjs`は、型やラベルの後ろの必要な空白を指摘するので、案の検査には使わない
 
 ### spell-check
 
@@ -312,7 +323,7 @@ GitHubのリリースをclaude.aiに知らせる仕組みも、自動で入れ�
 pushとプルリクエストで`.github/workflows/skills.yml`が次を実行する。
 
 - `node scripts/sync-skills.mjs --check`
-- `node --test tests/*.test.mjs`（`check_message.mjs`、`check_spelling.mjs`、`fix_spacing.mjs`、`scan.mjs`、`package-skills.mjs`、`check-skill-updates.mjs`の動作確認と、`check_message.mjs`のコピーの一致の確認）。`check_spelling.mjs`のテストのために、typos 1.51.1を`pip`で入れ、`REQUIRE_TYPOS=1`を設定する
+- `node --test tests/*.test.mjs`（`check_message.mjs`、`check_draft.mjs`、`check_staged.mjs`、`pr_draft.mjs`、`check_spelling.mjs`、`fix_spacing.mjs`、`scan.mjs`、`package-skills.mjs`、`check-skill-updates.mjs`の動作確認と、`check_message.mjs`のコピーの一致の確認）。`check_spelling.mjs`のテストのために、typos 1.51.1を`pip`で入れ、`REQUIRE_TYPOS=1`を設定する
 - `claude plugin validate .`
 - `claude plugin validate mods/<name>`と`claude plugin test mods/<name>`（modごと）
 - `gh skill publish --dry-run`

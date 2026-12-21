@@ -161,3 +161,77 @@ test("使い方の誤りは終了コード2", () => {
   assert.equal(scan("--unknown").status, 2);
   assert.equal(scan("--repo", ROOT).status, 2); // git のリポジトリではない
 });
+
+test("Notion のトークンを見つけ、似た名前は出さない", () => {
+  const dir = join(ROOT, "notion");
+  mkdirSync(dir);
+  const chars = "a1B2c3D4e5".repeat(5);
+  writeFileSync(join(dir, "a.txt"), `${["ntn", chars.slice(0, 46)].join("_")}\n${["secret", chars.slice(0, 43)].join("_")}\n`);
+  const r = scan("--dir", dir);
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout.match(/\[高\] Notion のトークン/g).length, 2, r.stdout);
+
+  writeFileSync(join(dir, "a.txt"), `secret_key ntn_name ${["secret", chars.slice(0, 42)].join("_")} ${["secret", chars.slice(0, 44)].join("_")} ${["secret", chars.slice(0, 43), "x"].join("_")}\n`);
+  assert.equal(scan("--dir", dir).status, 0);
+});
+
+test("--staged は、足した行の値だけを伏せて示す", () => {
+  const dir = newRepo();
+  const other = TOKEN.replace("a1B2", "z9Y8");
+  const unstaged = TOKEN.replace("a1B2", "q7W6");
+  commit(dir, { "config.yml": `old: ${TOKEN}\nx: 1\ny: 2\n` }, "最初のコミット");
+  // 差分の形を変える設定があっても、結果は変わらない。
+  git(dir, ["config", "diff.interHunkContext", "10"]);
+  git(dir, ["config", "diff.noprefix", "true"]);
+  writeFileSync(join(dir, "config.yml"), `new: 0\nold: ${TOKEN}\nx: 1\ny: 2\n`);
+  git(dir, ["add", "-A"]);
+  assert.equal(scan("--repo", dir, "--staged").status, 0);
+
+  writeFileSync(join(dir, "config.yml"), `new: 0\nold: ${TOKEN}\nx: 1\ny: 2\nadded: ${other}\n`);
+  git(dir, ["add", "-A"]);
+  writeFileSync(join(dir, "config.yml"), `${unstaged}\n`);
+  const r = scan("--repo", dir, "--staged");
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /GitHub のトークン: ghp_…（40文字）\n {4}config\.yml:5\n/);
+  assert.equal(r.stdout.match(/GitHub のトークン/g).length, 1);
+  assert.ok(!r.stdout.includes(other));
+});
+
+test("--staged は、最初のコミットの前と、名前の変更、日本語のファイル名を扱う", () => {
+  const dir = newRepo();
+  const lines = Array.from({ length: 20 }, (_, i) => `行 ${i}`).join("\n");
+  writeFileSync(join(dir, "日本語 名.txt"), `${lines}\n${TOKEN}\n`);
+  writeFileSync(join(dir, ".env"), "X=1\n");
+  git(dir, ["add", "-A"]);
+  const first = scan("--repo", dir, "--staged");
+  assert.equal(first.status, 1, first.stderr);
+  assert.match(first.stdout, /日本語 名\.txt:21/);
+  assert.match(first.stdout, /\.env ファイル: \.env/);
+
+  git(dir, ["commit", "-q", "-m", "最初のコミット"]);
+  git(dir, ["mv", "日本語 名.txt", "新しい 名.txt"]);
+  git(dir, ["rm", "-q", ".env"]);
+  assert.equal(scan("--repo", dir, "--staged").status, 0);
+  writeFileSync(join(dir, "新しい 名.txt"), `${lines}\n${TOKEN}\n${PERSONAL}\n`);
+  git(dir, ["add", "-A"]);
+  const renamed = scan("--repo", dir, "--staged");
+  assert.match(renamed.stdout, /新しい 名\.txt:22/);
+  assert.ok(!renamed.stdout.includes("GitHub のトークン"));
+});
+
+test("--staged は、バイナリと除外したファイルの件数を示し、指定した語も探す", () => {
+  const dir = newRepo();
+  writeFileSync(join(dir, "a.bin"), Buffer.from([0, 1, 2]));
+  writeFileSync(join(dir, "b.txt"), `${TOKEN}\n`);
+  writeFileSync(join(dir, "c.txt"), "kumquat\n");
+  git(dir, ["add", "-A"]);
+  const r = scan("--repo", dir, "--staged", "--exclude", "^b\\.txt$", "--term", "kumquat");
+  assert.match(r.stdout, /ファイル 3（中身を調べた 1、バイナリ 1、2000000 バイト超 0、除外 1）/);
+  assert.match(r.stdout, /指定した語 1/);
+  assert.ok(!r.stdout.includes("GitHub のトークン"));
+});
+
+test("--staged は、ステージしたファイルが無ければ終了コード0、--dir とは同時に使えない", () => {
+  assert.equal(scan("--repo", newRepo(), "--staged").status, 0);
+  assert.equal(scan("--staged", "--dir", ROOT).status, 2);
+});
