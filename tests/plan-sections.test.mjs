@@ -48,9 +48,10 @@ test("plan-create と plan-review の必須の節の項目（必須と条件付�
 });
 
 test("plan-review が確かめる必須の節が、plan-create のテンプレートにある", () => {
-  const m = skillText("plan-review").match(/^# 必須の節を確かめる\nfor H in (.+); do$/mu);
-  assert.ok(m, "plan-review/SKILL.md に、必須の節を確かめるコードブロックが無い");
-  const headings = [...m[1].matchAll(/"([^"]+)"/gu)].map((x) => x[1]).filter((h) => h !== OLD_SECTION);
+  const script = readFileSync(join(ROOT, "plan-review", "scripts", "plan_review.sh"), "utf8").replace(/\r\n/g, "\n");
+  const m = script.match(/^ *# 必須の節を確かめる\n *for H in (.+); do$/mu);
+  assert.ok(m, "plan_review.sh に、必須の節を確かめる処理が無い");
+  const headings = [...m[1].matchAll(/"([^"]+)"/gu)].map((x) => x[1]);
   assert.equal(headings.length, 2, `必須の節を取り出せない: ${JSON.stringify(headings)}`);
 
   const template = skillText("plan-create").match(/^````markdown\n([\s\S]*?)\n````$/mu);

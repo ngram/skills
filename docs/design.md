@@ -10,7 +10,7 @@ zipを展開した3つのSkillを、1つのGitHubリポジトリ（`ngram/skills
 | `git-commit` | `SKILL.md`、`scripts/check_message.mjs`、`assets/gitmessage` | ngram・MIT | git、Node.js 18以降。スペルの確認には`spell-check` |
 | `spell-check` | `SKILL.md`、`scripts/check_spelling.mjs` | ngram・MIT | Node.js 18以降、typos。ステージした内容の確認にはgit |
 | `japanese-tech-writing` | `SKILL.md`、`scripts/fix_spacing.mjs`、`LICENSE.txt`、`LICENSE-MIT.txt` | keiichiro shikano・Unlicense（ngram/skillsで足した部分はngram・MIT） | なし（スクリプトにはNode.js 18以降） |
-| `plan-review` | `SKILL.md` | ngram・MIT | bash、codex CLIかclaude CLI |
+| `plan-review` | `SKILL.md`、`scripts/plan_review.sh` | ngram・MIT | bash、codex CLI、claude CLI、copilot CLIのどれか |
 | `plan-dispatch` | `SKILL.md`、`assets/team.json`、`assets/task.md`、`assets/worker.md` | ngram・MIT | Claude Code（同じマシンのセッション間のメッセージ。ネイティブのWindowsではv2.1.234以降） |
 
 Skillのほかに、mod（Claude Codeの画面に表示を足すフックモジュールのプラグイン）を1つ収録している。
@@ -82,6 +82,7 @@ ZIPは添付しない。理由は次のとおり。
 │   └── README.md               生成するブロックの後に、手書きの出典を置く
 ├── plan-review/
 │   ├── SKILL.md
+│   ├── scripts/plan_review.sh  準備、レビューの実行、判定、完了の表示
 │   └── README.md
 ├── plan-dispatch/
 │   ├── SKILL.md                リーダーの手順と、呼び出しの重なりの決まり
@@ -183,20 +184,25 @@ ZIPは添付しない。理由は次のとおり。
 
 - frontmatterへの`compatibility`の追加（Claude Code向けで、引数の置換と`disable-model-invocation`を使い、bashと、codex CLIかclaude CLIが要る）
 - 説明文の「ユーザーが/plan-reviewと明示的に指示したときだけ使う」は残した。`disable-model-invocation`を解さないホストでも、自動で呼ばれにくくなる
+- 準備、レビューの実行、判定、完了の表示を、`scripts/plan_review.sh`に分けた。`SKILL.md`のコードブロックをClaudeが毎回書き直すと、前の回の応答の検索などの手順が抜けることがあったため。Claudeには、指摘の仕分け、Planの修正、収束していない兆候の判断、ユーザーへの確認を残した
+  - Node.jsではなくbashで書いた。もとのコードをそのまま移せて、必要なものにNode.jsを足さずに済む。Windowsのnpmで入れた`codex`と`copilot`も、シェルの引用符の扱いを作らずに起動できる
+  - 回の番号は、最も大きい番号に1を足して決める。ファイルの数から決めると、途中の回を消したときに、既にある回を上書きするため
+  - レビューする側は、回ごとに同じ規則で選び直す。`auto`でCodexが失敗すれば、記録に従って、その日のうちは次の回からClaudeになる
+  - 呼び出しをまたぐ値は引数だけで渡し、状態のファイルは作らない。古いファイルの値を読むことを防ぐため
 - レビューする側を、Codex（`codex exec -s read-only`）とClaude（`claude -p --tools "Read,Grep,Glob" --restricted --strict-mcp-config --no-session-persistence`）から選べるようにした。選ぶ順は、引数`--reviewer`、環境変数`PLAN_REVIEW_REVIEWER`、既定の`auto`（`codex`にログイン済みならCodex、そうでなければClaude）。Codexの無いクラウドセッションでも使うためで、Claudeも、Planを書いたセッションとは文脈を共有しない別のプロセスでレビューする
   - Claudeには、読むツール（Read、Grep、Glob）だけを渡す。Codexの`-s read-only`と同じく、Planの記述をリポジトリと照らし合わせられる。ツールを1つも渡さない（`--tools ""`）と、モデルがツールを呼ぼうとしたときに終了コード1で失敗することがあった
   - `--tools`が絞るのは組み込みのツールだけなので、`--restricted`（利用者とプロジェクトの設定ファイルを読まず、ファイルのツールを作業ディレクトリの中に限る）と`--strict-mcp-config`（MCPサーバーを読み込まない）も付ける。Claude Code 2.1.302で、リポジトリの中のファイルは読めて、外のファイルは拒否されることを確かめた
   - 応答は一時ファイルに書き、0で終わり空でないときだけ`rNN_review.md`にする。0以外で終わったときは、応答をレビュー結果として扱わず、実行ログに移す。`claude -p`はエラーの文も標準出力に書き、途中で止まると途中までの応答が残るため
   - 履歴のファイル名を`rNN_review.md`と`rNN_review.log`にした。前の回の応答は、応答の無い回を飛ばしてさかのぼって探し、前の版の`rNN_codex.md`も読む
   - Claudeを`--restricted`で呼ぶので、`apiKeyHelper`など、利用者の設定ファイルで認証している環境では失敗するおそれがある（確かめていない）。SKILL.mdに、そのときの代わりの方法を書いた。クラウドセッションでは動く
-  - やり直しは、`ROUND`を1つ増やした新しい回で行う。同じ回で実行し直すと、失敗した回の実行ログが上書きされるため
+  - やり直しは、新しい回で行う。`run`は、実行するたびに新しい回を作る。同じ回で実行し直すと、失敗した回の実行ログが上書きされるため
   - `--reviewer codex`で明示したときは、`codex login status`が失敗しても中断せず、注意を出す。環境変数のAPIキーだけでCodexを使っているときに、ログインの確かめだけが失敗することがあるため
   - モデルと推論の強さの環境変数を、`PLAN_REVIEW_CODEX_*`と`PLAN_REVIEW_CLAUDE_*`に分けた。前の版の`PLAN_REVIEW_MODEL`と`PLAN_REVIEW_EFFORT`は読まない。Claudeの既定は`opus`と`high`
   - Codexの既定を、CLIの既定から`gpt-6.1-sol`と`high`に変えた。CLIの既定に任せると、CLIが古いと古いモデルになり、推論の強さも`gpt-6.1-sol`の既定の`low`になるため。`gpt-6.1-sol`は、Codex CLI 0.164.0に同梱のモデルの一覧で、優先度が最も高い（既定の）モデルである
   - Windowsでは、Codexのサンドボックスを既定で`unelevated`にした（`PLAN_REVIEW_CODEX_WINDOWS_SANDBOX`、`config`で`config.toml`に従う）。`elevated`では、Codexのデスクトップアプリが動いていると、コマンドを起動する前の準備（setup refresh）が「別のプロセスが使用中」で失敗し、Codexがリポジトリを読めないまま終了コード0で応答を返した（Windows 11、Codex CLI 0.162.1で、利用者が確かめた）。`unelevated`でも`-s read-only`の書き込みの禁止が保たれることも、利用者が確かめた。まず`config.toml`に従い、失敗したら`unelevated`でやり直す方式は、失敗する環境では毎回レビューの時間が倍になるので採らなかった。`unelevated`の隔離の弱さ（ネットワークの遮断が環境の側の対策だけで、利用者本人の権限で読む）は、READMEに書いた
   - Codexがコマンドを起動できなかった跡（`ERROR … error=exec_command failed`か`Failed to create unified exec process`で始まる行）が実行ログにあれば、判定を`UNVERIFIED`にして、ユーザーに確かめる。Codexは`helper_unknown_error`のほかにも`helper_*`の失敗の種類を持つので、種類ではなく、この2つの行の書き出しで見る。Codexは実行ログにプロンプトも書くので、プロンプトと同じ行は除いて探す。自動ではやり直さない。同じ設定でやり直しても、同じく失敗するため
   - プロンプトの出力形式に`VERDICT: UNVERIFIED`を足し、ツールのエラーでリポジトリを読めなかったときは、レビューする側がそう書くようにした。Claudeの読むツール（Read、Grep、Glob）はCodexのサンドボックスを通らないので、Claudeでは実行ログを探さず、この行だけで見る（Windowsでは確かめていない）
-  - Codexでレビューするときに、今のフォルダがgitのリポジトリでなければ、ステップ1で`git init -b main`を実行するようにした。Codexは、gitのリポジトリの外では「Not inside a trusted directory」と示して止まり、作ったばかりでまだ`git init`していないフォルダのPlanをレビューできなかったため。Codexの`--skip-git-repo-check`で確かめを外す方法は採らず、`git-commit`と同じく`git init -b main`で作る。Claudeでレビューするときは、リポジトリが無くても動くので作らない
+  - Codexでレビューするときに、今のフォルダがgitのリポジトリでなければ、レビューする側を選ぶときに`git init -b main`を実行するようにした。Codexは、gitのリポジトリの外では「Not inside a trusted directory」と示して止まり、作ったばかりでまだ`git init`していないフォルダのPlanをレビューできなかったため。Codexの`--skip-git-repo-check`で確かめを外す方法は採らず、`git-commit`と同じく`git init -b main`で作る。Claudeでレビューするときは、リポジトリが無くても動くので作らない
 - 前の版ではclaude.aiのサポート外（`metadata`の`claude-ai: unsupported`）だったが、その印を外した。claude.aiに入れると、クラウドセッションに同期され、`/plan-review:plan-review`（2026-12-16より前の同期では`/anthropic-skills:plan-review`）で呼べる。claude.aiのチャットでは、Bashと`codex`・`claude`のコマンドが無いので動かない（`compatibility`に書いた）
 
 ### japanese-tech-writing
