@@ -13,6 +13,7 @@ const ORIGINAL = "git-commit/scripts/check_message.mjs";
 // コピーの一覧。from は元のファイル（省くと check_message.mjs）、names は元のトップレベルの定義の名前、to はコピー先のファイル。
 const COPIES = [
   { names: ["WIDE_RANGES", "isFull"], to: ["readme-writing/scripts/readme_stats.mjs", "japanese-tech-writing/scripts/fix_spacing.mjs"] },
+  { names: ["isJapanese"], to: ["japanese-tech-writing/scripts/fix_spacing.mjs"] },
   { names: ["width"], to: ["readme-writing/scripts/readme_stats.mjs"] },
   {
     names: ["JAPANESE", "PREDICATE_END", "NOUN_END", "TRAILER", "predicateEnding"],

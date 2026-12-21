@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // コミットメッセージの書式を検査する。依存パッケージは無く、Node.js 18 以降の標準機能だけで動く。
 //
-// 使い方: node check_message.mjs <メッセージのファイル> [1行目の表示幅の上限（既定 72）]
+// 使い方: node check_message.mjs <メッセージのファイル> [1行目の表示幅の上限（既定 72）] [--spacing]
 //
 // 検査すること:
 //   - 1行目の表示幅（全角2桁、半角1桁）が上限を超えていないか
@@ -27,12 +27,15 @@
 //     日本語を含まない行（Co-Authored-By などのトレーラー、URL、生成元の表示）とコードブロックは見ない
 //   - 箇条書きの項目の間に空行が無いか。GitHub の Markdown は、項目の間に空行が1つでもあると、
 //     その箇条書きのすべての項目を段落の間隔で表示する。見出しの前後の空行は見ない
+//   - --spacing を付けたとき: 全角文字と、英数字かインラインコードの間に空白が無いか（「Claude Code の設定」）。
+//     型、箇条書きの記号、問題のラベル、URL の隣と、コードブロックの中は見ない。
+//     空白を入れる書き方のリポジトリもあるので、既定では見ない。textlint の設定が無いときに check_draft.mjs が付ける
 //
 // 規則に合わない行があれば、その行を示して終了コード1で終わる。
 
 import { readFileSync } from "node:fs";
 
-const USAGE = `使い方: node check_message.mjs <メッセージのファイル> [1行目の表示幅の上限（既定 72）]`;
+const USAGE = `使い方: node check_message.mjs <メッセージのファイル> [1行目の表示幅の上限（既定 72）] [--spacing]`;
 
 // 行頭の書式の記号（箇条書き、番号付きの箇条書き、見出し）。この後ろの空白は Markdown の書式に必要なので検査しない。
 const MARKER = /^(\s*(?:[-*+]|\d+\.|#+)\s+)/u;
@@ -45,6 +48,11 @@ const CODE_SPAN = /`[^`]*`/gu;
 // 前の文字の判定は Python の \b（Unicode の英数字と _ を語の文字とみなす）に合わせる。
 const GLUED_METHOD = /(?<![\p{L}\p{N}_])(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\//gu;
 const SPACED = /(\S)([ \t]+)(\S)/gu;
+// --spacing で見る空白。1文字の語の両側も見るので、左右の文字は一致に含めない。
+const GAP_BETWEEN = /(?<=(\S))[ \t]+(?=(\S))/gu;
+// 隣の空白が要らない半角の文字。英数字と、インラインコードの端のバッククォート。
+const WORD_OR_CODE = /^[A-Za-z0-9`]$/u;
+const LINK = /(?:https?|ftp):\/\/[^\s<>]+|www\.[^\s<>]+/gu;
 // 箇条書きの行頭の記号（見出しの # は含めない）。
 const BULLET = /^\s*(?:[-*+]|\d+\.)\s+/u;
 const FENCE = /^\s*(```|~~~)/u;
@@ -272,7 +280,35 @@ function spaceProblems(body) {
   return found;
 }
 
-function main(argv) {
+// 日本語として扱う全角文字。全角の絵文字と記号（U+2300〜U+2BFF、U+1F000〜U+1FAFF）は、
+// 日本語ではないので除く（「🤖 Generated」の空白は指摘しない）。
+function isJapanese(ch) {
+  const cp = ch.codePointAt(0);
+  if ((cp >= 0x2300 && cp <= 0x2bff) || (cp >= 0x1f000 && cp <= 0x1faff)) return false;
+  return isFull(ch);
+}
+
+// 全角文字と、英数字かインラインコードの間の空白を探す（--spacing）。URL の隣は、空白を除くとリンクの範囲が変わるので見ない。
+function wordSpaceProblems(body) {
+  const masked = body.replace(CODE_SPAN, (m) => `\`${"x".repeat(m.length - 2)}\``);
+  const links = [...masked.matchAll(LINK)].map((m) => [m.index, m.index + m[0].length]);
+  const inLink = (i) => links.some(([start, end]) => start <= i && i < end);
+  const found = [];
+  for (const m of masked.matchAll(GAP_BETWEEN)) {
+    const [gap, left, right] = m;
+    const end = m.index + gap.length;
+    if (!(isJapanese(left) && WORD_OR_CODE.test(right) && !inLink(end))
+      && !(WORD_OR_CODE.test(left) && isJapanese(right) && !inLink(m.index - 1))) continue;
+    const before = [...body.slice(0, m.index)].slice(-6).join("");
+    const after = [...body.slice(end)].slice(0, 6).join("");
+    found.push(`全角文字と、英数字かインラインコードの間に空白: 「${before}${gap}${after}」。空白を取る`);
+  }
+  return found;
+}
+
+function main(args) {
+  const spacing = args.includes("--spacing");
+  const argv = args.filter((a) => a !== "--spacing");
   if (argv.length < 1) {
     console.log(USAGE);
     return 2;
@@ -336,6 +372,7 @@ function main(argv) {
     if (i > 1 && m) body = body.replace(LABEL, "");
     const outsideCode = body.replace(CODE_SPAN, "");
     notes.push(...spaceProblems(outsideCode));
+    if (spacing && !fence && !inFence) notes.push(...wordSpaceProblems(body));
     for (const g of outsideCode.matchAll(GLUED_METHOD)) {
       notes.push(`HTTP のメソッドとパスがくっついている（${g[0]}…）。コマンドやパスはバッククォートで囲む`);
     }

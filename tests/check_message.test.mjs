@@ -278,3 +278,23 @@ test("1行目の「の、」「と、」を検出し、変更の種類の語で�
   r = run("feat: 案内の追加\n\n## 対応\n- `check_message.mjs`の、1行目の検査の追加\n");
   assert.equal(r.status, 0, r.stdout);
 });
+
+test("--spacing を付けると、英数字とインラインコードの隣の空白を検出する", () => {
+  for (const text of ["feat: Claude Code の設定の追加\n", "feat: 案内の追加\n\n- `git log` での確認\n", "feat: 案内の追加\n\n- 設定の `a b` の追加\n", "feat: 値 a の追加\n"]) {
+    assert.equal(run(text).status, 0, text);
+    const r = run(text, "--spacing");
+    assert.equal(r.status, 1, text);
+    assert.match(r.stdout, /英数字かインラインコードの間に空白/);
+  }
+  assert.equal(run(`fix: ${"案".repeat(36)}\n`, "80", "--spacing").status, 0);
+});
+
+test("--spacing でも、型、ラベル、URL、絵文字、コードの中の空白は見ない", () => {
+  const r = run([
+    "feat(x): 案内の追加", "", "## 問題", "",
+    "- A: 案内が無い", "- B: `案内 a の値`が無い", "", "## 対応", "",
+    "### A・B: 案内の追加", "- https://example.com/a の追加", "- Claude Codeの設定の追加", "",
+    "```", "案内 a の例", "```", "", "🤖 Generated with [Claude Code](https://claude.com/claude-code)", "",
+  ].join("\n"), "--spacing");
+  assert.equal(r.status, 0, r.stdout);
+});
