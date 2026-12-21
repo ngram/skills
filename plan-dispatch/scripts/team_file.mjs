@@ -1,18 +1,52 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 ngram
 //
-// plan-dispatch のスクリプト（team_check.mjs、team_update.mjs、team_report.mjs）が共有する、チームのファイルの読み書きと判定。
+// plan-dispatch のスクリプト（team_check.mjs、team_update.mjs、team_report.mjs、team_review.mjs、worker_report.mjs）が共有する、チームのファイルの読み書きと判定。
+// worker_report.mjs は、team_update.mjs の create が、このファイルと一緒にチームのディレクトリへコピーする。そのため、ほかのファイルを読み込まない。
 // 依存パッケージは無く、Node.js 18 以降の標準機能だけで動く。
 //
 // - 読み込み：readTeam、readTodo、tasksOf、workersOf、asksOf、summaryLines、readTaskFile、listReports
+// - タスクのファイルのパスの読み取り：toRelative、bulletsOf、pathsOfBullet、readPaths、editablePaths、changedPaths、covers、overlaps
 // - 書き込み：withLock、writeJsonAtomic（読むだけのスクリプトは、この2つを読み込まない）
 // - 判定：isActiveTask、activeTasksOf、isOpenAsk
 // - 書き方：workerLabel、taskRef、copilotLegend（報告の書き方の決まり。mod の register.tsx にも同じ書き方がある）
 //
-// team.json の形の説明は、plan-dispatch/SKILL.md の「チームのファイル」にある。
+// team.json の値（進捗のペイン（mod）も読むので、キーの名前を変えない）：
+// - version：1
+// - teamId：チームID
+// - teamLetter：チームの文字（A など）
+// - status：active（進行中）、done（完了）、stopped（中止）
+// - plan：Planのファイルのパス（タスクの説明から始めたときは空）
+// - leader、leaderRef、leaderSessionId：リーダーのセッション名、参照（ListAgents の名前の後ろの [ ] の中の値）、
+//   セッションのID（環境変数 CLAUDE_CODE_SESSION_ID の値。無ければ空）。ペインは、セッションのIDでこのタブのチームを見分ける
+// - invokedAs：リーダーが呼ばれた名前（/plan-dispatch:plan-dispatch など）
+// - maxAgents：セッションの数の上限
+// - sessionsAtStart：チームを作った時点の ListAgents のセッション名の一覧
+// - baselineStatus：チームを作った時点の git status --porcelain の行（gitのリポジトリでなければ空）
+// - workers[]：
+//   - id（WA01 など）、session（セッション名。Copilot のワーカーは copilot）、ref（参照）、sessionId（join のメッセージの2行目の値。無ければ空）
+//   - status：invited、working、idle、gone
+//   - task：担当中のタスクID（tasks[] の写し）
+//   - lastRequest：最後の依頼。kind（invite、assign、answer）、task、answered（応える報告を受けたか）、sentAt（assign と answer を送った日時）
+//   - copilotSession：Copilot のセッションのID（Copilot のワーカーだけ）
+// - tasks[]：
+//   - id（T01 など）、title（18文字以内）、status（pending、assigned、done、blocked）、worker、dependsOn
+//   - note：ワーカーの最後の報告の一言（20文字以内）。保留と、PRを閉じたときは、スクリプトが34文字以内で書く
+//   - problem（38文字以内）、approach（30文字以内）：問題と対応方針。1行で書く
+//   - delivery：実装状況。planned、implemented、committed、merged
+//   - goal：最後の段階。planned、implemented、merged。無ければ merged とする
+//   - prs、closedPrs：変更を含むPRの番号と、マージされずに閉じられたPRの番号
+//   - chain：一連のタスクの最初のタスクのID（最初のタスクにも書く）
+//   - closed：true なら、マージで終わらないタスクを Done に移す
+//   - doneAt：Done に移した日時。既に書いてあれば書き直さない。Done に移したタスクも消さない
+// - asks[]：id（Q01 など）、task（タスクIDか空）、text、askedAt、answer（答えるまで空）、answeredAt、heldAs（保留にしたときの ToDo のID）。答え済みの事項も消さない
+// - updatedAt：最後に書いた日時（ISO 8601）
+//
+// todo.json の値の説明は、plan-dispatch/SKILL.md の「ToDoの管理」にある。
 
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 // ---- 場所 ----
 
@@ -25,6 +59,13 @@ export const reportsDir = (root, teamId) => join(teamDir(root, teamId), "reports
 
 // 今の日時（UTC の ISO 8601、末尾が Z）。sentAt、doneAt などに書く。
 export const isoNow = () => new Date().toISOString();
+
+// ワーカーの報告の一言（メッセージの2行目）と、結果の要約の上限。worker.md の決まりと同じ値にする。
+export const NOTE_MAX = 20;
+export const SUMMARY_MAX = 3;
+
+// 文字数（サロゲートペアを1文字と数える）。
+export const len = (s) => [...(s ?? "")].length;
 
 // ---- 読み込み ----
 
@@ -85,6 +126,104 @@ export function readTaskFile(root, teamId, taskId) {
     return null;
   }
 }
+
+// ---- タスクのファイルのパスの読み取り ----
+
+// パスの書き方（絶対パス、バッククォート）を、ルートからの相対パス（/ 区切り）にする。ルート自身か、ルートの外なら null。
+export function toRelative(root, raw) {
+  const p = raw.replace(/`/gu, "").trim();
+  if (p === "" || /^~[\\/]/u.test(p)) return null;
+  const abs = isAbsolute(p) ? p : resolve(root, p);
+  const rel = relative(resolve(root), abs).replace(/\\/gu, "/");
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+  return rel;
+}
+
+// Markdown の節（見出しの行の正規表現）の箇条書きの行（記号を除いたもの）。within を渡すと、その「## 」の節の中だけを探す。
+export function bulletsOf(markdown, heading, within) {
+  let lines = markdown.replace(/\r\n/gu, "\n").split("\n");
+  if (within !== undefined) {
+    const s = lines.findIndex((l) => within.test(l));
+    if (s === -1) return [];
+    const e = lines.findIndex((l, i) => i > s && /^## /u.test(l));
+    lines = lines.slice(s + 1, e === -1 ? undefined : e);
+  }
+  const s = lines.findIndex((l) => heading.test(l));
+  if (s === -1) return [];
+  const level = lines[s].match(/^#+/u)[0].length;
+  const e = lines.findIndex((l, i) => i > s && new RegExp(`^#{1,${level}} `, "u").test(l));
+  return lines
+    .slice(s + 1, e === -1 ? undefined : e)
+    .filter((l) => /^\s*[-*]\s+/u.test(l))
+    .map((l) => l.replace(/^\s*[-*]\s+/u, "").trim());
+}
+
+// パスの形か。バージョンの番号（0.5.7）は外す。空白のあるものはコマンド（node scripts/x.mjs）とみなして外すが、絶対パスなら、空白のあるディレクトリの下のパスとして受け付ける。
+const isPathLike = (s) => /[./\\]/u.test(s) && !/^v?\d+(?:\.\d+)+$/u.test(s) && !/[<>*|"]/u.test(s) && (!/\s/u.test(s) || /^(?:[A-Za-z]:)?[\\/]/u.test(s));
+
+// 箇条書きの1行からパスを取り出す。取り出せなければ空。
+// 括弧（全角と半角）の外のインラインコード、インラインコードが無ければ「、」と「,」で分けた語、括弧の中のインラインコードの順に探す。
+// インラインコードの中の括弧（app/(group)/page.tsx）は、パスの一部として残す。
+export function pathsOfBullet(line) {
+  const outer = [];
+  const inner = [];
+  let rest = "";
+  let depth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    const end = c === "`" ? line.indexOf("`", i + 1) : -1;
+    if (end !== -1) {
+      (depth === 0 ? outer : inner).push(line.slice(i + 1, end).trim());
+      i = end;
+    } else if (c === "（" || c === "(") depth++;
+    else if ((c === "）" || c === ")") && depth > 0) depth--;
+    else if (depth === 0) rest += c;
+  }
+  const paths = outer.length > 0 ? outer.filter(isPathLike) : rest.split(/[、,]/u).map((x) => x.trim()).filter(isPathLike);
+  return paths.length > 0 ? paths : inner.filter(isPathLike);
+}
+
+// 箇条書きの行の一覧からパスを読む。
+// - paths：ルートからの相対パス。ルート自身は「.」、ルートの外は絶対パス（どれも / 区切り）
+// - unparsed：パスを取り出せなかった行
+// - none：「なし」の行があったか
+// 雛形の括弧だけの行（「（ワーカーが…）」）は、無いものとして扱う。
+export function readPaths(root, lines) {
+  const out = { paths: [], unparsed: [], none: false };
+  for (const line of lines) {
+    if (/^(?:なし|無し)/u.test(line)) {
+      out.none = true;
+      continue;
+    }
+    const found = pathsOfBullet(line);
+    if (found.length === 0) {
+      if (!/^（.*）$/u.test(line)) out.unparsed.push(line);
+      continue;
+    }
+    for (const raw of found) {
+      const abs = resolve(root, raw.replace(/^~(?=[\\/])/u, () => homedir()));
+      const p = abs === resolve(root) ? "." : toRelative(root, abs) ?? abs.replace(/\\/gu, "/");
+      if (!out.paths.includes(p)) out.paths.push(p);
+    }
+  }
+  return out;
+}
+
+export const editablePaths = (root, markdown) => readPaths(root, bulletsOf(markdown, /^## 編集してよいファイル\s*$/u));
+export const changedPaths = (root, markdown) => readPaths(root, bulletsOf(markdown, /^### 変えたファイル\s*$/u, /^## 結果\s*$/u));
+
+// 比べるためのパス。Windows では大文字と小文字を区別しない。
+const comparable = (p) => (process.platform === "win32" ? p.toLowerCase() : p).replace(/\/+$/u, "");
+
+// path が scope（ファイルかディレクトリ）と同じか、その下にあるか。
+export function covers(scope, path) {
+  const [s, p] = [comparable(scope), comparable(path)];
+  return s === "." ? !isAbsolute(p) : p === s || p.startsWith(`${s}/`);
+}
+export const overlaps = (a, b) => covers(a, b) || covers(b, a);
+
+// チームのファイルか。範囲の外の変更として数えない。
+export const isDispatchPath = (p) => covers("plan/.dispatch", p);
 
 // 報告のファイルの種類。mod が、リーダーのタブに届いたメッセージのうち、この種類のものを reports/ に書く。
 export const REPORT_KINDS = ["done", "blocked", "join", "decline"];

@@ -20,7 +20,9 @@
 //   resend <ワーカーID> [--kind assign|answer] [<答え>]
 //   rename <ワーカーID> [--session <セッション名>] [--ref <参照>] [--session-id <ID>] [--copilot-session <ID>]
 //   leader <セッション名> [--ref <参照>] [--session-id <ID>]
+//   sync --agents <ファイルか->
 //   add <タスクID> --title <題名> --problem <問題> --approach <対応方針> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>]
+//   new --title <題名> --problem <問題> --approach <対応方針> --body <ファイルか-> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>] [--assign <ワーカーID>] [--overlap-ok]
 //   chain <最初のタスクID> [<タスクID>...]
 //   assign <タスクID> <ワーカーID>
 //   done <タスクID> <一言>
@@ -43,7 +45,10 @@
 //   todo remove <ToDoのID> [--resume]
 //   status <active|done|stopped>
 //
-// 出力：変えた値を1行のJSONで出す。assign と answer は、続けて、送るメッセージの本文（1行目と2行目）をそのまま出す。
+// new の --body と sync の --agents は、- なら標準入力から読む。new はタスクのファイルも書く。sync は ListAgents の出力を受け取り、
+// Claude Code のセッションの記録（~/.claude/sessions/*.json。CLAUDE_CONFIG_DIR があればその下）を読むだけで書かない。
+//
+// 出力：変えた値を1行のJSONで出す。assign、answer、new --assign は、続けて、送るメッセージの本文（1行目と2行目）をそのまま出す。
 // 終了コード：0は記録した、1は引数の誤りかファイルを読み書きできない、2は決まりに反するので記録しなかった（理由を標準エラーに出す）。
 //
 // 日時（sentAt、doneAt、askedAt など）は、このスクリプトが UTC のミリ秒まで書く。
@@ -52,23 +57,32 @@
 // 先に todo.json を書き、team.json の書き込みが失敗したら todo.json を元に戻す。
 
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  NOTE_MAX,
   activeTasksOf,
   asksOf,
+  changedPaths,
   dispatchDir,
+  editablePaths,
   isActiveTask,
   isOpenAsk,
   isoNow,
+  len,
   listReports,
+  overlaps,
+  readPaths,
+  readTaskFile,
   readTeam,
   readTodo,
   reportsDir,
   tasksOf,
   teamDir,
   teamPath,
+  toRelative,
   todoPath,
   withLock,
   workersOf,
@@ -77,10 +91,11 @@ import {
 
 const USAGE = "使い方: node team_update.mjs <ルート> <チームIDか-> <操作> <引数>...（操作の一覧はスクリプトの先頭のコメント）";
 
-// 題名とタスク名の上限（進捗のペインで、行の最後の列に収めるため）と、対応方針と一言を合わせた上限（ペインの状況の行に収めるため）。
+// 題名とタスク名の上限（進捗のペインで、行の最後の列に収めるため）。
 const TITLE_MAX = 18;
-const NOTE_MAX = 38;
-// 問題と対応方針の上限（ペインの1行に収めるため。対応方針は、後ろに一言を添えるので短くする）。
+// スクリプトが書く note（保留の理由など）の上限。ペインの1行（38文字）から、ラベルの「報告: 」の4文字を引いた数。
+const WRITTEN_NOTE_MAX = 34;
+// 問題と対応方針の上限（ペインの1行に収めるため）。
 const PROBLEM_MAX = 38;
 const APPROACH_MAX = 30;
 const GOALS = ["planned", "implemented", "merged"];
@@ -91,11 +106,12 @@ const COPILOT = "copilot";
 class UsageError extends Error {}
 class RuleError extends Error {}
 
-const len = (s) => [...(s ?? "")].length;
 const cut = (s, n) => {
   const chars = [...(s ?? "")];
   return chars.length <= n ? chars.join("") : `${chars.slice(0, n - 1).join("")}…`;
 };
+// 出力の notice。知らせることが無ければ、キーを出さない。
+const noticeOf = (notices) => (notices.length > 0 ? { notice: notices.join("。") } : {});
 const list = (s) => (s === undefined || s === "" ? [] : String(s).split(/[,、]/u).map((x) => x.trim()).filter(Boolean));
 
 // ---- 引数 ----
@@ -110,6 +126,8 @@ const OPTIONS = {
   leader: { values: ["ref", "session-id"] },
   gone: { flags: ["keep"] },
   add: { values: ["title", "problem", "approach", "depends", "goal", "chain"] },
+  new: { values: ["title", "problem", "approach", "body", "depends", "goal", "chain", "assign"], flags: ["overlap-ok"] },
+  sync: { values: ["agents"] },
   check: { values: ["goal"] },
   merged: { values: ["pr"] },
   unmerged: { flags: ["close"] },
@@ -170,16 +188,33 @@ function writeTodo(root, todo) {
   writeJsonAtomic(todoPath(root), todo);
 }
 
-// team.json をロックの中で読み、fn で書き換えて書き戻す。fn の戻り値を返す。
-function updateTeam(root, teamId, fn) {
+// team.json をロックの中で読み、fn で書き換えて書き戻す。fn の戻り値を返す。書き戻せなければ、undo を呼んでから例外を投げる。
+function updateTeam(root, teamId, fn, undo = () => {}) {
   const path = teamPath(root, teamId);
   if (!existsSync(path)) throw new UsageError(`team.json が無い: ${path}`);
   return withLock(path, () => {
     const team = readTeam(root, teamId);
     const out = fn(team);
-    writeTeam(root, teamId, team);
+    try {
+      writeTeam(root, teamId, team);
+    } catch (err) {
+      undo();
+      throw err;
+    }
     return out;
   });
+}
+
+// --body と --agents の値の中身。- なら標準入力から、パスならそのファイルから読む。
+function readInput(value, what) {
+  let text;
+  try {
+    text = readFileSync(value === "-" ? 0 : value, "utf8");
+  } catch (err) {
+    throw new UsageError(`${what}を読めない（${err?.message ?? err}）`);
+  }
+  need(!text.includes("\uFFFD"), `${what}がUTF-8でない。文字コードをUTF-8にして渡す`);
+  return text.replace(/^\uFEFF/u, "").replace(/\r\n?/gu, "\n");
 }
 
 // todo.json をロックの中で読み、fn で書き換えて書き戻す。
@@ -264,12 +299,10 @@ const findWorker = (team, id) => {
 };
 const isFinished = (t) => t.status === "done" || t.closed === true;
 
-function checkNote(task, word) {
-  const room = NOTE_MAX - len(task.approach);
-  rule(
-    len(word) <= room,
-    `一言（${len(word)}文字）が長い。対応方針（${len(task.approach)}文字）と合わせて${NOTE_MAX}文字に収めるため、一言を${Math.max(room, 0)}文字以内に縮めて実行し直す`,
-  );
+// ワーカーの一言：1行で、NOTE_MAX 文字以内。
+function checkNote(word) {
+  rule(!/[\r\n]/u.test(word), "一言は1行で書く");
+  rule(len(word) <= NOTE_MAX, `一言（${len(word)}文字）が長い。${NOTE_MAX}文字以内に縮めて実行し直す`);
 }
 
 // 問題と対応方針：1行で、上限の文字数以内。value が undefined なら確かめない（省いたとき）。
@@ -330,47 +363,6 @@ function isIgnored(root, path) {
   if (r.status === 0) return true;
   if (r.status === 1) return false;
   return null;
-}
-
-// タスクのファイルのパスの書き方（絶対パス、バッククォート、括弧の注記）を、ルートからの相対パスにする。ルートの外なら null。
-function toRelative(root, raw) {
-  const p = raw.replace(/`/gu, "").trim();
-  if (p === "") return null;
-  const abs = isAbsolute(p) ? p : resolve(root, p);
-  const rel = relative(resolve(root), abs).replace(/\\/gu, "/");
-  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
-  return rel;
-}
-
-// Markdown の節（見出しの行の正規表現）の箇条書きの行（記号を除いたもの）。
-function bulletsOf(markdown, heading, within) {
-  let lines = markdown.replace(/\r\n/gu, "\n").split("\n");
-  if (within !== undefined) {
-    const s = lines.findIndex((l) => within.test(l));
-    if (s === -1) return [];
-    const e = lines.findIndex((l, i) => i > s && /^## /u.test(l));
-    lines = lines.slice(s + 1, e === -1 ? undefined : e);
-  }
-  const s = lines.findIndex((l) => heading.test(l));
-  if (s === -1) return [];
-  const level = lines[s].match(/^#+/u)[0].length;
-  const e = lines.findIndex((l, i) => i > s && new RegExp(`^#{1,${level}} `, "u").test(l));
-  return lines
-    .slice(s + 1, e === -1 ? undefined : e)
-    .filter((l) => /^\s*[-*]\s+/u.test(l))
-    .map((l) => l.replace(/^\s*[-*]\s+/u, "").trim());
-}
-
-// 箇条書きの1行からパスを取り出す。バッククォートがあればその中、無ければ括弧の注記を除いて「、」で分ける。
-function pathsOfBullet(line) {
-  const quoted = [...line.matchAll(/`([^`]+)`/gu)].map((m) => m[1]);
-  if (quoted.length > 0) return [quoted[0]];
-  return line
-    .replace(/（[^）]*）/gu, "")
-    .replace(/\([^)]*\)/gu, "")
-    .split("、")
-    .map((x) => x.trim())
-    .filter((x) => x !== "" && /[./\\]/u.test(x));
 }
 
 const taskFilePath = (root, teamId, taskId) => join(teamDir(root, teamId), "tasks", `${taskId}.md`);
@@ -533,6 +525,148 @@ ops.rename = ({ root, teamId, pos, opts }) => {
   });
 };
 
+// ListAgents の出力を読む。1行目の自分と、ほかのセッションの行（名前、参照、状態）。
+// 行の形は「<名前> [<参照>]  ·  interactive  ·  idle  ·  started …」。名前に空白や [ があるので、最初の区切り（·）の直前の [ ] を参照とする。
+function parseAgents(text, notices) {
+  let self = null;
+  const rows = [];
+  let total = 0;
+  for (const line of text.split("\n")) {
+    const me = line.match(/^This session is (.+) \[([^[\]\s]+)\] — /u);
+    if (me !== null) {
+      self = { session: me[1], ref: me[2] };
+      continue;
+    }
+    total = Math.max(total, Number(line.match(/^[^·]*sessions? \((\d+)\):\s*$/iu)?.[1] ?? 0));
+    const row = line.match(/^\s+(.+?) \[([^[\]\s]+)\]\s+·\s+(.*)$/u);
+    if (row === null || rows.some((r) => r.ref === row[2])) continue;
+    const parts = row[3].split("·").map((x) => x.trim());
+    rows.push({ session: row[1], ref: row[2], interactive: parts[0] === "interactive", idle: parts[1] === "idle" });
+  }
+  if (self === null) throw new Error("ListAgents の出力の1行目（This session is <名前> [<参照>] — …）を読み取れない。rename と leader で1人ずつ書き直す");
+  const complete = rows.length >= total;
+  if (!complete) notices.push(`ListAgents の一覧の${total}件のうち、${rows.length}件しか読み取れない。一覧が複数のページに分かれていれば、すべてをつなげて渡す`);
+  return { self, rows, complete };
+}
+
+// 動いているセッションの記録（名前、セッションのID、作業フォルダー）。公開された形式ではないので、読めなければ null を返す。
+function readSessions(notices) {
+  const dir = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions");
+  const out = [];
+  try {
+    for (const name of readdirSync(dir).filter((n) => n.endsWith(".json"))) {
+      let r;
+      try {
+        r = JSON.parse(readFileSync(join(dir, name), "utf8"));
+      } catch {
+        continue;
+      }
+      if (typeof r?.sessionId !== "string" || typeof r.name !== "string" || !Number.isInteger(r.pid)) continue;
+      try {
+        process.kill(r.pid, 0);
+      } catch (err) {
+        if (err?.code !== "EPERM") continue;
+      }
+      out.push({ session: r.name, sessionId: r.sessionId, cwd: typeof r.cwd === "string" ? r.cwd : "" });
+    }
+  } catch {
+    // ディレクトリが無い。
+  }
+  if (out.length > 0) return out;
+  notices.push(`Claude Code のセッションの記録（${dir.replace(/\\/gu, "/")}）を読めないので、参照が一致したセッションだけを扱った`);
+  return null;
+}
+
+// 依頼に応える結果が、タスクのファイルに書かれているか（依頼した日時のあとに書かれた要約があるか）。
+function hasResult(root, teamId, request) {
+  const f = readTaskFile(root, teamId, request.task);
+  if (f === null || f.summary.length === 0) return false;
+  const sentAt = Date.parse(request.sentAt ?? "");
+  return Number.isNaN(sentAt) || f.mtimeMs > sentAt;
+}
+
+// ListAgents の出力をもとに、同じセッションの名前と参照をまとめて書き直し、いないワーカー、止まったワーカー、招待の候補を出す。
+ops.sync = ({ root, teamId, pos, opts }) => {
+  need(pos.length === 0 && opts.agents, "sync --agents <ファイルか->");
+  const text = readInput(opts.agents, "ListAgents の出力（--agents）");
+  const notices = [];
+  const { self, rows, complete } = parseAgents(text, notices);
+  const sessions = readSessions(notices);
+  const only = (items, fn) => {
+    const m = items.filter(fn);
+    return m.length === 1 ? m[0] : undefined;
+  };
+  // 行のセッションの記録。同じ名前の行と記録が、どちらも1つのときだけ決まる。
+  const recordOf = (row) => (sessions !== null && only(rows, (r) => r.session === row.session) !== undefined && row.session !== self.session ? only(sessions, (x) => x.session === row.session) : undefined);
+  return updateTeam(root, teamId, (team) => {
+    const myId = process.env.CLAUDE_CODE_SESSION_ID ?? "";
+    const known = typeof team.leaderSessionId === "string" ? team.leaderSessionId : "";
+    const isLeader = myId !== "" && known !== "" ? myId === known : self.session === team.leader || (team.leaderRef && self.ref === team.leaderRef);
+    rule(isLeader, `このセッション（${self.session}）は、チーム${teamId}のリーダー（${team.leader}）でない。引き継がれているので、リーダーをやめて利用者に知らせる`);
+    const out = { op: "sync", updated: [], missing: [], unsure: [], stalled: [] };
+    if (team.leader !== self.session || team.leaderRef !== self.ref) {
+      out.updated.push({ target: "leader", from: { session: team.leader ?? "", ref: team.leaderRef ?? "" }, to: { ...self } });
+      Object.assign(team, { leader: self.session, leaderRef: self.ref });
+    }
+    const taken = new Set();
+    for (const w of workersOf(team)) {
+      if (w.session === COPILOT || w.status === "gone") continue;
+      const id = w.sessionId ?? "";
+      const row = only(rows, (r) => w.ref && r.ref === w.ref) ?? only(rows, (r) => id !== "" && recordOf(r)?.sessionId === id);
+      if (row === undefined || taken.has(row)) {
+        const alive = sessions?.some((x) => (id !== "" ? x.sessionId === id : x.session === w.session)) === true;
+        const reason =
+          sessions === null
+            ? "参照が一覧に無く、セッションの記録も読めない"
+            : alive
+              ? "動いているが、一覧のどの行かを決められない（同じ名前のセッションがあるか、一覧に出ていない）"
+              : rows.some((r) => r.session === w.session)
+                ? "同じ名前の、別のセッションがある"
+                : complete
+                  ? ""
+                  : "一覧の一部しか読み取れない";
+        if (reason === "") out.missing.push({ worker: w.id, session: w.session, tasks: activeTasksOf(team, w.id).map((t) => t.id) });
+        else out.unsure.push({ worker: w.id, session: w.session, reason });
+        continue;
+      }
+      taken.add(row);
+      if (w.session !== row.session || w.ref !== row.ref) {
+        out.updated.push({ target: w.id, from: { session: w.session, ref: w.ref ?? "" }, to: { session: row.session, ref: row.ref } });
+        Object.assign(w, { session: row.session, ref: row.ref });
+      }
+      const last = w.lastRequest;
+      if (row.idle && last?.answered === false && (last.kind === "invite" || !hasResult(root, teamId, last))) out.stalled.push({ worker: w.id, kind: last.kind, task: last.task ?? "" });
+    }
+    // 招待の候補。記録を読めなければ、別のセッションかどうかを決められないので出さない。
+    if (sessions !== null) {
+      const teams = [team, ...readTeams(root, notices).filter((t) => t.teamId !== teamId)];
+      const isMember = (row) => {
+        const sid = recordOf(row)?.sessionId;
+        const same = (session, ref, id) => (ref && ref === row.ref) || (sid !== undefined && id ? id === sid : session === row.session);
+        return teams.some((t) => same(t.leader, t.leaderRef, t.leaderSessionId) || workersOf(t).some((w) => same(w.session, w.ref, w.sessionId)));
+      };
+      const atStart = Array.isArray(team.sessionsAtStart) ? team.sessionsAtStart : [];
+      const free = rows.filter((r) => r.interactive && r.idle && !taken.has(r) && !atStart.includes(r.session) && !isMember(r));
+      const ids = workersOf(team).map((w) => w.id);
+      const prefix = `W${team.teamLetter ?? "A"}`;
+      // 名前がワーカーIDのセッション：利用者が /rename で指定したもの。いなくなったワーカーのIDは使い直せる。
+      const named = (r) => new RegExp(`^${prefix}\\d+$`, "u").test(r.session) && only(rows, (x) => x.session === r.session) !== undefined && !workersOf(team).some((w) => w.id === r.session && w.status !== "gone");
+      ids.push(...free.filter(named).map((r) => r.session));
+      out.candidates = free.map((r) => {
+        let worker = r.session;
+        if (!named(r)) {
+          worker = formatId(prefix, nextNumber(ids, prefix), ids);
+          ids.push(worker);
+        }
+        const cwd = recordOf(r)?.cwd;
+        const at = cwd ? readPaths(root, [`\`${resolve(cwd).replace(/\\/gu, "/")}/\``]).paths[0] : undefined;
+        return { worker, session: r.session, ref: r.ref, named: named(r), ...(at !== undefined ? { otherFolder: isAbsolute(at) } : {}) };
+      });
+    }
+    return { ...out, ...noticeOf(notices) };
+  });
+};
+
 // リーダーのセッション名、参照、セッションのIDを書き換える（名前が変わったとき、引き継いだとき）。
 ops.leader = ({ root, teamId, pos, opts }) => {
   need(pos.length === 1 && pos[0] !== "", "leader <セッション名> [--ref <参照>] [--session-id <ID>]");
@@ -544,74 +678,225 @@ ops.leader = ({ root, teamId, pos, opts }) => {
   });
 };
 
-ops.add = ({ root, teamId, pos, opts }) => {
-  need(pos.length === 1 && /^T\d+$/u.test(pos[0]), "add <タスクID> --title <題名> --problem <問題> --approach <対応方針> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>]");
+// タスクの題名、問題、対応方針、goal の引数を確かめる（add と new）。
+function checkTaskOptions(opts) {
   need(opts.chain === undefined || opts.chain !== "", "--chain が空");
-  const id = pos[0];
   checkTitle(opts.title, "題名（--title）");
   need(opts.problem, "問題（--problem）が無い");
   need(opts.approach, "対応方針（--approach）が無い");
   checkLine(opts.problem, PROBLEM_MAX, "問題（--problem）");
   checkLine(opts.approach, APPROACH_MAX, "対応方針（--approach）");
   need(opts.goal === undefined || GOALS.includes(opts.goal), `--goal は ${GOALS.join("、")} のどれか`);
+}
+
+// 「編集してよいファイル」のパスから goal を決める。決められなければ終了コード2。
+function goalOfEditable(root, paths) {
+  const inside = paths.filter((p) => !isAbsolute(p));
+  rule(inside.length > 0, "「編集してよいファイル」に、ルートの中のパスが無いので、goal を決められない。--goal を付ける");
+  const goal = goalOfPaths(root, inside);
+  rule(goal !== null, "git check-ignore を実行できないので、goal を決められない。--goal を付ける");
+  return goal;
+}
+
+// tasks[] にタスクを足す（add と new）。足したタスクを返す。
+function addTask(team, id, opts, goal) {
+  team.tasks = tasksOf(team);
+  rule(!team.tasks.some((t) => t.id === id), `タスク${id}は既にある`);
+  const dependsOn = list(opts.depends);
+  for (const d of dependsOn) rule(team.tasks.some((t) => t.id === d), `先に終わる必要があるタスク${d}が team.json に無い`);
+  const entry = { id, title: opts.title, status: "pending", worker: "", dependsOn, problem: opts.problem, approach: opts.approach, delivery: "planned", goal, prs: [], closed: false };
+  if (opts.chain !== undefined) {
+    rule(team.tasks.some((t) => t.id === opts.chain), `一連のタスクの元のタスク${opts.chain}が team.json に無い`);
+    entry.chain = chainRoot(team, opts.chain);
+  }
+  team.tasks.push(entry);
+  return entry;
+}
+
+ops.add = ({ root, teamId, pos, opts }) => {
+  need(pos.length === 1 && /^T\d+$/u.test(pos[0]), "add <タスクID> --title <題名> --problem <問題> --approach <対応方針> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>]");
+  const id = pos[0];
+  checkTaskOptions(opts);
   let goal = opts.goal;
   if (goal === undefined) {
     const md = readTaskMarkdown(root, teamId, id);
     rule(md !== null, `タスクのファイル（${taskFilePath(root, teamId, id)}）が無いので、goal を決められない。先にタスクのファイルを書くか、--goal を付ける`);
-    const paths = bulletsOf(md, /^## 編集してよいファイル\s*$/u)
-      .flatMap(pathsOfBullet)
-      .map((p) => toRelative(root, p))
-      .filter((p) => p !== null);
-    rule(paths.length > 0, "タスクのファイルの「編集してよいファイル」に、ルートの中のパスが無いので、goal を決められない。--goal を付ける");
-    goal = goalOfPaths(root, paths);
-    rule(goal !== null, "git check-ignore を実行できないので、goal を決められない。--goal を付ける");
+    goal = goalOfEditable(root, editablePaths(root, md).paths);
   }
   return updateTeam(root, teamId, (team) => {
-    team.tasks = tasksOf(team);
-    rule(!team.tasks.some((t) => t.id === id), `タスク${id}は既にある`);
-    const dependsOn = list(opts.depends);
-    for (const d of dependsOn) rule(team.tasks.some((t) => t.id === d), `先に終わる必要があるタスク${d}が team.json に無い`);
-    const entry = { id, title: opts.title, status: "pending", worker: "", dependsOn, problem: opts.problem, approach: opts.approach, delivery: "planned", goal, prs: [], closed: false };
-    let chain;
-    if (opts.chain !== undefined) {
-      rule(team.tasks.some((t) => t.id === opts.chain), `一連のタスクの元のタスク${opts.chain}が team.json に無い`);
-      chain = chainRoot(team, opts.chain);
-      entry.chain = chain;
-    }
-    team.tasks.push(entry);
-    return { op: "add", task: id, goal, dependsOn, ...(chain !== undefined ? { chain } : {}) };
+    const t = addTask(team, id, opts, goal);
+    return { op: "add", task: id, goal, dependsOn: t.dependsOn, ...(t.chain !== undefined ? { chain: t.chain } : {}) };
   });
 };
+
+// 割り当ての前の確認（SKILL.md の「割り当てと報告の決まり」の1〜3）。当たれば終了コード2。割り当てるワーカーを返す。
+function checkAssignable(team, t, workerId) {
+  const w = findWorker(team, workerId);
+  rule(t.status === "pending" && t.closed !== true, `タスク${t.id}は pending でない（${t.status}${t.closed ? "、closed" : ""}）。既に割り当てているか、終わっている`);
+  rule(w.status !== "gone" && w.status !== "invited", `ワーカー${workerId}に割り当てられない（${w.status}）`);
+  rule(
+    w.lastRequest?.answered !== false,
+    `ワーカー${workerId}の前の依頼（${w.lastRequest?.kind} ${w.lastRequest?.task ?? ""}）への報告を、まだ処理していない。タスクのファイルの結果の節を確かめ、報告があれば先に処理する`,
+  );
+  const busy = activeTasksOf(team, workerId);
+  rule(busy.length === 0, `ワーカー${workerId}には、ほかの担当中のタスク（${busy.map((x) => `${x.id}：${x.status}`).join("、")}）がある`);
+  const waiting = (t.dependsOn ?? []).filter((d) => {
+    const dt = tasksOf(team).find((x) => x.id === d);
+    return dt === undefined || !isFinished(dt);
+  });
+  rule(waiting.length === 0, `先に終わる必要があるタスク（${waiting.join("、")}）が終わっていない`);
+  return w;
+}
+
+// タスクをワーカーの担当にし、依頼した日時を返す。先に checkAssignable で確かめる。
+function writeAssign(t, w) {
+  const sentAt = isoNow();
+  t.status = "assigned";
+  t.worker = w.id;
+  w.task = t.id;
+  w.status = "working";
+  w.lastRequest = { kind: "assign", task: t.id, answered: false, sentAt };
+  return sentAt;
+}
+const assignMessage = (root, teamId, taskId) => [`plan-dispatch ${teamId} assign ${taskId}`, taskFilePath(root, teamId, taskId).replace(/\\/gu, "/")];
 
 ops.assign = ({ root, teamId, pos }) => {
   need(pos.length === 2, "assign <タスクID> <ワーカーID>");
   const [taskId, workerId] = pos;
   const out = updateTeam(root, teamId, (team) => {
     const t = findTask(team, taskId);
-    const w = findWorker(team, workerId);
-    // 割り当ての前の確認（SKILL.md の「割り当てと報告の決まり」の1〜3）。
-    rule(t.status === "pending" && t.closed !== true, `タスク${taskId}は pending でない（${t.status}${t.closed ? "、closed" : ""}）。既に割り当てているか、終わっている`);
-    rule(w.status !== "gone" && w.status !== "invited", `ワーカー${workerId}に割り当てられない（${w.status}）`);
-    rule(
-      w.lastRequest?.answered !== false,
-      `ワーカー${workerId}の前の依頼（${w.lastRequest?.kind} ${w.lastRequest?.task ?? ""}）への報告を、まだ処理していない。タスクのファイルの結果の節を確かめ、報告があれば先に処理する`,
-    );
-    const busy = activeTasksOf(team, workerId);
-    rule(busy.length === 0, `ワーカー${workerId}には、ほかの担当中のタスク（${busy.map((x) => `${x.id}：${x.status}`).join("、")}）がある`);
-    const waiting = (t.dependsOn ?? []).filter((d) => {
-      const dt = tasksOf(team).find((x) => x.id === d);
-      return dt === undefined || !isFinished(dt);
-    });
-    rule(waiting.length === 0, `先に終わる必要があるタスク（${waiting.join("、")}）が終わっていない`);
-    const sentAt = isoNow();
-    t.status = "assigned";
-    t.worker = workerId;
-    w.task = taskId;
-    w.status = "working";
-    w.lastRequest = { kind: "assign", task: taskId, answered: false, sentAt };
+    const sentAt = writeAssign(t, checkAssignable(team, t, workerId));
     return { op: "assign", task: taskId, worker: workerId, sentAt };
   });
-  out.message = [`plan-dispatch ${teamId} assign ${taskId}`, taskFilePath(root, teamId, taskId).replace(/\\/gu, "/")];
+  out.message = assignMessage(root, teamId, taskId);
+  return out;
+};
+
+// new の本文のうち、スクリプトが書く節と、必ず要る節。
+const WRITTEN_SECTIONS = ["目的", "先に終わる必要があるタスク", "結果"];
+const REQUIRED_SECTIONS = ["編集してよいファイル", "完了の条件", "確認の方法"];
+
+// 本文を「## 」の節に分ける。コードブロックの中の行は、見出しとみなさない。最初の見出しより前の文は intro に入れる。
+function splitBody(body) {
+  const intro = [];
+  const sections = [];
+  let fence = "";
+  for (const line of body.split("\n")) {
+    const mark = line.match(/^\s*(`{3,}|~{3,})/u)?.[1];
+    const heading = fence === "" ? line.match(/^(#{1,2})\s+(.*?)\s*$/u) : null;
+    if (fence === "") fence = mark ?? "";
+    else if (mark !== undefined && mark[0] === fence[0] && mark.length >= fence.length && line.trim() === mark) fence = "";
+    if (heading !== null) {
+      rule(heading[1] === "##", `本文に題名の見出し（${line}）がある。題名は --title で渡し、本文からは消す`);
+      sections.push({ name: heading[2], lines: [] });
+    } else (sections.at(-1)?.lines ?? intro).push(line);
+  }
+  const names = sections.map((x) => x.name);
+  const written = names.filter((n) => WRITTEN_SECTIONS.includes(n));
+  rule(written.length === 0, `本文に、スクリプトが書く節（${written.join("、")}）がある。「目的」の文は最初の見出しより前に書き、先に終わる必要があるタスクは --depends で渡す`);
+  const missing = REQUIRED_SECTIONS.filter((n) => !sections.some((x) => x.name === n && x.lines.some((l) => l.trim() !== "")));
+  rule(missing.length === 0, `本文に「## 」の節（${missing.join("、")}）が無いか、中身が空`);
+  const twice = names.filter((n, i) => names.indexOf(n) !== i);
+  rule(twice.length === 0, `本文に同じ名前の節（${twice.join("、")}）が2つ以上ある`);
+  return { intro: intro.join("\n").trim(), sections: sections.map((x) => ({ name: x.name, text: x.lines.join("\n").trim() })) };
+}
+
+// タスクのファイルの中身。注記と結果の節は、雛形（assets/task.md）から写す。
+function taskMarkdown(team, t, { intro, sections }) {
+  const template = readFileSync(join(ASSETS, "task.md"), "utf8").replace(/\r\n/gu, "\n");
+  const result = template.slice(template.search(/^## 結果$/mu));
+  const comment = template.match(/^<!--.*-->$/mu)?.[0] ?? "";
+  const depends = t.dependsOn.length === 0 ? "- なし" : t.dependsOn.map((d) => `- \`${d}\`（${findTask(team, d).title}）`).join("\n");
+  const blocks = [`# ${t.id}：${t.title}`, comment, "## 目的", `- 問題：${t.problem}\n- 対応方針：${t.approach}`, intro];
+  for (const { name, text } of sections) {
+    blocks.push(`## ${name}`, text);
+    if (name === "編集してよいファイル") blocks.push("## 先に終わる必要があるタスク", depends);
+  }
+  return `${blocks.filter((b) => b !== "").join("\n\n")}\n\n${result}`;
+}
+
+// 次のタスクの番号：team.json のタスクと、tasks/ に残っているファイルの、最も大きい番号の次。
+function nextTaskId(root, teamId, team) {
+  let files = [];
+  try {
+    files = readdirSync(join(teamDir(root, teamId), "tasks")).filter((n) => n.endsWith(".md")).map((n) => n.slice(0, -3));
+  } catch {
+    // tasks/ が無ければ、team.json だけで決める。
+  }
+  const ids = [...tasksOf(team).map((t) => t.id), ...files];
+  return formatId("T", nextNumber(ids, "T"), ids);
+}
+
+// 終わっていないタスクのうち、編集してよいファイルが重なるもの。t より先に終わるタスク（直接と間接の dependsOn）は除く。
+function findOverlaps(root, teamId, team, t, paths, notices) {
+  const before = new Set();
+  const queue = [...t.dependsOn];
+  while (queue.length > 0) {
+    const id = queue.pop();
+    if (before.has(id)) continue;
+    before.add(id);
+    queue.push(...(tasksOf(team).find((x) => x.id === id)?.dependsOn ?? []));
+  }
+  const found = [];
+  for (const other of tasksOf(team)) {
+    if (other.id === t.id || isFinished(other) || before.has(other.id)) continue;
+    const md = readTaskMarkdown(root, teamId, other.id);
+    if (md === null) {
+      notices.push(`${other.id}のタスクのファイルを読めないので、編集してよいファイルの重なりを確かめていない`);
+      continue;
+    }
+    const theirs = editablePaths(root, md);
+    if (theirs.unparsed.length > 0) notices.push(`${other.id}の編集してよいファイルに、パスを読み取れない行がある（${theirs.unparsed.join(" / ")}）`);
+    const files = paths.filter((p) => theirs.paths.some((q) => overlaps(p, q)));
+    if (files.length > 0) found.push({ id: other.id, files });
+  }
+  return found;
+}
+
+// タスクIDの決定、タスクのファイルの作成、tasks[] への追加、割り当て（--assign）を1回で行う。
+ops.new = ({ root, teamId, pos, opts }) => {
+  need(pos.length === 0, "new --title <題名> --problem <問題> --approach <対応方針> --body <ファイルか-> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>] [--assign <ワーカーID>] [--overlap-ok]");
+  checkTaskOptions(opts);
+  need(opts.body, "本文（--body）が無い");
+  need(opts.assign !== "", "--assign が空");
+  const body = splitBody(readInput(opts.body, "本文（--body）"));
+  const notices = [];
+  const { paths, unparsed } = editablePaths(root, `## 編集してよいファイル\n${body.sections.find((x) => x.name === "編集してよいファイル").text}`);
+  if (unparsed.length > 0) notices.push(`編集してよいファイルに、パスを読み取れない行がある（${unparsed.join(" / ")}）`);
+  const goal = opts.goal ?? goalOfEditable(root, paths);
+  let file = null;
+  const undo = () => {
+    if (file !== null) rmSync(file, { force: true });
+  };
+  let id;
+  const out = updateTeam(
+    root,
+    teamId,
+    (team) => {
+      id = nextTaskId(root, teamId, team);
+      const t = addTask(team, id, opts, goal);
+      const same = findOverlaps(root, teamId, team, t, paths, notices);
+      const text = same.map((x) => `${x.id}：${x.files.join("、")}`).join(" / ");
+      rule(same.length === 0 || opts["overlap-ok"] === true, `編集してよいファイルが、終わっていないタスクと重なる（${text}）。--depends でそのタスクのあとに並べるか、同じファイルの別の箇所で支障が無いときだけ --overlap-ok を付ける`);
+      if (same.length > 0) notices.push(`終わっていないタスクと重なる編集してよいファイルがある（${text}）`);
+      const w = opts.assign !== undefined ? checkAssignable(team, t, opts.assign) : null;
+      const markdown = taskMarkdown(team, t, body);
+      const path = taskFilePath(root, teamId, id);
+      mkdirSync(dirname(path), { recursive: true });
+      try {
+        writeFileSync(path, markdown, { flag: "wx" });
+      } catch (err) {
+        if (err?.code !== "EEXIST") rmSync(path, { force: true });
+        throw err;
+      }
+      file = path;
+      // 依頼した日時は、タスクのファイルを書いたあとにする（突き合わせのスクリプトが、ファイルの更新日時と比べるため）。
+      if (w !== null) writeAssign(t, w);
+      return { op: "new", task: id, file: path.replace(/\\/gu, "/"), goal, dependsOn: t.dependsOn, worker: t.worker, ...(t.chain !== undefined ? { chain: t.chain } : {}), ...noticeOf(notices) };
+    },
+    undo,
+  );
+  if (opts.assign !== undefined) out.message = assignMessage(root, teamId, id);
   return out;
 };
 
@@ -623,7 +908,7 @@ function report(kind) {
     const out = updateTeam(root, teamId, (team) => {
       const t = findTask(team, taskId);
       rule(isActiveTask(t), `タスク${taskId}は担当中でない（${t.status}${t.closed ? "、closed" : ""}）。届いたことを利用者に示し、扱いを尋ねる`);
-      checkNote(t, word);
+      checkNote(word);
       t.status = kind;
       t.note = word;
       if (kind === "done") releaseWorker(team, t);
@@ -664,17 +949,15 @@ ops.check = ({ root, teamId, pos, opts }) => {
   const taskId = pos[0];
   // 結果の節の「変えたファイル」から、goal の案を出す（実装状況の記録の2）。
   let suggested = null;
-  let notice = "";
+  const notice = [];
   if (opts.goal === undefined) {
     const md = readTaskMarkdown(root, teamId, taskId);
     rule(md !== null, `タスクのファイル（${taskFilePath(root, teamId, taskId)}）を読めない`);
-    const paths = bulletsOf(md, /^### 変えたファイル\s*$/u, /^## 結果\s*$/u)
-      .filter((l) => !/^（.*）$/u.test(l) && !/^なし/u.test(l))
-      .flatMap(pathsOfBullet)
-      .map((p) => toRelative(root, p))
-      .filter((p) => p !== null);
-    suggested = paths.length === 0 ? "none" : goalOfPaths(root, paths);
-    if (suggested === null) notice = "git check-ignore を実行できないので、goal を確かめなかった";
+    const { paths, unparsed } = changedPaths(root, md);
+    const inside = paths.filter((p) => !isAbsolute(p));
+    suggested = inside.length === 0 ? "none" : goalOfPaths(root, inside);
+    if (suggested === null) notice.push("git check-ignore を実行できないので、goal を確かめなかった");
+    if (unparsed.length > 0) notice.push(`変えたファイルのうち、パスを読み取れない行がある（${unparsed.join(" / ")}）`);
   }
   return updateTeam(root, teamId, (team) => {
     const t = findTask(team, taskId);
@@ -687,11 +970,11 @@ ops.check = ({ root, teamId, pos, opts }) => {
       if (before === "merged" && suggested !== "merged") goal = "implemented";
       else if (before !== "merged" && suggested === "merged") goal = "merged";
     }
-    if (goal !== before) notice = `goal を${before}から${goal}に書き直した`;
+    if (goal !== before) notice.push(`goal を${before}から${goal}に書き直した`);
     t.goal = goal;
     if (goal !== "planned" && (t.delivery ?? "planned") === "planned") t.delivery = "implemented";
     if (t.delivery === undefined) t.delivery = "planned";
-    return { op: "check", task: taskId, goal, delivery: t.delivery, ...(notice ? { notice } : {}) };
+    return { op: "check", task: taskId, goal, delivery: t.delivery, ...noticeOf(notice) };
   });
 };
 
@@ -764,8 +1047,7 @@ ops.unmerged = ({ root, teamId, pos, opts }) => {
       if (opts.close && t.closed !== true) {
         t.closed = true;
         t.doneAt = at;
-        // ペインの状況の行に収めるため、close --hold と同じく、対応方針と合わせて38文字に切り詰める。
-        t.note = cut(`PR #${n}を閉じた（未マージ）`, Math.max(NOTE_MAX - len(t.approach), 8));
+        t.note = cut(`PR #${n}を閉じた（未マージ）`, WRITTEN_NOTE_MAX);
         releaseWorker(team, t);
         out.closed.push(t.id);
       }
@@ -831,8 +1113,8 @@ ops.close = ({ root, teamId, pos, opts }) => {
     t.closed = true;
     t.doneAt = at;
     if (opts.hold !== undefined) {
-      // ペインの状況の行に収めるため、note は対応方針と合わせて38文字に切り詰める。理由の全文は ToDo の summary に残る。
-      t.note = cut(`${HOLD_PREFIX}${opts.hold}`, Math.max(NOTE_MAX - len(t.approach), len(HOLD_PREFIX) + 1));
+      // ペインの1行に収めるため、note は切り詰める。理由の全文は ToDo の summary に残る。
+      t.note = cut(`${HOLD_PREFIX}${opts.hold}`, WRITTEN_NOTE_MAX);
       // 問題と対応方針は、元のタスクのものを写す（タスクの add と同じ上限なので、そのまま収まる）。
       const entry = addTodo(todo, { title: cut(t.title ?? taskId, TITLE_MAX), summary: opts.hold, problem: t.problem, approach: t.approach, related: [taskId], from: taskId, fromTeam: teamId });
       out.todos = [...(out.todos ?? []), entry.id];
@@ -1046,7 +1328,8 @@ ops["todo remove"] = ({ root, pos, opts }) => {
 
 // ---- チームを作る ----
 
-const ASSETS = join(dirname(fileURLToPath(import.meta.url)), "..", "assets");
+const SCRIPTS = dirname(fileURLToPath(import.meta.url));
+const ASSETS = join(SCRIPTS, "..", "assets");
 // ほかの操作が受け付けるチームID（main の確認と同じ）。
 const TEAM_ID_RE = /^[\w.-]+$/u;
 const DEFAULT_MAX_AGENTS = 10;
@@ -1170,6 +1453,8 @@ ops.create = ({ root, pos, opts }) => {
     try {
       mkdirSync(join(dir, "tasks"));
       copyFileSync(workerMd, join(dir, "worker.md"));
+      // ワーカーは Skill を読み込まず、置き場所を知らないので、報告の検査のスクリプトを、worker.md と同じ時点の組で置く。
+      for (const name of ["worker_report.mjs", "team_file.mjs"]) copyFileSync(join(SCRIPTS, name), join(dir, name));
       const team = Object.assign(template, {
         version: 1,
         teamId,
@@ -1200,7 +1485,7 @@ ops.create = ({ root, pos, opts }) => {
       teamLetter,
       maxAgents,
       leaderSessionId: sessionId,
-      ...(notices.length > 0 ? { notice: notices.join("。") } : {}),
+      ...noticeOf(notices),
     };
   });
 };

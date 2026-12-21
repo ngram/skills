@@ -12,10 +12,16 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   activeTasksOf,
   asksOf,
+  changedPaths,
   copilotLegend,
+  covers,
+  editablePaths,
   isActiveTask,
   isOpenAsk,
   listReports,
+  overlaps,
+  pathsOfBullet,
+  readPaths,
   readTeam,
   readTodo,
   todoPath,
@@ -186,4 +192,41 @@ test("2つのプロセスが同時にロックを取って書いても、両方�
   assert.equal(d.by.filter((x) => x === "a").length, 20);
   assert.equal(existsSync(`${path}.lock`), false);
   rmSync(root, { recursive: true, force: true });
+});
+
+test("pathsOfBullet：1行の複数のファイル、括弧の注記、コマンド、インラインコードの無い行からパスを取り出す", () => {
+  const cases = [
+    ["`src/a.mjs`、`src/b.mjs`", ["src/a.mjs", "src/b.mjs"]],
+    ["`plugin.json`（`0.5.6`から`0.5.7`に、`old/x.json`は消した）", ["plugin.json"]],
+    ["`plugin.json`の`version`を`0.5.8`にした", ["plugin.json"]],
+    ["`src/a.mjs`（入れ子（`b.mjs`）の注記、`c.mjs`）と`src/d.mjs`", ["src/a.mjs", "src/d.mjs"]],
+    ["`app/(group)/page.tsx`", ["app/(group)/page.tsx"]],
+    ["`node scripts/sync-skills.mjs`で生成した`README.md`", ["README.md"]],
+    ["`C:/My Work/repo/src/a.mjs`", ["C:/My Work/repo/src/a.mjs"]],
+    ["README.md、docs/design.md（1節）, src/x.mjs", ["README.md", "docs/design.md", "src/x.mjs"]],
+    ["生成し直すファイル（`README.md`、`npm run build`）", ["README.md"]],
+    ["`src/*.mjs`", []],
+    ["このタスクのファイルの結果の節", []],
+  ];
+  for (const [line, want] of cases) assert.deepEqual(pathsOfBullet(line), want, line);
+});
+
+test("readPaths：ルートからの相対パスにそろえ、「なし」、雛形の行、読み取れない行、ルートの外を分ける", () => {
+  const root = temp();
+  const slash = (p) => p.replace(/\\/gu, "/");
+  const r = readPaths(root, [`\`${join(root, "src", "a.mjs")}\``, "`src/a.mjs`", "なし（調査だけ）", "（ワーカーが、1行に1つずつ書く）", "一時的なフォルダー", `\`${slash(join(root, "..", "outside.txt"))}\``, `\`${slash(root)}/\``]);
+  assert.deepEqual(r, { paths: ["src/a.mjs", slash(join(root, "..", "outside.txt")), "."], unparsed: ["一時的なフォルダー"], none: true });
+  const md = "## 編集してよいファイル\n\n- `src/`\n\n## 結果\n\n### 変えたファイル\n\n- `src/a.mjs`\n- 不明\n";
+  assert.deepEqual(editablePaths(root, md).paths, ["src"]);
+  assert.deepEqual(changedPaths(root, md), { paths: ["src/a.mjs"], unparsed: ["不明"], none: false });
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("covers と overlaps：同じパスか、その下。大文字と小文字は Windows だけ区別しない", () => {
+  assert.equal(covers("src/", "src/a.mjs"), true);
+  assert.equal(covers("src", "src2/a.mjs"), false);
+  assert.equal(covers("src/a.mjs", "src"), false);
+  assert.equal(overlaps("src/a.mjs", "src"), true);
+  assert.equal(covers(".", "src/a.mjs"), true);
+  assert.equal(covers("SRC", "src/a.mjs"), process.platform === "win32");
 });

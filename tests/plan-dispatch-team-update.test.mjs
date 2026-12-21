@@ -108,12 +108,15 @@ test("done：一言を書き、ワーカーを空け、delivery は変えず、�
   clean(root);
 });
 
-test("done と blocked：対応方針と合わせて38文字を超える一言と、担当中でないタスクは、終了コード2", () => {
+test("done と blocked：20文字を超えるか2行以上の一言と、担当中でないタスクは、終了コード2", () => {
   const root = setup({ workers: [worker("WA01", { status: "working", task: "T01" })], tasks: [task("T01", { status: "assigned", worker: "WA01", approach: "あ".repeat(30) }), task("T02")] });
-  const long = up(root, "done", "T01", "い".repeat(9));
+  const long = up(root, "done", "T01", "い".repeat(21));
   assert.equal(long.status, 2);
-  assert.match(long.stderr, /8文字以内に縮めて/u);
-  assert.equal(up(root, "blocked", "T01", "い".repeat(8)).status, 0);
+  assert.match(long.stderr, /20文字以内に縮めて/u);
+  assert.equal(up(root, "done", "T01", "1行目\n2行目").status, 2);
+  // 対応方針が上限の30文字でも、20文字の一言をそのまま記録する。
+  assert.equal(up(root, "blocked", "T01", "い".repeat(20)).status, 0);
+  assert.equal(T(root, "T01").note, "い".repeat(20));
   assert.equal(T(root, "T01").status, "blocked");
   assert.equal(W(root, "WA01").status, "working", "blocked では、ワーカーは作業中のまま");
   const r = up(root, "done", "T02", "済み");
@@ -162,6 +165,9 @@ test("add：題名の長さを確かめ、goal を編集してよいファイル
   assert.equal(add("T03").json.goal, "implemented");
   assert.equal(add("T04", "--goal", "implemented", "--depends", "T01,T02").json.goal, "implemented");
   assert.deepEqual(T(root, "T04"), task("T04", { approach: "方針", goal: "implemented", dependsOn: ["T01", "T02"] }));
+  // 1行に複数のファイルがあるとき、2つ目以降も見て決める。
+  writeFileSync(join(root, "plan", ".dispatch", TEAM_ID, "tasks", "T07.md"), taskMd("T07", { edit: ["`plan/20261207_x.md`、`src/a.mjs`"] }));
+  assert.equal(add("T07").json.goal, "merged");
   assert.equal(add("T01").status, 2, "同じIDは足さない");
   assert.equal(up(root, "add", "T05", "--title", "あ".repeat(19), "--problem", "p", "--approach", "a", "--goal", "merged").status, 2);
   assert.equal(add("T06").status, 2, "タスクのファイルが無く、--goal も無ければ決められない");
@@ -187,6 +193,14 @@ test("check：変えたファイルから goal を見直し、delivery を imple
   assert.equal(up(root, "check", "T02").json.goal, "merged");
   const c = up(root, "check", "T03");
   assert.equal(c.json.goal, "planned");
+  // 1行に複数のファイルがあるとき、2つ目以降も見る。読み取れない行は notice に出す。
+  writeFileSync(join(root, "plan", ".dispatch", TEAM_ID, "tasks", "T03.md"), taskMd("T03", { changed: ["`plan/20261207_y.md`、`src/a.mjs`", "ほかの1つ"] }));
+  const many = up(root, "check", "T03");
+  assert.equal(many.json.goal, "merged");
+  assert.match(many.json.notice, /読み取れない行がある（ほかの1つ）/u);
+  const back = team(root);
+  Object.assign(back.tasks[2], { goal: "planned", delivery: "planned" });
+  writeFileSync(join(root, "plan", ".dispatch", TEAM_ID, "team.json"), JSON.stringify(back));
   assert.equal(T(root, "T03").delivery, "planned", "Planを書くタスクは planned のまま");
   assert.equal(up(root, "check", "T01", "--goal", "merged").json.goal, "merged");
   clean(root);
@@ -365,6 +379,9 @@ test("hold と close --hold：保留を from 付きの ToDo にし、todo remove
   const c = up(root, "close", "T01", "--hold", "優先度が低い");
   assert.equal(c.status, 0, c.stderr);
   assert.equal(T(root, "T01").note, "保留：優先度が低い");
+  up(root, "close", "T02", "--hold", "長".repeat(40));
+  assert.equal([...T(root, "T02").note].length, 34);
+  assert.equal(run(root, "-", "todo", "remove", todo(root).todos.find((t) => t.from === "T02").id, "--resume").status, 0);
   const held = todo(root).todos.find((t) => t.from === "T01");
   assert.equal(held.id, "TD09");
   assert.equal([...held.title].length, 18);
@@ -379,10 +396,10 @@ test("hold と close --hold：保留を from 付きの ToDo にし、todo remove
   assert.equal(T(root, "T01").closed, false);
   assert.equal(T(root, "T01").status, "pending");
   assert.equal(T(root, "T01").note, undefined);
-  assert.equal(run(root, "-", "todo", "add", "--title", "新しい", "--summary", "s").json.todo, "TD10");
+  assert.equal(run(root, "-", "todo", "add", "--title", "新しい", "--summary", "s").json.todo, "TD11");
   assert.equal(run(root, "-", "todo", "remove", "TD08", "--resume").status, 0);
   assert.equal(team(root).asks[0].heldAs, undefined);
-  assert.deepEqual(todo(root).todos.map((t) => t.id), ["TD07", "TD10"]);
+  assert.deepEqual(todo(root).todos.map((t) => t.id), ["TD07", "TD11"]);
   assert.equal(run(root, "-", "todo", "remove", "TD07", "--resume").status, 2, "from の無い ToDo は戻せない");
   clean(root);
 });
@@ -578,6 +595,8 @@ test("create：Planから、雛形のキーの順で team.json を作り、worke
   );
   assert.ok(existsSync(join(r.json.dir, "worker.md")));
   assert.ok(existsSync(join(r.json.dir, "tasks")));
+  // ワーカーの報告の検査のスクリプトを、読み込むモジュールと一緒に置く。
+  for (const name of ["worker_report.mjs", "team_file.mjs"]) assert.equal(readFileSync(join(r.json.dir, name), "utf8"), readFileSync(join(dirname(SCRIPT), name), "utf8"));
   // 作ったチームに、ほかの操作がそのまま使える。
   assert.equal(run(root, r.json.teamId, "invite", "WA01", "w1").status, 0);
   clean(root);
@@ -724,5 +743,225 @@ test("同時に実行しても、両方の変更が残る", async () => {
   const codes = await Promise.all([go("ask", "T01", "Aか"), go("ask", "T02", "Bか"), go("ask", "-", "Cか"), go("ask", "-", "Dか")]);
   assert.deepEqual(codes, [0, 0, 0, 0]);
   assert.deepEqual(team(root).asks.map((a) => a.id).sort(), ["Q01", "Q02", "Q03", "Q04"]);
+  clean(root);
+});
+
+// ---- new ----
+
+const BODY = "成り立たせること。\n\n## 編集してよいファイル\n\n- `src/a.mjs`\n\n## 完了の条件\n\n- 直る\n\n## 補足\n\n```bash\n# コメント\n## 結果\n```\n\n## 確認の方法\n\n- `node x.mjs`\n";
+const tasksDir = (root) => join(root, "plan", ".dispatch", TEAM_ID, "tasks");
+function newTask(root, extra = [], { body = BODY, node = [] } = {}) {
+  const r = spawnSync(process.execPath, [...node, SCRIPT, root, TEAM_ID, "new", "--title", "新しい題名", "--problem", "困る", "--approach", "直す", "--body", "-", ...(extra.includes("--goal") ? [] : ["--goal", "merged"]), ...extra], { encoding: "utf8", input: body });
+  return { ...r, json: r.status === 0 ? JSON.parse(r.stdout.split("\n")[0]) : null, message: r.stdout.split("\n").filter(Boolean).slice(1) };
+}
+
+test("new：タスクのファイルと tasks[] を同じ内容で作り、本文のほかの節を残す", () => {
+  const root = setup({ tasks: [task("T01", { status: "done", title: "前のタスク" })] });
+  const r = newTask(root, ["--depends", "T01", "--chain", "T01"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.json, { op: "new", task: "T02", file: join(tasksDir(root), "T02.md").replace(/\\/gu, "/"), goal: "merged", dependsOn: ["T01"], worker: "", chain: "T01" });
+  assert.deepEqual(r.message, []);
+  assert.deepEqual(T(root, "T02"), task("T02", { title: "新しい題名", problem: "困る", approach: "直す", dependsOn: ["T01"], chain: "T01" }));
+  const md = readFileSync(r.json.file, "utf8");
+  assert.deepEqual(
+    md.split("\n").filter((l) => /^#{1,3} /u.test(l)),
+    ["# T02：新しい題名", "## 目的", "## 編集してよいファイル", "## 先に終わる必要があるタスク", "## 完了の条件", "## 補足", "# コメント", "## 結果", "## 確認の方法", "## 結果", "### 要約", "### 変えたファイル", "### 範囲の外で残った作業"],
+  );
+  assert.match(md, /## 目的\n\n- 問題：困る\n- 対応方針：直す\n\n成り立たせること。\n/u);
+  assert.match(md, /- `T01`（前のタスク）/u);
+  clean(root);
+});
+
+test("new：番号は team.json と残ったファイルの続きにし、T99 の次は T100 にする", () => {
+  const root = setup({ tasks: [task("T01", { status: "done" })] }, { T04: taskMd("T04") });
+  assert.equal(newTask(root).json.task, "T05");
+  writeFileSync(join(tasksDir(root), "T99.md"), taskMd("T99"));
+  assert.equal(newTask(root, ["--overlap-ok"]).json.task, "T100");
+  assert.equal(newTask(root, ["--overlap-ok"]).json.task, "T101");
+  clean(root);
+});
+
+test("new --assign：割り当てまで行い、メッセージを出す。割り当てられなければ、タスクもファイルも作らない", () => {
+  const root = setup({ workers: [worker("WA01"), worker("WA02", { status: "gone" })] });
+  const no = newTask(root, ["--assign", "WA02"]);
+  assert.equal(no.status, 2);
+  assert.match(no.stderr, /割り当てられない/u);
+  assert.deepEqual(readdirSync(tasksDir(root)), []);
+  assert.deepEqual(team(root).tasks, []);
+  const r = newTask(root, ["--assign", "WA01"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.json.worker, "WA01");
+  assert.deepEqual(r.message, [`plan-dispatch ${TEAM_ID} assign T01`, r.json.file]);
+  assert.equal(T(root, "T01").status, "assigned");
+  assert.equal(W(root, "WA01").lastRequest.task, "T01");
+  clean(root);
+});
+
+test("new：編集してよいファイルが終わっていないタスクと重なれば止め、--depends（間接も）と --overlap-ok で作れる", () => {
+  const root = setup(
+    { tasks: [task("T01"), task("T02", { dependsOn: ["T01"] }), task("T03", { status: "done" })] },
+    { T01: taskMd("T01", { edit: ["`src/`"] }), T02: taskMd("T02", { edit: ["`docs/x.md`", "文章での指定"] }), T03: taskMd("T03") },
+  );
+  const no = newTask(root);
+  assert.equal(no.status, 2);
+  assert.match(no.stderr, /T01：src\/a\.mjs/u);
+  assert.doesNotMatch(no.stderr, /T03/u);
+  assert.equal(existsSync(join(tasksDir(root), "T04.md")), false);
+  assert.equal(newTask(root, ["--depends", "T02"]).status, 0, "T01 は T02 を通して先に終わる");
+  const ok = newTask(root, ["--overlap-ok"]);
+  assert.match(ok.json.notice, /T02の編集してよいファイルに、パスを読み取れない行がある（文章での指定）/u);
+  assert.match(ok.json.notice, /重なる編集してよいファイルがある（T01：src\/a\.mjs \/ T04：src\/a\.mjs）/u);
+  clean(root);
+});
+
+test("new：本文の節の過不足と、読めない本文を止める", () => {
+  const root = setup();
+  const cases = [
+    [BODY.replace("## 確認の方法", "## 確認"), 2, /確認の方法/u],
+    [BODY.replace("- 直る", ""), 2, /完了の条件/u],
+    [`${BODY}\n## 結果\n\nx\n`, 2, /スクリプトが書く節（結果）/u],
+    [`# T09：題名\n\n${BODY}`, 2, /題名の見出し/u],
+    [`${BODY}\n## 補足\n\nx\n`, 2, /同じ名前の節（補足）/u],
+    ["", 2, /編集してよいファイル/u],
+    [Buffer.from([0x82, 0xa0]), 1, /UTF-8/u],
+  ];
+  for (const [body, status, re] of cases) {
+    const r = newTask(root, [], { body });
+    assert.equal(r.status, status, r.stderr);
+    assert.match(r.stderr, re);
+  }
+  assert.deepEqual(readdirSync(tasksDir(root)), []);
+  assert.equal(up(root, "new", "--title", "題名", "--problem", "p", "--approach", "a", "--body", join(root, "none.md")).status, 1);
+  clean(root);
+});
+
+test("new：team.json を書けなければ、作ったタスクのファイルを消す", () => {
+  const root = setup();
+  const hook = join(root, "fail.cjs");
+  writeFileSync(hook, 'const fs = require("fs"); const orig = fs.renameSync; fs.renameSync = (a, b) => { if (String(b).endsWith("team.json")) throw Object.assign(new Error("書けない"), { code: "EIO" }); return orig(a, b); }; require("module").syncBuiltinESMExports();');
+  const before = JSON.stringify(team(root));
+  const r = newTask(root, [], { node: ["--require", hook] });
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, /書けない/u);
+  assert.deepEqual(readdirSync(tasksDir(root)), []);
+  assert.equal(JSON.stringify(team(root)), before);
+  clean(root);
+});
+
+test("new：同時に実行しても、番号が重ならない", async () => {
+  const root = setup();
+  const body = join(root, "body.md");
+  writeFileSync(body, BODY);
+  const codes = await Promise.all(
+    [1, 2, 3].map((n) => new Promise((done) => spawn(process.execPath, [SCRIPT, root, TEAM_ID, "new", "--title", `題名${n}`, "--problem", "p", "--approach", "a", "--goal", "merged", "--overlap-ok", "--body", body]).on("close", done))),
+  );
+  assert.deepEqual(codes, [0, 0, 0]);
+  assert.deepEqual(team(root).tasks.map((t) => t.id), ["T01", "T02", "T03"]);
+  assert.deepEqual(readdirSync(tasksDir(root)).sort(), ["T01.md", "T02.md", "T03.md"]);
+  for (const t of team(root).tasks) assert.match(readFileSync(join(tasksDir(root), `${t.id}.md`), "utf8"), new RegExp(`^# ${t.id}：${t.title}$`, "mu"));
+  clean(root);
+});
+
+// ---- sync ----
+
+const agents = (self, rows, total = rows.length) =>
+  [`This session is ${self} — the name other sessions use to message it (it is not listed below).`, "", `Peer sessions (${total}):`, ...rows.map(([name, status = "idle"]) => `  ${name}  ·  interactive  ·  ${status}  ·  started 1d ago`), ""].join("\n");
+// セッションの記録。動いているセッションとみなされるように、pid はこのテストのプロセスのものにする。null なら記録を置かない。
+function sync(root, text, records, { id = "lead" } = {}) {
+  const config = join(root, "config");
+  rmSync(config, { recursive: true, force: true });
+  if (records !== null) {
+    mkdirSync(join(config, "sessions"), { recursive: true });
+    records.forEach(([name, sessionId, cwd = root, pid = process.pid], i) => writeFileSync(join(config, "sessions", `${i}.json`), JSON.stringify({ name, sessionId, cwd, pid })));
+  }
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_SESSION_ID: id };
+  const r = spawnSync(process.execPath, [SCRIPT, root, TEAM_ID, "sync", "--agents", "-"], { encoding: "utf8", input: text, env });
+  return { ...r, json: r.status === 0 ? JSON.parse(r.stdout) : null };
+}
+const LEAD = { leader: "leader", leaderRef: "l1", leaderSessionId: "lead", teamLetter: "A", sessionsAtStart: ["leader", "old"] };
+
+test("sync：参照の変更、/rename、両方の変更を、同じセッションなら書き直す", () => {
+  const root = setup({ ...LEAD, workers: [worker("WA01", { ref: "a1", sessionId: "s1" }), worker("WA02", { ref: "b1", sessionId: "s2" }), worker("WA03", { ref: "c1", sessionId: "s3" }), worker("WA04", { session: "copilot", ref: "", sessionId: "" }), worker("WA05", { status: "gone", ref: "e1" })] });
+  const r = sync(root, agents("boss [l2]", [["WA01 [a2]"], ["名前 [x] [b1]"], ["skills-3 [c2]"]]), [["boss", "lead"], ["WA01", "s1"], ["名前 [x]", "s2"], ["skills-3", "s3"]]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.json.updated.map((u) => [u.target, u.to.session, u.to.ref]), [["leader", "boss", "l2"], ["WA01", "WA01", "a2"], ["WA02", "名前 [x]", "b1"], ["WA03", "skills-3", "c2"]]);
+  assert.deepEqual([r.json.missing, r.json.unsure, r.json.stalled, r.json.candidates], [[], [], [], []]);
+  assert.deepEqual([team(root).leader, team(root).leaderRef, W(root, "WA03").session, W(root, "WA03").ref], ["boss", "l2", "skills-3", "c2"]);
+  assert.deepEqual(W(root, "WA04"), worker("WA04", { session: "copilot", ref: "", sessionId: "" }), "Copilotのワーカーは変えない");
+  assert.equal(sync(root, agents("boss [l2]", [["WA01 [a2]"]]), [["boss", "lead"]]).json.updated.length, 0);
+  clean(root);
+});
+
+test("sync：同じ名前が2つか、同じ名前の別のセッションなら書き換えず、いないワーカーは担当中のタスクと一緒に示す", () => {
+  const workers = [worker("WA01", { ref: "a1", sessionId: "s1" }), worker("WA02", { ref: "b1", sessionId: "s2" }), worker("WA03", { ref: "c1", sessionId: "s3", status: "working", task: "T01" })];
+  const root = setup({ ...LEAD, workers, tasks: [task("T01", { status: "assigned", worker: "WA03" })] });
+  // 動いていないプロセスの記録（WA03）は、無いものとして扱う。
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+  const records = [["leader", "lead"], ["WA01", "s1"], ["WA01", "s9"], ["WA02", "s8"], ["WA03", "s3", root, dead]];
+  const r = sync(root, agents("leader [l1]", [["WA01 [a2]"], ["WA01 [a3]"], ["WA02 [b2]", "busy"]]), records);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.json.updated, []);
+  assert.deepEqual(r.json.unsure.map((u) => u.worker), ["WA01", "WA02"]);
+  assert.match(r.json.unsure[1].reason, /別のセッション/u);
+  assert.deepEqual(r.json.missing, [{ worker: "WA03", session: "WA03", tasks: ["T01"] }]);
+  assert.deepEqual(team(root).workers, workers);
+  // 一覧の一部しか無ければ、いないとは決めない。
+  const part = sync(root, agents("leader [l1]", [["WA01 [a1]"]], 5), records);
+  assert.deepEqual(part.json.missing, []);
+  assert.match(part.json.notice, /5件のうち、1件/u);
+  clean(root);
+});
+
+test("sync：セッションの記録が無ければ、参照が一致したセッションだけを扱い、候補を出さない", () => {
+  const root = setup({ ...LEAD, workers: [worker("WA01", { ref: "a1", sessionId: "s1" }), worker("WA02", { ref: "b1", sessionId: "s2" })] });
+  const r = sync(root, agents("leader [l1]", [["新しい名前 [a1]"], ["WA02 [b2]"], ["WA03 [d1]"]]), null);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(W(root, "WA01").session, "新しい名前");
+  assert.deepEqual(r.json.unsure.map((u) => u.worker), ["WA02"]);
+  assert.equal("candidates" in r.json, false);
+  assert.match(r.json.notice, /セッションの記録/u);
+  clean(root);
+});
+
+test("sync：リーダーでないセッションは終了コード2、一覧を読み取れなければ終了コード1で、何も書かない", () => {
+  const root = setup({ ...LEAD });
+  const path = join(root, "plan", ".dispatch", TEAM_ID, "team.json");
+  const before = readFileSync(path, "utf8");
+  assert.equal(sync(root, agents("leader [l2]", []), [], { id: "other" }).status, 2);
+  assert.equal(sync(root, agents("別の名前 [l9]", []), [], { id: "" }).status, 2, "IDが無ければ、名前と参照で比べる");
+  assert.equal(sync(root, "読めない一覧\n", []).status, 1);
+  assert.equal(readFileSync(path, "utf8"), before);
+  assert.equal(sync(root, agents("leader [l2]", []), [], { id: "" }).status, 0);
+  clean(root);
+});
+
+test("sync：招待の候補に、名前がワーカーIDならそのIDを、ほかには空いている番号を振る", () => {
+  const root = setup({ ...LEAD, workers: [worker("WA01", { ref: "a1", sessionId: "s1" }), worker("WA02", { ref: "b0", sessionId: "s0", status: "gone" })] });
+  const other = join(root, "plan", ".dispatch", "other");
+  mkdirSync(other);
+  writeFileSync(join(other, "team.json"), JSON.stringify({ version: 1, teamId: "other", status: "done", leader: "x", leaderRef: "x1", workers: [worker("WB01", { ref: "f1", sessionId: "s7" })], tasks: [] }));
+  const rows = [["WA01 [a1]"], ["old [c1]"], ["tab-1 [d1]"], ["WA02 [e1]"], ["WB01 [f1]"], ["作業中 [g1]", "busy"], ["WA04 [h1]"], ["tab-2 [i1]"]];
+  const r = sync(root, agents("leader [l1]", rows), [["leader", "lead"], ["WA01", "s1"], ["tab-1", "s2"], ["WA02", "s3"], ["WA04", "s4"], ["tab-2", "s5", tmpdir()]]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.json.candidates, [
+    { worker: "WA05", session: "tab-1", ref: "d1", named: false, otherFolder: false },
+    { worker: "WA02", session: "WA02", ref: "e1", named: true, otherFolder: false },
+    { worker: "WA04", session: "WA04", ref: "h1", named: true, otherFolder: false },
+    { worker: "WA06", session: "tab-2", ref: "i1", named: false, otherFolder: true },
+  ]);
+  clean(root);
+});
+
+test("sync：止まっていて、依頼に応える報告も結果も無いワーカーを stalled に出す", () => {
+  const request = (task, kind = "assign") => ({ kind, task, answered: false, sentAt: "2026-12-07T00:00:00.000Z" });
+  const root = setup(
+    { ...LEAD, workers: [worker("WA01", { ref: "a", lastRequest: request("T01") }), worker("WA02", { ref: "b", lastRequest: request("T02") }), worker("WA03", { ref: "c", lastRequest: request("T01") }), worker("WA04", { ref: "d", lastRequest: request("", "invite") }), worker("WA05", { ref: "e", lastRequest: { ...request("T01"), answered: true } })] },
+    { T01: taskMd("T01"), T02: taskMd("T02", { changed: ["`src/a.mjs`"] }) },
+  );
+  const r = sync(root, agents("leader [l1]", [["WA01 [a]"], ["WA02 [b]"], ["WA03 [c]", "busy"], ["WA04 [d]"], ["WA05 [e]"]]), [["leader", "lead"]]);
+  assert.deepEqual(r.json.stalled, [{ worker: "WA01", kind: "assign", task: "T01" }, { worker: "WA04", kind: "invite", task: "" }]);
+  // 結果が依頼より前に書かれたものなら、応えたとみなさない。
+  utimesSync(join(tasksDir(root), "T02.md"), new Date("2026-12-06"), new Date("2026-12-06"));
+  assert.deepEqual(sync(root, agents("leader [l1]", [["WA02 [b]"]]), [["leader", "lead"]]).json.stalled, [{ worker: "WA02", kind: "assign", task: "T02" }]);
   clean(root);
 });
