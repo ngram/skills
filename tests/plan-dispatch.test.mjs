@@ -27,7 +27,7 @@ function section(text, heading) {
 const KINDS = ["invite", "join", "decline", "assign", "done", "blocked", "answer", "stop", "leader"];
 
 test("SKILL.md が、リーダーとワーカーの手順と、守る決まりの節を持つ", () => {
-  for (const h of ["引数", "チームのファイル", "メッセージの形式", "リーダーの手順", "ワーカーの手順", "呼び出しの重なりの決まり", "新しいタブの見つけ方と招待", "通知の見分け方", "ワーカーがいなくなったとき", "範囲の外の変更の見つけ方", "引き継ぎ", "守る決まり", "メッセージが届かないとき", "進捗のペイン（mod）", "ToDoの管理"]) {
+  for (const h of ["引数", "チームのファイル", "メッセージの形式", "リーダーの手順", "ワーカーの手順", "呼び出しの重なりの決まり", "新しいタブの見つけ方と招待", "通知の見分け方", "ワーカーがいなくなったとき", "完了の確認", "タスクの作成", "セッションの同期", "引き継ぎ", "守る決まり", "メッセージが届かないとき", "進捗のペイン（mod）", "ToDoの管理"]) {
     section(skill, h);
   }
   // ワーカーの手順は worker.md だけに書き、SKILL.md はそれを指す。
@@ -76,14 +76,13 @@ test("セッションの数の上限を、引数、環境変数、既定の10の
   assert.ok(m, "上限の決め方が、引数、環境変数、既定の10の順で書かれていない");
 });
 
-test("ワーカーIDにチームの文字を入れ（WA01、WB01）、タスクIDは T01 の形で、100件以上なら3桁にする", () => {
+test("ワーカーIDにチームの文字を入れ（WA01、WB01）、タスクIDは T01 の形で、100件目から3桁にする", () => {
   const files = section(skill, "チームのファイル");
   assert.match(files, /ほかの進行中のチームの`teamLetter`と重ならない最初の文字を、`A`、`B`…`Z`の順に選ぶ/u);
   assert.match(files, /`W`、チームの文字、1から始まる番号をつなげる（`WA01`、`WA02`…、2つ目のチームなら`WB01`…）/u);
   assert.match(files, /番号は2桁に0で埋め、上限（`maxAgents`）が100以上なら3桁（`WA001`）にする/u);
   assert.doesNotMatch(skill, /`W[A-Z]\d`/u);
-  assert.match(files, /`teamLetter`：チームの文字/u);
-  assert.match(files, /タスクの数が100以上なら、すべてのタスクIDを3桁（`T001`）にする/u);
+  assert.match(files, /100件目からは`T100`のように3桁になり、それまでの番号は変えない/u);
   // 古い形（worker01、W01）が残っていない。
   assert.doesNotMatch(skill, /worker0\d|`W0\d`/u);
   assert.doesNotMatch(read(SKILL_DIR, "README.md"), /`W0\d`|join <チームID> W0\d/u);
@@ -103,8 +102,7 @@ test("日時から作るチームIDは、ハイフンの無い YYYYMMDDHHMM に�
 
 test("リーダーとワーカーのセッションのIDを team.json に書き、mod がそれでこのタブのチームを選ぶ", () => {
   const files = section(skill, "チームのファイル");
-  assert.match(files, /`leaderSessionId`：リーダーのセッションのID（環境変数`CLAUDE_CODE_SESSION_ID`の値/u);
-  assert.match(files, /`sessionId`（セッションのID。`join`のメッセージの2行目から取る/u);
+  for (const key of ["leaderSessionId", "sessionId"]) assert.match(files, new RegExp(`\`${key}\``, "u"));
   assert.match(section(skill, "参加の受け付け"), /セッションのIDを、そのワーカーの`sessionId`に書く/u);
   assert.match(section(worker, "参加する"), /`printenv CLAUDE_CODE_SESSION_ID`/u);
   const mod = read(ROOT, "mods", "plan-dispatch-view", "hooks", "register.tsx");
@@ -112,18 +110,28 @@ test("リーダーとワーカーのセッションのIDを team.json に書き�
   assert.match(mod, /\.sessionId === sessionId/u);
 });
 
-test("/rename で名前が変わっても、参照から新しい名前を探して送り直す", () => {
-  const renamed = section(skill, "名前が変わったとき");
-  assert.match(renamed, /`ListAgents`のセッション名（メッセージの宛先）も変わり、古い名前では届かなくなる/u);
-  assert.match(renamed, /記録した参照と同じ参照のセッションを探して、その名前に送り直す/u);
-  assert.match(section(skill, "チームのファイル"), /`ref`（セッションの参照）/u);
+test("名前と参照が変わったら、ListAgents の出力を sync に渡して書き直し、出力の値ごとに扱う", () => {
+  const sync = section(skill, "セッションの同期");
+  assert.match(sync, /参照はVS Codeのウィンドウを読み込み直すと変わる/u);
+  assert.match(sync, /`sync --agents -`の標準入力に渡す/u);
+  // スクリプトが出す値を、すべて表に持つ。
+  const source = read(SKILL_DIR, "scripts", "team_update.mjs");
+  const keys = [...source.match(/const out = \{ op: "sync", (.*) \};/u)[1].matchAll(/(\w+): \[\]/gu)].map((m) => m[1]).concat("candidates");
+  assert.equal(keys.length, 5);
+  assert.deepEqual([...sync.matchAll(/^\| `(\w+)` \|/gmu)].map((m) => m[1]), keys);
+  // 使えないときに戻る操作。
+  assert.match(sync, /`rename`と`leader`で1人ずつ書き直す/u);
+  assert.match(section(skill, "メッセージの形式"), /「No agent named … is reachable」）ときと、.*`sync`で名前と参照を書き直してから、新しい名前に送る/u);
+  assert.match(section(skill, "リーダーの手順"), /10〜13のどれで.*先に`ListAgents`を呼び、出力を`sync`に渡して/u);
+  assert.match(section(skill, "通知の見分け方"), /`sync`の`stalled`に出たワーカーにだけ/u);
+  assert.match(section(skill, "ワーカーがいなくなったとき"), /`sync`の`missing`/u);
   const join = section(worker, "参加する");
   assert.match(join, /`\/rename <ワーカーID>`（例：`\/rename WA01`）/u);
-  assert.match(section(worker, "守ること"), /`leaderRef`と同じ参照/u);
+  assert.match(section(worker, "守ること"), /`leaderRef`（検査のスクリプトの`ref`）と同じ参照/u);
 });
 
 test("タスクの題名を18文字以内にする決まりが、リーダーの手順と雛形の task.md にある", () => {
-  assert.match(section(skill, "リーダーの手順"), /タスクの題名（`team\.json`の`title`と、タスクのファイルの見出し）は、18文字以内にする/u);
+  assert.match(section(skill, "リーダーの手順"), /タスクごとに、題名（18文字以内。/u);
   assert.match(task, /題名は18文字以内/u);
 });
 
@@ -131,11 +139,16 @@ test("ワーカーが done と blocked の2行目に一言を書き、リーダ�
   const table = section(skill, "メッセージの形式");
   assert.match(table, /\| `done` \|.*2行目に結果を一言（20文字以内）で書く/u);
   assert.match(table, /\| `blocked` \|.*2行目に理由を一言（20文字以内）で書く/u);
-  assert.match(section(skill, "チームのファイル"), /`note`（担当のワーカーの最後の報告/u);
-  const steps = section(skill, "リーダーの手順");
-  assert.match(steps, /`done`にし、メッセージの2行目の一言をタスクの`note`に書く/u);
-  assert.match(steps, /`blocked`にし、メッセージの2行目の一言をタスクの`note`に書き/u);
-  assert.match(section(worker, "割り当てられたタスクを実行する"), /2行目には、結果を一言（20文字以内/u);
+  assert.match(section(skill, "チームのファイル"), /`note`（最後の報告の一言。20文字以内）/u);
+  assert.match(section(skill, "リーダーの手順"), /一言は、メッセージの2行目をそのまま使う/u);
+  // ワーカーは、検査のスクリプトを通してから送る。検査できないときと、実行を断られたときは、検査をせずに送る。
+  const send = section(worker, "報告を送る");
+  assert.match(send, /worker_report\.mjs <タスクのファイルの絶対パス> <done\|blocked> "<一言>"/u);
+  assert.match(send, /一言は、1行で20文字以内にする/u);
+  assert.match(send, /1か、利用者が実行を断ったとき：検査をせずに、`team\.json`の`leader`に送る/u);
+  const max = Number(read(SKILL_DIR, "scripts", "team_file.mjs").match(/NOTE_MAX = (\d+)/u)[1]);
+  assert.equal(max, 20, "文書の一言の上限と、スクリプトの上限が違う");
+  assert.match(read(SKILL_DIR, "assets", "copilot-worker.md"), /20文字以内/u);
   const mod = read(ROOT, "mods", "plan-dispatch-view", "hooks", "register.tsx");
   assert.match(mod, /note: text\(t\.note\)/u);
 });
@@ -161,12 +174,15 @@ test("雛形のファイルがあり、SKILL.md がその名前で指す", () =>
   }
 });
 
-test("雛形の team.json が JSON として読め、mod と SKILL.md が使うキーを持つ", () => {
+test("雛形の team.json が JSON として読め、すべてのキーの説明が team_file.mjs にある", () => {
   const team = JSON.parse(read(SKILL_DIR, "assets", "team.json"));
+  // すべての値の説明は、team_file.mjs の先頭のコメントに置き、SKILL.md はそこを指す。
+  const values = read(SKILL_DIR, "scripts", "team_file.mjs");
+  assert.match(section(skill, "チームのファイル"), /すべての値の説明は、`scripts\/team_file\.mjs`の先頭のコメントにある/u);
   for (const key of ["version", "teamId", "teamLetter", "status", "plan", "leader", "leaderRef", "leaderSessionId", "invokedAs", "maxAgents", "sessionsAtStart", "baselineStatus", "workers", "tasks", "asks", "updatedAt"]) {
     assert.ok(key in team, `team.json に ${key} が無い`);
     // 配列のキーは `workers[]` の形で書く。
-    assert.match(section(skill, "チームのファイル"), new RegExp(`\`${key}(\\[\\])?\``, "u"), `SKILL.md に ${key} の説明が無い`);
+    assert.match(values, new RegExp(`^// - (?:\\w+、)*${key}(?:\\[\\]|、\\w+)*：`, "mu"), `team_file.mjs の先頭のコメントに ${key} の説明が無い`);
   }
   assert.ok(Array.isArray(team.workers) && Array.isArray(team.tasks));
   // mod が知っている版と、雛形の版が同じであること。
@@ -227,8 +243,8 @@ test("新しいタブを頼むときは、流用できるワーカーを先に�
   assert.doesNotMatch(section(skill, "リーダーの手順"), /何も入力しなくてよい/u);
   // 招待では、セッション名がワーカーIDと同じ候補にそのIDを振り、対応を確かめずに招待する。
   const invite = section(skill, "新しいタブの見つけ方と招待");
-  assert.match(invite, /セッション名が、このチームのまだ使われていないワーカーIDと同じ候補には、そのIDを振る/u);
-  assert.match(invite, /セッション名とワーカーIDが同じ候補は、利用者が`\/rename`でそのIDを指定したものなので、確かめずに招待し/u);
+  assert.match(invite, /`ListAgents`の出力を`sync`に渡し、`candidates`を候補とする/u);
+  assert.match(invite, /セッション名とワーカーIDが同じ候補（`named`が`true`）は、利用者が`\/rename`でそのIDを指定したものなので、確かめずに招待し/u);
   // ワーカーは、名前が既にワーカーIDなら、/rename を重ねて案内しない。
   assert.match(section(worker, "参加する"), /ワーカーIDと違うときだけ/u);
   assert.match(read(SKILL_DIR, "README.md"), /1行ずつ、2回に分けて入力する/u);
@@ -249,7 +265,7 @@ test("todo の引数でToDoを足し、タスクにしない作業と残った�
 test("タスクの問題、対応方針、実装状況、最後の段階、PR、Doneの印を SKILL.md が説明し、値を限る", () => {
   const files = section(skill, "チームのファイル");
   for (const key of ["problem", "approach", "delivery", "goal", "prs", "closed", "doneAt"]) {
-    assert.match(files, new RegExp(`  - \`${key}\`：`, "u"), `SKILL.md に tasks[].${key} の説明が無い`);
+    assert.match(files, new RegExp(`^  - (?:\`\\w+\`、)*\`${key}\`(?:、\`\\w+\`)*：`, "mu"), `SKILL.md に tasks[].${key} の説明が無い`);
   }
   assert.match(files, /`problem`：.*38文字以内/u);
   assert.match(files, /`approach`：.*30文字以内/u);
@@ -258,13 +274,10 @@ test("タスクの問題、対応方針、実装状況、最後の段階、PR、
   const goal = files.match(/  - `goal`：.*/u)[0];
   for (const value of ["planned", "implemented", "merged"]) assert.match(goal, new RegExp(`\`${value}\``, "u"));
   assert.doesNotMatch(goal, /`committed`/u, "goal に committed を入れない");
-  assert.match(files, /`note`（.*対応方針の後ろに表示する/u);
-  // ペインの方針の行（approach → note）を38文字以内に収め、超えるときはリーダーが一言を縮める。
-  assert.match(files, /`note`（.*`approach`、` → `、`note`）を38文字以内に収める。超えるときは、リーダーが一言を縮めて書く/u);
   const record = section(skill, "実装状況の記録");
   for (const when of ["`done`を受けたとき", "`blocked`を受けたとき"]) {
     const row = record.split("\n").find((l) => l.startsWith(`| ${when}`));
-    assert.match(row, /`approach`と合わせて38文字を超えるときは、一言を縮める/u, `${when}の行に一言を縮める決まりが無い`);
+    assert.match(row, /20文字以内/u, `${when}の行に一言の上限が無い`);
   }
   // ワーカーの報告の一言の上限は変えない。
   assert.match(section(skill, "メッセージの形式"), /\| `done` \|.*20文字以内/u);
@@ -280,7 +293,7 @@ test("ToDoの related は ID で書き、つないで38文字以内に収める"
 test("リーダーが実装状況を書く時点と判断を「実装状況の記録」に持ち、手順から指す", () => {
   const record = section(skill, "実装状況の記録");
   assert.match(record, /ワーカーは、これらの値を書かない/u);
-  assert.match(record, /`git check-ignore`/u);
+  assert.match(record, /gitの管理下のファイルがあれば`merged`、すべて管理外なら/u);
   assert.match(record, /`git show --name-only`/u);
   assert.match(record, /`gh pr view <番号> --json state`/u);
   assert.match(record, /`delivery`は`planned`/u);
@@ -293,12 +306,12 @@ test("リーダーが実装状況を書く時点と判断を「実装状況の�
   assert.match(record, /`delivery`を`merged`にし、`doneAt`に今の日時を書く/u);
   // closed を書く2つの時点（作業の結果の引き継ぎと、利用者の完了か保留の指示）の両方。
   assert.equal(record.match(/`closed`を`true`にし、`doneAt`に今の日時を書く/gu)?.length, 2);
-  assert.match(section(skill, "チームのファイル"), /`doneAt`：.*既に書いてあれば、書き直さない/u);
+  assert.match(read(SKILL_DIR, "scripts", "team_file.mjs"), /doneAt：.*既に書いてあれば書き直さない/u);
   assert.match(section(skill, "リーダーの手順"), /すべてのタスクが`done`になるか、`closed`が`true`（保留を含む）になったら/u);
   const steps = section(skill, "リーダーの手順");
   for (const n of ["1", "2"]) assert.match(steps, new RegExp(`「実装状況の記録」の${n}`, "u"), `リーダーの手順から「実装状況の記録」の${n}を指していない`);
   assert.match(steps, /14\. .*「実装状況の記録」/u);
-  assert.match(section(skill, "進行中のチームへのタスクの追加"), /「実装状況の記録」の1/u);
+  assert.match(section(skill, "進行中のチームへのタスクの追加"), /`new`でタスクを作る（「タスクの作成」）/u);
 });
 
 test("すべてのタスクが終わってもチームを閉じず、利用者に頼まれたときだけ閉じる", () => {
@@ -408,13 +421,13 @@ test("SKILL.md が --copilot と、Copilotのワーカーの準備、招待、�
   assert.match(copilot, /受信箱に`stop`/u);
   for (const code of ["0", "1", "2"]) assert.match(copilot, new RegExp(`終了コード${code}`, "u"));
   // 既存の手順の、ListAgents による在席の確かめと ref の補完から、Copilot のワーカーを外す。
-  assert.match(section(skill, "リーダーの手順"), /Copilotのワーカー（`session`が`copilot`）は`ListAgents`に出ないので、この確かめから除く/u);
+  assert.match(section(skill, "リーダーの手順"), /Copilotのワーカーは`ListAgents`に出ないので、`sync`の対象にならない/u);
   assert.match(section(skill, "リーダーの手順"), /開いてもらうタブの数は、ワーカーの数から1を引いた数/u);
   assert.match(section(skill, "参加の受け付け"), /Copilotのワーカーは、`ref`と`sessionId`を空のままにする/u);
 });
 
 test("Copilot のセッションが切れたとき、状態のスクリプトで確かめ、待機を始め直し、場面ごとに対処する", () => {
-  assert.match(section(skill, "チームのファイル"), /`copilotSession`（Copilotのワーカーだけ。CopilotのセッションのID/u);
+  assert.match(section(skill, "チームのファイル"), /`copilotSession`（Copilotのワーカーだけ）/u);
   const copilot = section(skill, "Copilotのワーカー");
   assert.match(copilot, /scripts\/copilot_status\.mjs/u);
   // リーダーは、送信箱の待機に --mark を付け、状態のスクリプトが待機の停止を見分けられるようにする。
@@ -506,34 +519,28 @@ test("割り当ての前に、前の報告の処理、ほかの担当中のタ�
   // 手順の10、11の4、タスクの追加の3から、確認を指す。
   const steps = section(skill, "リーダーの手順");
   assert.match(steps.split("\n").find((l) => l.startsWith("10. ")), /割り当ての前の確認/u);
-  assert.match(steps, /4\. 先に終わる必要があるタスクがすべて終わったタスクを、空いているワーカーに割り当てる（割り当ての前の確認と/u);
+  assert.match(steps, /4\. `unblocked`のタスクを、空いているワーカーに割り当てる（割り当ての前の確認と/u);
   assert.match(section(skill, "進行中のチームへのタスクの追加"), /割り当ての前の確認/u);
 });
 
 test("assign と answer の sentAt を、記録のスクリプトがミリ秒まで書き、team.json に書いてから送る", () => {
-  assert.match(section(skill, "チームのファイル"), /`lastRequest`（最後の依頼。`kind`、`task`、`answered`、`sentAt`/u);
+  assert.match(section(skill, "チームのファイル"), /`lastRequest`（最後の依頼の`kind`、`task`、`answered`、`sentAt`）/u);
   const sent = section(skill, "依頼の日時");
-  assert.match(sent, /UTCのISO 8601、ミリ秒まで/u);
-  assert.match(sent, /リーダーが推測で書かず、スクリプトが書く/u);
-  assert.match(sent, /タスクのファイルを書き終えてから`assign`を実行し、`team\.json`に`lastRequest`（`sentAt`を含む）を書いてから、出力されたメッセージで依頼を送る/u);
+  assert.match(sent, /タスクのファイルを書き終えてから`assign`を実行し、記録してから、出力されたメッセージで依頼を送る/u);
   assert.doesNotMatch(sent, /node -e/u, "日時をリーダーがコマンドで取る手順が残っている");
   const steps = section(skill, "リーダーの手順");
-  assert.match(steps, /`kind`は`assign`、`answered`は`false`、`sentAt`は送る日時/u);
-  // 12は、team.json を書き直してから answer を送る順にする。
+  // 12は、記録してから answer を送る順にする。
   const step12 = steps.split("\n").find((l) => l.startsWith("12. "));
-  assert.ok(step12.indexOf("`sentAt`は送る日時）に書き直してから") < step12.indexOf("`answer`のメッセージとして"), "12で、answer を送ってから team.json を書いている");
+  assert.match(step12, /先に`answer <タスクID> \[<答え>\]`で記録してから、.*`answer`のメッセージとして/u);
 });
 
 test("担当中のタスクへの報告は lastRequest に対応しなくても処理し、割り込みの報告はすぐに記録する", () => {
   const accept = section(skill, "報告の受け付け方");
   assert.match(accept, /送り主の担当中のタスクへのものなら、`lastRequest`に対応しなくても処理する/u);
-  assert.match(accept, /`lastRequest\.answered`を`true`にするのは、そのタスクが`lastRequest\.task`と同じときだけ/u);
-  assert.match(accept, /ワーカーの`task`がそのタスクのときだけ/u);
-  const step11 = section(skill, "リーダーの手順").split("\n").find((l) => l.startsWith("    3. `team.json`のタスクを`done`にし"));
-  assert.match(step11, /ワーカーの`task`がこのタスクなら/u);
+  assert.match(accept, /ワーカーが別のタスクを作業中なら、スクリプトがその記録を残す/u);
   const interrupt = section(skill, "割り込んで届いた報告");
-  assert.match(interrupt, /その作業に戻る前に、`done`の操作で記録する。スクリプトが、タスクの`status`を`done`に/u);
-  assert.match(interrupt, /`delivery`は書き換えず、`planned`のまま残す/u);
+  assert.match(interrupt, /その作業に戻る前に、`done`の操作で記録する/u);
+  assert.match(interrupt, /このとき`check`は実行しない/u);
   assert.match(interrupt, /`unchecked-done`/u);
   // Copilot の報告を捨てる条件を狭め、担当中のタスクへの報告は処理する。
   const copilot = section(skill, "Copilotのワーカー");
@@ -547,7 +554,7 @@ test("参加し直しと、作業中のタスクの保留では、ワーカー�
   assert.match(join, /担当中のタスク（「割り当てと報告の決まり」）があるワーカーの参加し直し/u);
   assert.match(join, /`idle`にせず、`answered`も`true`にしない/u);
   assert.match(join, /`resend <ワーカーID>`で依頼を送り直す/u);
-  assert.match(section(skill, "実装状況の記録"), /`closed`を`true`にしたとき、担当のワーカーの`task`が同じタスクなら、ワーカーの`task`を空にし、`status`を`idle`にし、`lastRequest\.answered`を`true`にする/u);
+  assert.match(section(skill, "実装状況の記録"), /`close`の操作は、担当のワーカーも空いた状態にするので、報告を待つときは、報告を受けてから実行する/u);
 });
 
 test("突き合わせのスクリプトの使い方、実行する時機、ずれの直し方を SKILL.md に書く", () => {
@@ -583,12 +590,12 @@ test("閉じたPRは利用者に尋ねて unmerged で外し、一連のタス�
   assert.match(line(5), /Doneにするなら`--close`を付ける/u);
   assert.doesNotMatch(line(5), /`prs`から外し、利用者に示す/u);
   // 一連のタスク：add --chain で結び付け、merged が閉じ、残ったタスクは chain-unclosed から chain で閉じる。
-  assert.match(line(8), /`add --chain <最初のタスクID>`を付けて、`chain`で結び付ける/u);
+  assert.match(line(8), /`new --chain <最初のタスクID>`を付けて、`chain`で結び付ける/u);
   assert.match(line(8), /同じ`chain`に終わっていないタスクがあれば、どれも閉じずに/u);
   assert.match(line(8), /`chain-unclosed`で見つかるので、`chain <最初のタスクID>`で閉じる/u);
   assert.match(section(skill, "進行中のチームへのタスクの追加"), /Planのタスクから続くタスク（Planへの答えの反映、実装、Planの修正など）なら、`--chain <最初のタスクID>`を付ける/u);
   const values = section(skill, "チームのファイル");
-  assert.match(values, /^ {2}- `closedPrs`：/mu);
+  assert.match(values, /^ {2}- `prs`、`closedPrs`：/mu);
   assert.match(values, /^ {2}- `chain`：/mu);
 });
 
@@ -605,21 +612,14 @@ test("記録のスクリプトの使い方と、すべての操作を SKILL.md �
   const source = read(SKILL_DIR, "scripts", "team_update.mjs");
   const ops = [...source.matchAll(/^\/\/ {3}(todo (?:add|remove)|[a-z]+) /gmu)].map((m) => m[1]);
   assert.ok(ops.length >= 20, `スクリプトの操作を読み取れない: ${ops.join(", ")}`);
-  const rows = [...record.matchAll(/^\| `([a-z ]+)` \|/gmu)].map((m) => m[1]);
+  const rows = [...record.slice(0, record.indexOf("### タスクの作成")).matchAll(/^\| `([a-z ]+)` \|/gmu)].map((m) => m[1]);
   assert.deepEqual([...rows].sort(), [...new Set(ops)].sort(), "SKILL.md の操作の表と、スクリプトの操作が違う");
-  // 終了コード2（rule）で止まる操作を、すべて止める決まりの一覧に持つ。done と blocked は report() の中で止める。
-  const rulesList = record.slice(record.indexOf("スクリプトが決まりを守る操作は"), record.indexOf("`team.json`を手で書く場面は無い"));
-  const bodies = source.split(/^ops(?:\.([a-z]+)|\["([a-z ]+)"\]) = /mu);
-  const ruled = ["done", "blocked"];
-  // 指定したIDが無いだけの決まり（「どの操作も」の行）は除く。
-  for (let i = 1; i < bodies.length; i += 3) {
-    const own = bodies[i + 2].split("\n").filter((l) => /\brule\(/u.test(l) && !/に無い`\);$/u.test(l.trim()));
-    if (own.length > 0 || /check(?:Title|Line)\(/u.test(bodies[i + 2])) ruled.push(bodies[i] ?? bodies[i + 1]);
-  }
-  assert.match(rulesList, /^- どの操作も：指定したタスク、ワーカー、事項、ToDoが/mu);
-  assert.ok(ruled.length >= 14, `rule で止まる操作を読み取れない: ${ruled.join(", ")}`);
-  for (const op of ruled) assert.match(rulesList, new RegExp(`^- .*\`${op}(?: --[a-z]+)?\``, "mu"), `止める決まりの一覧に ${op} が無い`);
-  assert.match(rulesList, /終了コード1で止まる/u);
+  // 終了コード2では、標準エラーの理由に従う。利用者に尋ねる必要がある操作だけを一覧にし、その操作がスクリプトにあること。
+  assert.match(record, /終了コード2で止まったら、標準エラーの理由に従って/u);
+  const asked = record.slice(record.indexOf("利用者に示して扱いを尋ねる"), record.indexOf("`team.json`を手で書く場面は無い"));
+  const listed = [...asked.matchAll(/`([a-z]+(?: [a-z]+)?)(?: --[a-z]+)?`/gu)].map((m) => m[1]);
+  assert.ok(listed.length >= 7, `尋ねる操作を読み取れない: ${listed.join(", ")}`);
+  for (const op of listed) assert.ok(ops.includes(op), `スクリプトに ${op} が無い`);
   // team.json を手で書く場面は無い。チームを作るときも create で書く。
   assert.match(record, /`team\.json`を手で書く場面は無い。チームを作るときも、`create`で書く/u);
   const handWrites = skill.split("\n").filter((l) => /手で(?:書|外|`gone`)/u.test(l) && !/手で書いて済ませない|手で書くと|手では書かず|手で書く場面は無い/u.test(l));
@@ -633,7 +633,7 @@ test("リーダーの手順の記録を、記録のスクリプトの操作で�
   const line = (n) => steps.split("\n").find((l) => l.startsWith(`${n}. `));
   assert.match(steps, /1\. `create --leader <自分の名前> --ref <自分の参照> --sessions <2で取ったセッション名を,で区切ったもの> --invoked-as <呼ばれた名前>`を実行する/u);
   assert.match(steps, /`tasks\[\]`と`workers\[\]`は空になる/u);
-  assert.match(steps, /書き終えたら、タスクごとに`add`で`tasks\[\]`に足す/u);
+  assert.match(steps, /切り分けたタスクを、`new`で1つずつ作る（「タスクの作成」）/u);
   assert.match(line(6), /欠番/u);
   assert.match(line(4), /5の`create`のあとに行う/u);
   assert.match(steps, /1\. `assign <タスクID> <ワーカーID>`を実行する/u);
@@ -650,7 +650,7 @@ test("リーダーの手順の記録を、記録のスクリプトの操作で�
   // 実装状況の記録の表に、時点ごとの操作の列がある。
   const record = section(skill, "実装状況の記録");
   assert.match(record, /^\| 時点 \| 書く値 \| 操作 \|$/mu);
-  for (const op of ["add", "commit", "pr", "merged", "close"]) assert.match(record, new RegExp(`\\| \`${op}\``, "u"), `実装状況の記録の表に ${op} が無い`);
+  for (const op of ["new", "commit", "pr", "merged", "close"]) assert.match(record, new RegExp(`\\| \`${op}\``, "u"), `実装状況の記録の表に ${op} が無い`);
   assert.match(record, /`close <タスクID> --hold <理由>`/u);
 });
 

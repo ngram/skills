@@ -1248,18 +1248,17 @@ export const register: Register = (on, options) => {
         <Heading>Task</Heading>
         {openTasks.map(t => {
           // 実装状況の無いチーム（今までの team.json）では、今までと同じく、題名の後ろに報告の一言（note）を「 - 」でつなぐ。
-          // 実装状況のあるチームでは、一言は対応方針の行に「 → 」でつなぐ。
+          // 実装状況のあるチームでは、一言は対応方針の次の行に描く。対応方針（30文字まで）と一言（20文字まで）は、1行に収まらないため。
           const suffix = !team.tracked && t.note !== '' ? ` - ${t.note}` : ''
           const note = team.tracked ? t.note : ''
-          // 2行目から：問題、対応方針（と報告の一言）、実装状況。値の無い行は描かない。
-          const approach =
-            t.approach !== '' ? `方針: ${t.approach}${note !== '' ? ` → ${note}` : ''}` : note !== '' ? `報告: ${note}` : ''
+          // 2行目から：問題、対応方針、報告の一言、実装状況。値の無い行は描かない。
           // 記録していない報告があるタスクは、状況の行に「報告あり（未記録）」を添える。状況の行が無いチームでは、この語だけの行にする。
           const base = situationOf(t)
           const situation = reported.has(t.id) ? (base !== null ? `${base} · ${UNRECORDED_LABEL}` : UNRECORDED_LABEL) : base
           const lines: [string, string][] = [
             ['problem', t.problem !== '' ? `問題: ${t.problem}` : ''],
-            ['approach', approach],
+            ['approach', t.approach !== '' ? `方針: ${t.approach}` : ''],
+            ['note', note !== '' ? `報告: ${note}` : ''],
             ['delivery', situation !== null ? `状況: ${situation}` : ''],
           ]
           return (

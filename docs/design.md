@@ -85,7 +85,17 @@ ZIPは添付しない。理由は次のとおり。
 │   └── README.md
 ├── plan-dispatch/
 │   ├── SKILL.md                リーダーの手順と、呼び出しの重なりの決まり
-│   ├── assets/                 チームのファイルの雛形（team.json、task.md、worker.md）
+│   ├── scripts/team_update.mjs     team.jsonとtodo.jsonへの記録、タスクの作成、セッションの同期
+│   ├── scripts/team_check.mjs      報告の取りこぼしと、記録の食い違いの検出
+│   ├── scripts/team_report.mjs     利用者に示すチームの状況の一覧
+│   ├── scripts/team_review.mjs     完了の確認の材料の一覧
+│   ├── scripts/team_file.mjs       チームのファイルの読み書きと判定の共通の処理
+│   ├── scripts/worker_report.mjs   ワーカーが報告を送る前の検査
+│   ├── scripts/wait_message.mjs    Copilotとの受信箱と送信箱の待機
+│   ├── scripts/copilot_status.mjs  送信箱の待機と、Copilotのセッションの状態の確認
+│   ├── scripts/copilot_setup.mjs   Copilotのセットアップの点検
+│   ├── scripts/stop_hook.mjs       利用者が任意で設定する、Copilotのフックのスクリプト
+│   ├── assets/                 雛形（team.json、todo.json、task.md）とワーカーの手順（worker.md、copilot-worker.md）
 │   └── README.md               生成するブロックの後に、手書きの使い方を置く
 ├── mods/
 │   └── plan-dispatch-view/     plan-dispatchの進捗を表示するmod。READMEは手書き
@@ -99,6 +109,16 @@ ZIPは添付しない。理由は次のとおり。
 ├── tests/check-skill-updates.test.mjs
 ├── tests/copies.test.mjs       check_message.mjsのコピーが元と同じかを確かめる
 ├── tests/plan-dispatch.test.mjs  plan-dispatchのSKILL.mdと雛形が、手順で使う節とキーを持つかを確かめる
+├── tests/plan-dispatch-team-update.test.mjs
+├── tests/plan-dispatch-team-check.test.mjs
+├── tests/plan-dispatch-team-report.test.mjs
+├── tests/plan-dispatch-team-review.test.mjs
+├── tests/plan-dispatch-team-file.test.mjs
+├── tests/plan-dispatch-worker-report.test.mjs
+├── tests/plan-dispatch-wait.test.mjs
+├── tests/plan-dispatch-copilot-status.test.mjs
+├── tests/plan-dispatch-copilot-setup.test.mjs
+├── tests/plan-dispatch-stop-hook.test.mjs
 ├── tests/sync-skills.test.mjs  sync-skills.mjsの検査と生成（modの掲載を含む）を確かめる
 ├── docs/design.md              この設計書
 ├── docs/development.md         開発とリリースの手順。READMEの「開発」の節からリンクする
@@ -228,11 +248,14 @@ Claude Codeのエージェントチームは、VS Code拡張では使えない�
 - セッション間のやり取りは、`SendMessage`の短いメッセージ（1行目が`plan-dispatch <チームID> <種類> <対象>`）で行い、中身は`plan/.dispatch/<チームID>/`のファイルに置く。メッセージが届かなかったときも、ファイルを読めば続きから進められる
 - チームの状態（`team.json`）を書くのは、リーダーだけにする。進捗のペイン（mod）は、どのタブでも同じ`team.json`を読むので、同じ状態を示す
 - チームのファイルは、gitのメインの作業ツリーのルートの`plan/.dispatch/`に置き、メッセージには絶対パスを書く。セッションごとの作業ディレクトリを基準にすると、worktreeに移ったセッションとmodが、チームのファイルを見失ったため。modは`$.session.repo()`でこのルートを取る（worktreeの中でも、メインの作業ツリーのルートが返る）
-- `team.json`には、リーダーとワーカーの、`ListAgents`の参照（名前の後ろの`[]`の中の値）も書く。`/rename`でセッションの名前を変えると、メッセージの宛先も変わり、古い名前では届かなくなる。参照は名前を変えても変わらないので、送り先が見つからないときは、参照で新しい名前を探す（Claude Code 2.1.327、VS Code拡張で確かめた）
+- `team.json`には、リーダーとワーカーの、`ListAgents`の参照（名前の後ろの`[]`の中の値）も書く。`/rename`でセッションの名前を変えると、メッセージの宛先も変わり、古い名前では届かなくなる。参照は名前を変えても変わらないので、送り先が見つからないときは、参照で新しい名前を探す（Claude Code 2.1.327、VS Code拡張で確かめた）。参照は、VS Codeのウィンドウを読み込み直すと変わる。そのときは、Claude Codeのセッションの記録（`~/.claude/sessions/`）のセッションのIDで照らし合わせる。記録は公開された形式ではないので、読めないときは書き換えず、利用者に確かめる
 - `team.json`には、リーダーとワーカーのセッションのID（`CLAUDE_CODE_SESSION_ID`）を書く。modは、そのタブのセッションのID（`$.session.id()`と同じ値）が書かれたチームを表示する。modからは`ListAgents`のセッション名を取れないので、セッション名ではチームを見分けられないため
-- `notify_when_idle`の通知は、依頼に1つずつ対応付けない。相手が止まる前に付けた複数の購読は、1回止まったときに1つの通知にまとまることを確かめたため。通知を受けたら、`ListAgents`の状態と`team.json`の「最後の依頼」を見て、止まっていて依頼に応えていないときだけ利用者に知らせる
-- タブを閉じたセッションには、終了の通知が届かなかった。リーダーは、メッセージか通知を受けて動くたびに、担当中のワーカーが`ListAgents`にいるかを確かめる
+- `notify_when_idle`の通知は、依頼に1つずつ対応付けない。相手が止まる前に付けた複数の購読は、1回止まったときに1つの通知にまとまることを確かめたため。通知を受けたら、`ListAgents`の出力を`team_update.mjs`の`sync`の操作に渡し、依頼に応えずに止まっているワーカー（出力の`stalled`）だけを利用者に知らせる
+- タブを閉じたセッションには、終了の通知が届かなかった。リーダーは、メッセージか通知を受けて動くたびに、`ListAgents`の出力を`sync`の操作に渡して、いないワーカーを確かめる。いないワーカーの状態を`gone`にするのは、スクリプトではなくリーダーが決める。`gone`にすると、担当中のタスクが未割り当てに戻るため
 - ワーカーの手順は、`assets/worker.md`をチームのディレクトリにコピーして渡す。Skillは`disable-model-invocation`なので、招待を受けたセッションはSkillを呼べないため
+- タスクの作成、完了の確認の材料集め、セッションの照合、報告の検査は、スクリプトで行う。入力と出力が決まっている作業をモデルが手で行うと、書き写しの誤りと読み違いが起きるため。タスクの切り分け、結果の評価、範囲の外かどうかの判断は、モデルに残す
+- 報告の検査のスクリプト（`worker_report.mjs`）は、チームを作るときにチームのディレクトリへコピーする。ワーカーはSkillを読み込まず、Skillのディレクトリの場所も更新で変わるため
+- ワーカーが報告に添える一言は、タスクの対応方針の長さによらず20文字以内とし、ペインでは対応方針の次の行に表示する。表示が1行増えることより、一言を最後まで読めることを優先する
 
 ### Copilotのワーカーとファイルでのやり取り
 

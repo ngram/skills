@@ -958,17 +958,19 @@ const TRACKED = {
   ],
 }
 
-test('タスクの題名の下に、問題、対応方針と報告の一言、実装状況の3行を描く', async ($, on) => {
+test('タスクの題名の下に、問題、対応方針、報告の一言、実装状況の行を描く', async ($, on) => {
   engine(on, one(JSON.stringify(TRACKED)))
   await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
   await submit($, 'plan-dispatch', 'x')
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
-  // 報告の一言は、題名の後ろではなく、対応方針の後ろに「 → 」でつなぐ。
-  expect((await ui.find({ key: 'T04' }))?.text).toMatch(/^🟠 T04: 検査の追加\s*tab-00問題: 検査が無い方針: 検査を足す → 検査を追加状況: PR #33, #34$/u)
+  // 報告の一言は、題名や対応方針の後ろではなく、対応方針の次の行に描く。
+  expect((await ui.find({ key: 'T04' }))?.text).toMatch(/^🟠 T04: 検査の追加\s*tab-00問題: 検査が無い方針: 検査を足す報告: 検査を追加状況: PR #33, #34$/u)
+  expect((await ui.find({ key: 'approach-T04' }))?.text).toBe('方針: 検査を足す')
+  expect((await ui.find({ key: 'note-T04' }))?.text).toBe('報告: 検査を追加')
   expect((await ui.find({ key: 'T02' }))?.text).toMatch(/^🟢 T02: テストを書く\s*tab-d3問題: テストが無い方針: 単体テストを書く状況: 作業中$/u)
   // 作業が終わっていないタスクは、実装状況ではなく作業の状態を描く（T02は作業中、T03は未着手）。対応方針の無いタスクは、その行を描かない。
   expect((await ui.find({ key: 'T03' }))?.text).toMatch(/^⚪ T03: READMEを書く\s*-問題: READMEが古い状況: 未着手$/u)
-  // Planだけのタスクは、最後の段階まで進んでも、Taskの節に残り、利用者の結果の確認を待つ。対応方針が無ければ、一言を「報告:」の行に描く。
+  // Planだけのタスクは、最後の段階まで進んでも、Taskの節に残り、利用者の結果の確認を待つ。対応方針が無くても、一言は「報告:」の行に描く。
   expect((await ui.find({ key: 'T05' }))?.text).toMatch(/^🟠 T05: 計画を書く\s*tab-00報告: Planを作成状況: Plan済み（結果の確認待ち）$/u)
   await ui.unmount()
 })
