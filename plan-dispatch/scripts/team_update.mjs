@@ -1152,11 +1152,11 @@ ops.chain = ({ root, teamId, pos }) => {
 // 作ったあとのタスクに、先に終わる必要があるタスクを足す。結果の一部（範囲の外の作業）を別のタスクにしたときに使う。足すだけで、消さない。
 ops.depends = ({ root, teamId, pos }) => {
   need(pos.length >= 2, "depends <タスクID> <先のタスクID>...");
-  const [id, ...befores] = pos;
+  const [id, ...priorIds] = pos;
   return updateTeam(root, teamId, (team) => {
     const t = findTask(team, id);
-    for (const b of befores) findTask(team, b);
-    const added = befores.filter((b) => addDepends(team, t, b));
+    for (const b of priorIds) findTask(team, b);
+    const added = priorIds.filter((b) => addDepends(team, t, b));
     return { op: "depends", task: id, dependsOn: t.dependsOn, added };
   });
 };
