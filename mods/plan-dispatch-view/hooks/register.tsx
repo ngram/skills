@@ -100,7 +100,8 @@ function unmergedParts(t: Task): { head: string; shown: number[]; more: number }
   return { head: '未マージ ', shown: t.closedPrs.slice(0, PR_SHOWN), more: Math.max(0, t.closedPrs.length - PR_SHOWN) }
 }
 // Doneの節に移すタスク。作業が終わり（status が done）マージ済みのものと、closed が付いたもの。
-// closed は、リーダーが、結果をほかのタスクかToDoに引き継いだときと、利用者が完了か保留を指示したときに付ける。
+// closed は、リーダーが、結果のすべてをToDoに移したときと、利用者が完了か保留を指示したときに付ける。一連のタスク（chain）は、
+// マージしたときにSkillのスクリプトが付ける。結果をほかのタスクに引き継いだだけでは付けず、状況の行に引き継ぎ先を示す（situationNote 関数）。
 // 保留は作業を終えていないことがあるので、closed は status を問わずに見る。
 // コミットの対象が無いタスク（goal が planned か implemented）は、最後の段階まで進んでも、closed が付くまでTaskの節に残す。
 const isClosed = (t: Task): boolean => (t.status === 'done' && t.delivery === 'merged') || t.closed
@@ -122,13 +123,51 @@ function byDoneAt(tasks: Task[]): Task[] {
 const isOnHold = (t: Task): boolean => /^保留[：:]/u.test(t.note)
 // 作業が終わっていないタスクの状況の語。作業を終えるまでは、実装状況（delivery）ではなく作業の状態を示す。
 const WORK_LABEL: Record<string, string> = { pending: '未着手', assigned: '作業中', blocked: '進められない' }
-// 状況の行の語。作業を終えたタスクは実装状況、終えていないタスクは作業の状態。実装状況の無いチームでは null（行を描かない）。
-function situationOf(t: Task): string | null {
+// 状況の行の括弧の語。modのREADMEの「状況の語の一覧」の表を正とし、語はこの定数の中のものだけを使う。
+// 2つ以上に当たるときは、situationNote 関数が表の優先の順（答え待ち、引き継ぎ、完了待ち、そのほか）で1つを選ぶ。
+const SITUATION_NOTE = {
+  ask: (ids: string) => `（${ids}の答え待ち）`,
+  handoff: (id: string) => `（${id}へ引き継ぎ）`,
+  waiting: (ids: string) => `（${ids}の完了待ち）`,
+  review: '（結果の確認待ち）',
+  commit: '（コミットの指示待ち）',
+  merge: '（マージ待ち）',
+}
+// 括弧の中に並べるIDの数の上限。PRの番号と同じく先頭の PR_SHOWN 個にし、残りは「ほか<件数>件」にまとめる。
+const idsLabel = (ids: string[]) =>
+  `${ids.slice(0, PR_SHOWN).join('、')}${ids.length > PR_SHOWN ? `ほか${ids.length - PR_SHOWN}件` : ''}`
+// 同じ一連のタスク（chain）で、tasks の中で t の直後にあるタスク。一連のタスクでないか、後ろが無ければ undefined。
+function chainNext(t: Task, tasks: Task[]): Task | undefined {
+  if (t.chain === '') return undefined
+  return tasks.slice(tasks.indexOf(t) + 1).find(x => x.chain === t.chain)
+}
+// 状況の行の括弧の語。どれにも当たらなければ空。
+function situationNote(t: Task, team: Team): string {
+  const asks = team.asks.filter(a => a.task === t.id).map(a => a.id)
+  if (asks.length > 0) return SITUATION_NOTE.ask(idsLabel(asks))
+  // コミットの対象が無いタスクが最後の段階まで進んだもの。続くタスクがあれば引き継ぎ先を、無ければ利用者の確認を待っていることを示す。
+  const last = t.status === 'done' && t.delivery === t.goal && t.goal !== 'merged'
+  const next = last ? chainNext(t, team.tasks) : undefined
+  if (next !== undefined) return SITUATION_NOTE.handoff(next.id)
+  if (t.status === 'pending') {
+    // 終わっていない先のタスク。team.json に無いタスクも、Skillの割り当ての判定と同じく終わっていないものとする。
+    const waiting = t.dependsOn.filter(d => {
+      const x = team.tasks.find(y => y.id === d)
+      return x === undefined || (x.status !== 'done' && !x.closed)
+    })
+    if (waiting.length > 0) return SITUATION_NOTE.waiting(idsLabel(waiting))
+  }
+  if (last) return SITUATION_NOTE.review
+  if (t.status === 'done' && t.delivery === 'implemented' && t.goal === 'merged' && t.prs.length === 0) return SITUATION_NOTE.commit
+  if (t.delivery === 'committed' && t.prs.length > 0) return SITUATION_NOTE.merge
+  return ''
+}
+// 状況の行の語。作業を終えたタスクは実装状況、終えていないタスクは作業の状態に、括弧の語を添える。
+// 実装状況の無いチームでは null（行を描かない）。
+function situationOf(t: Task, team: Team): string | null {
   if (t.delivery === null) return null
-  if (t.status !== 'done') return WORK_LABEL[t.status] ?? t.status
-  // コミットの対象が無いタスクが最後の段階まで進んだら、利用者が結果を読んで、Doneに移すか続きの作業を足すかを決めるのを待っていることを示す。
-  const last = t.delivery === t.goal && t.goal !== 'merged' ? '（結果の確認待ち）' : ''
-  return `${deliveryLabel(t)}${last}`
+  const stage = t.status !== 'done' ? (WORK_LABEL[t.status] ?? t.status) : deliveryLabel(t)
+  return `${stage}${situationNote(t, team)}`
 }
 // Doneの節の行の右端の語。保留は「保留」、PRをマージせずに閉じたタスクは「未マージ」とPRの番号、
 // 作業を終えたタスクは実装状況、作業を終えずに完了とされたタスクは「完了」。
@@ -419,6 +458,7 @@ function toTeam(data: Record<string, unknown>): Team {
       status,
       worker: typeof t.worker === 'string' && t.worker !== '' ? t.worker : null,
       dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn.filter((d): d is string => typeof d === 'string') : [],
+      chain: text(t.chain),
       note: text(t.note).trim(),
       problem: oneLine(t.problem),
       approach: oneLine(t.approach),
@@ -1253,7 +1293,7 @@ export const register: Register = (on, options) => {
           const note = team.tracked ? t.note : ''
           // 2行目から：問題、対応方針、報告の一言、実装状況。値の無い行は描かない。
           // 記録していない報告があるタスクは、状況の行に「報告あり（未記録）」を添える。状況の行が無いチームでは、この語だけの行にする。
-          const base = situationOf(t)
+          const base = situationOf(t, team)
           const situation = reported.has(t.id) ? (base !== null ? `${base} · ${UNRECORDED_LABEL}` : UNRECORDED_LABEL) : base
           const lines: [string, string][] = [
             ['problem', t.problem !== '' ? `問題: ${t.problem}` : ''],

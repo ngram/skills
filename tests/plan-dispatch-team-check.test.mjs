@@ -155,16 +155,16 @@ test("chain-unclosed：一連のタスクにマージ済みのタスクがあり
     tasks: [
       // T01 の一連のタスク：T03 がマージ済みで、T01 と T02 が閉じていない。T04 は保留で閉じた（終わったとみなす）。
       { id: "T01", status: "done", worker: "WA01", delivery: "planned", goal: "planned", chain: "T01" },
-      { id: "T02", status: "done", worker: "WA02", delivery: "implemented", goal: "implemented", chain: "T01" },
-      { id: "T03", status: "done", worker: "WA01", delivery: "merged", goal: "merged", chain: "T01" },
+      { id: "T02", status: "done", worker: "WA02", delivery: "implemented", goal: "implemented", chain: "T01", dependsOn: ["T01"] },
+      { id: "T03", status: "done", worker: "WA01", delivery: "merged", goal: "merged", chain: "T01", dependsOn: ["T02"] },
       { id: "T04", status: "pending", worker: "", goal: "planned", closed: true, chain: "T01" },
       // T05 の一連のタスク：T07 が終わっていないので出さない。
       { id: "T05", status: "done", delivery: "planned", goal: "planned", chain: "T05" },
-      { id: "T06", status: "done", delivery: "merged", goal: "merged", chain: "T05" },
-      { id: "T07", status: "pending", goal: "planned", chain: "T05" },
+      { id: "T06", status: "done", delivery: "merged", goal: "merged", chain: "T05", dependsOn: ["T05"] },
+      { id: "T07", status: "pending", goal: "planned", chain: "T05", dependsOn: ["T06"] },
       // T08 の一連のタスク：マージ済みのタスクが無いので出さない。閉じ済みのタスクも出さない。
       { id: "T08", status: "done", delivery: "planned", goal: "planned", chain: "T08" },
-      { id: "T09", status: "done", delivery: "committed", goal: "merged", chain: "T08" },
+      { id: "T09", status: "done", delivery: "committed", goal: "merged", chain: "T08", dependsOn: ["T08"] },
     ],
   };
   const root = setup(team);
@@ -272,4 +272,58 @@ test("引数が誤っているか、team.json が読めなければ、1で終わ
   const r = spawnSync(process.execPath, [SCRIPT, mkdtempSync(join(tmpdir(), "plan-dispatch-team-check-")), TEAM_ID], { encoding: "utf8" });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /team\.json を読めない/u);
+});
+
+test("chain-missing：作業を終えたPlanのタスクと同じPlanのファイルを編集するのに、同じ一連のタスクでないタスクごとに出す", () => {
+  const edit = (path) => `## 編集してよいファイル\n\n- \`${path}\`\n\n${EMPTY_RESULT}`;
+  const team = {
+    workers: [],
+    tasks: [
+      { id: "T01", status: "done", delivery: "planned", goal: "planned" },
+      { id: "T02", status: "done", delivery: "planned", goal: "planned" },
+      // 同じ一連のタスクなら出さない。
+      { id: "T03", status: "done", delivery: "planned", goal: "planned", chain: "T03" },
+      { id: "T04", status: "done", delivery: "planned", goal: "planned", chain: "T03", dependsOn: ["T03"] },
+      // 閉じたタスクと、別のPlanのファイルと、Planでないファイルは出さない。
+      { id: "T05", status: "done", delivery: "planned", goal: "planned", closed: true },
+      { id: "T06", status: "pending", delivery: "planned", goal: "planned" },
+      { id: "T07", status: "pending", delivery: "planned", goal: "merged" },
+    ],
+  };
+  const root = setup(team, {
+    T01: edit("plan/20261201_a.md"),
+    T02: edit("plan/20261201_a.md"),
+    T03: edit("plan/20261201_b.md"),
+    T04: edit("plan/20261201_b.md"),
+    T05: edit("plan/20261201_a.md"),
+    T06: edit("plan/20261201_c.md"),
+    T07: edit("src/a.mjs"),
+  });
+  const r = run(root);
+  assert.deepEqual(kinds(r.lines), ["chain-missing:T02:-"]);
+  assert.match(r.lines[0].detail, /作業を終えたPlanのタスク（T01）と同じPlanのファイルを編集するのに、一連のタスクになっていない。そのPlanの続きなら chain T01 T02 で結び付ける/u);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("chain-depends-missing：一連のタスクの dependsOn に前のタスクが無く、作業を終えた前のタスクがあるときだけ出す", () => {
+  const team = {
+    workers: [],
+    tasks: [
+      { id: "T01", status: "done", delivery: "planned", goal: "planned", chain: "T01" },
+      // 前のタスクが dependsOn に無い。
+      { id: "T02", status: "done", worker: "WA01", delivery: "planned", goal: "planned", chain: "T01" },
+      // 並行して進める実装：作業を終えた前のタスクのどれかが dependsOn にあれば出さない。
+      { id: "T03", status: "pending", delivery: "planned", goal: "merged", chain: "T01", dependsOn: ["T01"] },
+      // 前のタスクがどれも作業を終えていなければ出さない。
+      { id: "T05", status: "assigned", worker: "WA02", delivery: "planned", goal: "planned", chain: "T05" },
+      { id: "T06", status: "pending", delivery: "planned", goal: "merged", chain: "T05" },
+      // 閉じたタスクは出さない。
+      { id: "T07", status: "done", delivery: "planned", goal: "planned", chain: "T01", closed: true },
+    ],
+  };
+  const root = setup(team);
+  const r = run(root);
+  assert.deepEqual(kinds(r.lines).filter((k) => k.startsWith("chain-depends")), ["chain-depends-missing:T02:WA01"]);
+  assert.match(r.lines.find((l) => l.kind === "chain-depends-missing").detail, /chain T01 T02 で、作業を終えた前のタスクを書き足す/u);
+  rmSync(root, { recursive: true, force: true });
 });

@@ -667,7 +667,7 @@ test('ターミナルでは、ジャンプのボタンを描かず、問題と�
   expect(await ui.find({ key: 'jump-task-T02' })).toBeFalsy()
   expect((await ui.find({ key: 'problem-T01' }))?.text).toBe('問題: 雛形が無い')
   expect((await ui.find({ key: 'approach-T01' }))?.text).toBe('方針: 雛形を書く')
-  expect((await ui.find({ key: 'delivery-T01' }))?.text).toBe('状況: 実装済み')
+  expect((await ui.find({ key: 'delivery-T01' }))?.text).toBe('状況: 実装済み（コミットの指示待ち）')
   expect(paths.filter(p => p.includes('/tasks/')), 'タスクのファイルを読んでいる').toEqual([])
   await ui.unmount()
 })
@@ -964,7 +964,7 @@ test('タスクの題名の下に、問題、対応方針、報告の一言、�
   await submit($, 'plan-dispatch', 'x')
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   // 報告の一言は、題名や対応方針の後ろではなく、対応方針の次の行に描く。
-  expect((await ui.find({ key: 'T04' }))?.text).toMatch(/^🟠 T04: 検査の追加\s*tab-00問題: 検査が無い方針: 検査を足す報告: 検査を追加状況: PR #33, #34$/u)
+  expect((await ui.find({ key: 'T04' }))?.text).toMatch(/^🟠 T04: 検査の追加\s*tab-00問題: 検査が無い方針: 検査を足す報告: 検査を追加状況: PR #33, #34（マージ待ち）$/u)
   expect((await ui.find({ key: 'approach-T04' }))?.text).toBe('方針: 検査を足す')
   expect((await ui.find({ key: 'note-T04' }))?.text).toBe('報告: 検査を追加')
   expect((await ui.find({ key: 'T02' }))?.text).toMatch(/^🟢 T02: テストを書く\s*tab-d3問題: テストが無い方針: 単体テストを書く状況: 作業中$/u)
@@ -1040,7 +1040,7 @@ test('一部のタスクだけに実装状況があれば、無いタスクを s
   await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
   await submit($, 'plan-dispatch', 'x')
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
-  expect((await ui.find({ key: 'delivery-T01' }))?.text).toBe('状況: 実装済み')
+  expect((await ui.find({ key: 'delivery-T01' }))?.text).toBe('状況: 実装済み（コミットの指示待ち）')
   // 作業が終わっていないタスクは、実装状況が無くても、作業の状態を描く（T02は作業中、T03は未着手）。
   expect((await ui.find({ key: 'delivery-T02' }))?.text).toBe('状況: 作業中')
   expect((await ui.find({ key: 'delivery-T03' }))?.text).toBe('状況: 未着手')
@@ -1263,7 +1263,7 @@ for (const url of ['git@github.com:owner/repo.git', 'ssh://git@github.com/owner/
     const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
     const pr = await ui.find({ key: 'pr-T04' })
     expect(pr?.type).toBe('Markdown')
-    expect(pr?.props.text).toBe(PR_LINKS)
+    expect(pr?.props.text).toBe(`${PR_LINKS}（マージ待ち）`)
     // GitHubのページは画面が開くので、modが答えるリンク（pressableLinks）にしない。
     expect(pr?.props.pressableLinks).toBeUndefined()
     await ui.unmount()
@@ -1281,7 +1281,7 @@ for (const [name, options] of [
     await submit($, 'plan-dispatch', 'x')
     const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
     expect(await ui.find({ key: 'pr-T04' })).toBeFalsy()
-    expect((await ui.find({ key: 'delivery-T04' }))?.text).toBe('状況: PR #33, #34')
+    expect((await ui.find({ key: 'delivery-T04' }))?.text).toBe('状況: PR #33, #34（マージ待ち）')
     await ui.unmount()
   })
 }
@@ -1423,7 +1423,7 @@ test('マージ済みと実装済みのタスクは、語の後ろにPRの番号
   expect((await ui.find({ key: 'done-T11' }))?.text).toMatch(/マージ済み$/u)
   // Taskの節の状況の行。コミット済み（T04）の表示は変えない。
   expect((await ui.find({ key: 'delivery-T10' }))?.text).toBe('状況: 実装済み #43')
-  expect((await ui.find({ key: 'delivery-T04' }))?.text).toBe('状況: PR #33, #34')
+  expect((await ui.find({ key: 'delivery-T04' }))?.text).toBe('状況: PR #33, #34（マージ待ち）')
   // ターミナルでは、リンクにしない。
   expect(await ui.find({ key: 'pr-done-T09' })).toBeFalsy()
   expect(await ui.find({ key: 'pr-T10' })).toBeFalsy()
@@ -1439,7 +1439,7 @@ test('VS Code拡張の画面では、マージ済みと実装済みに添えたP
   expect((await ui.find({ key: 'pr-done-T01' }))?.props.text).toBe(`マージ済み [\\#33](${url(33)})`)
   expect((await ui.find({ key: 'pr-done-T09' }))?.props.text).toBe(`マージ済み [\\#40](${url(40)}), [\\#41](${url(41)}) ほか1件`)
   expect((await ui.find({ key: 'pr-T10' }))?.props.text).toBe(`状況: 実装済み [\\#43](${url(43)})`)
-  expect((await ui.find({ key: 'pr-T04' }))?.props.text).toBe(PR_LINKS)
+  expect((await ui.find({ key: 'pr-T04' }))?.props.text).toBe(`${PR_LINKS}（マージ待ち）`)
   // PRの無いタスクは、リンクにせず「マージ済み」だけを描く。
   expect(await ui.find({ key: 'pr-done-T11' })).toBeFalsy()
   expect((await ui.find({ key: 'done-T11' }))?.text).toMatch(/マージ済み$/u)
@@ -1468,7 +1468,7 @@ test('PRをマージせずに閉じてDoneに移したタスクは、右端を�
   expect((await ui.find({ key: 'pr-done-T13' }))?.props.text).toBe(`マージ済み [\\#62](${url(62)})`)
   // Doneに移していないタスクは、Taskの節に残り、状況の行は実装済みのまま。
   expect(await ui.find({ key: 'done-T14' })).toBeFalsy()
-  expect((await ui.find({ key: 'delivery-T14' }))?.text).toBe('状況: 実装済み')
+  expect((await ui.find({ key: 'delivery-T14' }))?.text).toBe('状況: 実装済み（コミットの指示待ち）')
   await ui.unmount()
 })
 
@@ -1746,7 +1746,7 @@ test('ペインに、Taskの節の前に答えを待っている事項の節を�
   expect(await ui.find({ key: 'ask-Q03' }), '答え済みの事項を描いている').toBeFalsy()
   expect(await ui.find({ key: 'ask-Q04' }), '保留にした事項を描いている').toBeFalsy()
   // 実装状況のあるタスクは、状況の語の後ろに添える。
-  expect((await ui.find({ key: 'delivery-T02' }))?.text).toBe('状況: 作業中 · 報告あり（未記録）')
+  expect((await ui.find({ key: 'delivery-T02' }))?.text).toBe('状況: 作業中（Q01の答え待ち） · 報告あり（未記録）')
   expect((await ui.find({ key: 'delivery-T03' }))?.text).toBe('状況: 未着手')
   await ui.unmount()
 
@@ -1782,4 +1782,133 @@ test('保留から入ったToDoに「保留（T55）」の印を添え、元の�
   expect((await ui.find({ key: 'todo-TD09' }))?.text).toBe('☐ TD09: 保留した事項 — 保留（Q03、チーム20261101_old）')
   expect((await ui.find({ key: 'todo-TD02' }))?.text).toBe('☐ TD02: 古い手順の削除')
   await ui.unmount()
+})
+// 状況の語の一覧（modのREADMEの「状況:」の表）のタスク。delivery と goal を省くと planned にする。
+const situationTask = (id: string, values: Record<string, unknown> = {}) => ({
+  id,
+  title: `タスク${id}`,
+  status: 'done',
+  worker: null,
+  dependsOn: [],
+  delivery: 'planned',
+  goal: 'planned',
+  prs: [],
+  closed: false,
+  ...values,
+})
+
+async function situations($: Engine, on: On, tasks: Record<string, unknown>[], asks: Record<string, unknown>[] = []) {
+  engine(on, one(JSON.stringify({ ...TEAM, workers: [], tasks, asks })))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const out: Record<string, string | undefined> = {}
+  for (const t of tasks) out[t.id as string] = (await ui.find({ key: `delivery-${t.id}` }))?.text
+  await ui.unmount()
+  return out
+}
+
+test('状況の行の括弧の語は、状況の語の一覧の表の行ごとの条件で決まる', async ($, on) => {
+  const out = await situations($, on, [
+    situationTask('T01', { status: 'blocked' }),
+    situationTask('T02', { chain: 'T02' }),
+    situationTask('T03', { chain: 'T02', dependsOn: ['T02'] }),
+    situationTask('T04', { status: 'pending', dependsOn: ['T05', 'T01'] }),
+    situationTask('T05', { status: 'assigned' }),
+    situationTask('T06', { delivery: 'implemented', goal: 'implemented' }),
+    situationTask('T07', { delivery: 'implemented', goal: 'merged' }),
+    situationTask('T08', { delivery: 'committed', goal: 'merged', prs: [70] }),
+    situationTask('T09', { delivery: 'committed', goal: 'merged' }),
+    situationTask('T10', { delivery: 'merged', goal: 'merged', status: 'done', closed: false, prs: [71], dependsOn: [] }),
+    situationTask('T11', { status: 'pending', dependsOn: ['T02'] }),
+    situationTask('T12', { delivery: 'implemented', goal: 'merged', prs: [43] }),
+  ], [{ id: 'Q01', task: 'T01', text: '尋ねる', answer: '' }])
+  expect(out).toEqual({
+    // 答え待ち
+    T01: '状況: 進められない（Q01の答え待ち）',
+    // 引き継ぎ：同じ chain の直後のタスク。引き継ぎ先の T03 は、続くタスクが無いので結果の確認待ち
+    T02: '状況: Plan済み（T03へ引き継ぎ）',
+    T03: '状況: Plan済み（結果の確認待ち）',
+    // 先のタスクの完了待ち：終わっていない先のタスクだけを並べる
+    T04: '状況: 未着手（T05、T01の完了待ち）',
+    T05: '状況: 作業中',
+    T06: '状況: 実装済み（結果の確認待ち）',
+    T07: '状況: 実装済み（コミットの指示待ち）',
+    T08: '状況: PR #70（マージ待ち）',
+    // PRの無いコミット済みには、括弧を付けない
+    T09: '状況: コミット済み',
+    T10: undefined,
+    // 先のタスクが作業を終えていれば、括弧を付けない
+    T11: '状況: 未着手',
+    // PRのある実装済み（閉じたPRのほかにPRが残っているときなど）は、コミットを待っているとは限らないので、括弧を付けない
+    T12: '状況: 実装済み #43',
+  })
+})
+
+test('2つ以上の状況に当たるときは、優先の順の語にし、3つ以上のIDは「ほか」にまとめる', async ($, on) => {
+  const out = await situations($, on, [
+    // 答え待ちは、引き継ぎより先
+    situationTask('T01', { chain: 'T01' }),
+    situationTask('T02', { chain: 'T01', dependsOn: ['T01'], status: 'assigned' }),
+    // 引き継ぎは、結果の確認待ちより先（T02が作業中でも、引き継ぎ先として示す）
+    situationTask('T03', { chain: 'T03' }),
+    situationTask('T04', { chain: 'T03', status: 'pending', dependsOn: ['T05', 'T06', 'T07'] }),
+    situationTask('T05', { status: 'pending' }),
+    situationTask('T06', { status: 'pending' }),
+    situationTask('T07', { status: 'pending' }),
+    // 答え待ちは、完了待ちより先
+    situationTask('T08', { status: 'pending', dependsOn: ['T05'] }),
+  ], [
+    { id: 'Q01', task: 'T01', text: 'a', answer: '' },
+    { id: 'Q02', task: 'T08', text: 'b', answer: '' },
+    { id: 'Q03', task: 'T08', text: 'c', answer: '' },
+    { id: 'Q04', task: 'T08', text: 'd', answer: '' },
+    // 答えた事項と保留にした事項は数えない
+    { id: 'Q05', task: 'T03', text: 'e', answer: '済み' },
+    { id: 'Q06', task: 'T03', text: 'f', answer: '', heldAs: 'TD01' },
+  ])
+  expect(out.T01).toBe('状況: Plan済み（Q01の答え待ち）')
+  expect(out.T03).toBe('状況: Plan済み（T04へ引き継ぎ）')
+  expect(out.T04).toBe('状況: 未着手（T05、T06ほか1件の完了待ち）')
+  expect(out.T08).toBe('状況: 未着手（Q02、Q03ほか1件の答え待ち）')
+})
+
+test('記録していない報告は、括弧の語の後ろに添える', async ($, on) => {
+  engine(on, one(JSON.stringify({ ...TEAM, workers: [], tasks: [situationTask('T01', { chain: 'T01' }), situationTask('T02', { chain: 'T01', status: 'assigned' })] })), {
+    reports: { '20261115_sample/reports/WA01-T01-done.json': '{}' },
+  })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'delivery-T01' }))?.text).toBe('状況: Plan済み（T02へ引き継ぎ） · 報告あり（未記録）')
+  await ui.unmount()
+})
+
+test('チーム202611290003のT111〜T121の記録を直したあとの値で、Planの表のとおりの状況の行になる', async ($, on) => {
+  const out = await situations($, on, [
+    situationTask('T111', { chain: 'T111' }),
+    situationTask('T112'),
+    situationTask('T113', { chain: 'T113' }),
+    situationTask('T114', { chain: 'T113', dependsOn: ['T113'] }),
+    situationTask('T115', { chain: 'T111', dependsOn: ['T111'] }),
+    situationTask('T116', { chain: 'T116' }),
+    situationTask('T117', { delivery: 'implemented', goal: 'merged', dependsOn: ['T114'] }),
+    situationTask('T118', { chain: 'T118' }),
+    situationTask('T119', { chain: 'T111', dependsOn: ['T115'] }),
+    situationTask('T120', { chain: 'T116', dependsOn: ['T116'] }),
+    situationTask('T121', { chain: 'T118', dependsOn: ['T118'], status: 'assigned' }),
+  ])
+  expect(out).toEqual({
+    T111: '状況: Plan済み（T115へ引き継ぎ）',
+    T112: '状況: Plan済み（結果の確認待ち）',
+    T113: '状況: Plan済み（T114へ引き継ぎ）',
+    T114: '状況: Plan済み（結果の確認待ち）',
+    T115: '状況: Plan済み（T119へ引き継ぎ）',
+    T116: '状況: Plan済み（T120へ引き継ぎ）',
+    T117: '状況: 実装済み（コミットの指示待ち）',
+    T118: '状況: Plan済み（T121へ引き継ぎ）',
+    T119: '状況: Plan済み（結果の確認待ち）',
+    T120: '状況: Plan済み（結果の確認待ち）',
+    T121: '状況: 作業中',
+  })
 })

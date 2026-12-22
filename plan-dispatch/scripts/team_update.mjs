@@ -24,6 +24,7 @@
 //   add <タスクID> --title <題名> --problem <問題> --approach <対応方針> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>]
 //   new --title <題名> --problem <問題> --approach <対応方針> --body <ファイルか-> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>] [--assign <ワーカーID>] [--overlap-ok]
 //   chain <最初のタスクID> [<タスクID>...]
+//   depends <タスクID> <先のタスクID>...
 //   assign <タスクID> <ワーカーID>
 //   done <タスクID> <一言>
 //   blocked <タスクID> <一言>
@@ -44,6 +45,9 @@
 //   todo add --title <タスク名> --summary <概要> [--problem <問題>] [--approach <対応方針>] [--plan <Planのファイル>] [--related T03,TD02] [--from <事項のIDかタスクID> --from-team <チームID>]
 //   todo remove <ToDoのID> [--resume]
 //   status <active|done|stopped>
+//
+// new --chain と chain は、一連のタスクの、作業を終えた最も新しい前のタスクを dependsOn にも書く（linkChain）。
+// new は、作業を終えた Plan のタスクと同じ Plan のファイルを編集するのに --chain が無ければ、notice で知らせる。
 //
 // new の --body と sync の --agents は、- なら標準入力から読む。new はタスクのファイルも書く。sync は ListAgents の出力を受け取り、
 // Claude Code のセッションの記録（~/.claude/sessions/*.json。CLAUDE_CONFIG_DIR があればその下）を読むだけで書かない。
@@ -336,6 +340,43 @@ function chainRoot(team, id) {
   if (typeof t.chain === "string" && t.chain !== "") return t.chain;
   t.chain = id;
   return id;
+}
+
+// from の dependsOn をたどって、to に届くか（from が直接か間接に to のあとに並ぶか）。
+function reaches(team, from, to) {
+  const seen = new Set();
+  const queue = [from];
+  while (queue.length > 0) {
+    const id = queue.pop();
+    if (id === to) return true;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    queue.push(...(tasksOf(team).find((x) => x.id === id)?.dependsOn ?? []));
+  }
+  return false;
+}
+
+// t の dependsOn に before を足す。自分自身と、依存が輪になるときは終了コード2。足したら true、既にあれば false。
+function addDepends(team, t, before) {
+  rule(before !== t.id, `タスク${t.id}を、自分自身のあとに並べることはできない`);
+  if ((t.dependsOn ?? []).includes(before)) return false;
+  rule(!reaches(team, before, t.id), `タスク${t.id}を${before}のあとに並べると、依存が輪になる（${before}が直接か間接に${t.id}のあとに並んでいる）`);
+  t.dependsOn = [...(t.dependsOn ?? []), before];
+  return true;
+}
+
+// 一連のタスクの引き継ぎを dependsOn にも書く（進捗のペインの依存関係の図に出すため）。依存先は、同じ chain で、tasks[] の中で
+// t より前にあり、作業を終えた（isFinished）最も新しいタスクにする。直前のタスクに限らないのは、1つのPlanの実装を同じ chain の
+// 複数のタスクに分けて並行して進めるとき、作業中の直前のタスクに依存させると、後のタスクの割り当てが待たされるためである。
+// 最初のタスクと、作業を終えた前のタスクが無いときは書かない。書いた依存先のIDを返し、書かなければ null を返す。
+function linkChain(team, t) {
+  if (typeof t.chain !== "string" || t.chain === "" || t.chain === t.id) return null;
+  const tasks = tasksOf(team);
+  const before = tasks.slice(0, tasks.indexOf(t)).filter((x) => x.chain === t.chain);
+  if (before.some((x) => (t.dependsOn ?? []).includes(x.id))) return null;
+  const done = before.filter(isFinished).pop();
+  if (done === undefined) return null;
+  return addDepends(team, t, done.id) ? done.id : null;
 }
 
 // 同じ chain にマージ済みのタスクがあれば、作業を終えたコミットの対象の無いタスク（goal が planned か implemented）に closed を付ける。
@@ -710,6 +751,7 @@ function addTask(team, id, opts, goal) {
     entry.chain = chainRoot(team, opts.chain);
   }
   team.tasks.push(entry);
+  linkChain(team, entry);
   return entry;
 }
 
@@ -853,6 +895,26 @@ function findOverlaps(root, teamId, team, t, paths, notices) {
   return found;
 }
 
+// Plan のファイル（plan/ の直下の .md。goalOfPaths と同じ）。
+const PLAN_FILE = /^plan\/[^/]+\.md$/u;
+
+// t より前の、作業を終えた閉じていない Plan のタスク（goal が planned）のうち、t と同じ Plan のファイルを編集し、t と同じ chain でないもの。
+// 続きのタスクに --chain を付け忘れたことを知らせるために使う。Plan のファイルが無ければ空。
+function samePlanTasks(root, teamId, team, t, paths) {
+  const plans = paths.filter((p) => PLAN_FILE.test(p));
+  if (plans.length === 0) return [];
+  const tasks = tasksOf(team);
+  const found = [];
+  for (const x of tasks.slice(0, tasks.indexOf(t))) {
+    if (x.status !== "done" || x.closed === true || x.goal !== "planned") continue;
+    if (typeof t.chain === "string" && t.chain !== "" && x.chain === t.chain) continue;
+    const md = readTaskMarkdown(root, teamId, x.id);
+    if (md === null) continue;
+    if (editablePaths(root, md).paths.some((q) => plans.some((p) => overlaps(p, q)))) found.push(x);
+  }
+  return found;
+}
+
 // タスクIDの決定、タスクのファイルの作成、tasks[] への追加、割り当て（--assign）を1回で行う。
 ops.new = ({ root, teamId, pos, opts }) => {
   need(pos.length === 0, "new --title <題名> --problem <問題> --approach <対応方針> --body <ファイルか-> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>] [--assign <ワーカーID>] [--overlap-ok]");
@@ -879,6 +941,13 @@ ops.new = ({ root, teamId, pos, opts }) => {
       const text = same.map((x) => `${x.id}：${x.files.join("、")}`).join(" / ");
       rule(same.length === 0 || opts["overlap-ok"] === true, `編集してよいファイルが、終わっていないタスクと重なる（${text}）。--depends でそのタスクのあとに並べるか、同じファイルの別の箇所で支障が無いときだけ --overlap-ok を付ける`);
       if (same.length > 0) notices.push(`終わっていないタスクと重なる編集してよいファイルがある（${text}）`);
+      if (opts.chain === undefined) {
+        const plans = samePlanTasks(root, teamId, team, t, paths);
+        if (plans.length > 0) {
+          const x = plans[0];
+          notices.push(`作業を終えたPlanのタスク（${plans.map((y) => y.id).join("、")}）と同じPlanのファイルを編集する。そのPlanの続きのタスクなら、chain ${x.chain ?? x.id} ${id} で一連のタスクに結び付ける`);
+        }
+      }
       const w = opts.assign !== undefined ? checkAssignable(team, t, opts.assign) : null;
       const markdown = taskMarkdown(team, t, body);
       const path = taskFilePath(root, teamId, id);
@@ -1068,9 +1137,27 @@ ops.chain = ({ root, teamId, pos }) => {
       rule(t.chain === undefined || t.chain === "" || t.chain === chain, `タスク${id}は、別の一連のタスク（${t.chain}）に結び付いている`);
     }
     for (const id of ids) findTask(team, id).chain = chain;
+    // 指定したタスクごとに、作業を終えた前のタスクを dependsOn に足す。tasks[] の順に足すので、前のタスクから決まる。
+    const depends = [];
+    for (const t of tasksOf(team).filter((x) => ids.includes(x.id))) {
+      const before = linkChain(team, t);
+      if (before !== null) depends.push({ task: t.id, dependsOn: before });
+    }
     const members = tasksOf(team).filter((t) => t.chain === chain).map((t) => t.id);
     const r = closeChain(team, chain, isoNow());
-    return { op: "chain", chain, tasks: members, closed: r?.closed ?? [], waiting: r?.waiting ?? [] };
+    return { op: "chain", chain, tasks: members, depends, closed: r?.closed ?? [], waiting: r?.waiting ?? [] };
+  });
+};
+
+// 作ったあとのタスクに、先に終わる必要があるタスクを足す。結果の一部（範囲の外の作業）を別のタスクにしたときに使う。足すだけで、消さない。
+ops.depends = ({ root, teamId, pos }) => {
+  need(pos.length >= 2, "depends <タスクID> <先のタスクID>...");
+  const [id, ...befores] = pos;
+  return updateTeam(root, teamId, (team) => {
+    const t = findTask(team, id);
+    for (const b of befores) findTask(team, b);
+    const added = befores.filter((b) => addDepends(team, t, b));
+    return { op: "depends", task: id, dependsOn: t.dependsOn, added };
   });
 };
 
