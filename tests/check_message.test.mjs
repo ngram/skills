@@ -298,3 +298,17 @@ test("--spacing でも、型、ラベル、URL、絵文字、コードの中の�
   ].join("\n"), "--spacing");
   assert.equal(r.status, 0, r.stdout);
 });
+
+test("見出しと箇条書きの記号の後ろの、節の番号の後ろの空白は見ない", () => {
+  for (const line of ["### 1. 案内の追加", "### 2) 案内の追加", "### 1.2 案内の追加", "- 1. 案内の追加", "- 1.2. 案内の追加", "  - 1. 案内の追加", "1.2. 案内の追加"]) {
+    const r = run(`feat: 案内の追加\n\n## 対応\n\n${line}\n`, "--spacing");
+    assert.doesNotMatch(r.stdout, /間に空白/, line);
+  }
+});
+
+test("番号ではない数や英単語と、全角文字の間の空白は、番号の後ろでも検出する", () => {
+  for (const line of ["### 1 案内の追加", "- 3 つの案内の追加", "### 1. Claude Code の設定", "- 1. 値 a の追加"]) {
+    const r = run(`feat: 案内の追加\n\n## 対応\n\n${line}\n`, "--spacing");
+    assert.match(r.stdout, /英数字かインラインコードの間に空白/, line);
+  }
+});
