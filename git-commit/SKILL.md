@@ -95,7 +95,7 @@ license: MIT
 
 ### 1行目
 
-- Conventional Commits（https://www.conventionalcommits.org/ja/v1.0.0/）の`<型>: <内容>`にする
+- Conventional Commits（<https://www.conventionalcommits.org/ja/v1.0.0/>）の`<型>: <内容>`にする
 - 型は`feat`（機能の追加）、`fix`（不具合の修正。計画で決めていた動作の実装漏れを含む）、`docs`、`refactor`、`test`、`chore`から選ぶ
 - スコープは、変更の範囲を1つに絞れるときだけ付ける
 - 内容は体言止めにし、「<対象>の<変えたもの>の<変更の種類の語>」の形にする。例：`fix: 月次DBの無い月にreviewを開いたときのplan実行の案内の追加`（`〜を案内する`で終えない）
@@ -122,7 +122,7 @@ license: MIT
 | 新しい環境や使い方で動くようにした、制約を外した | 対応、サポート | Support、Allow | `feat: plan-reviewのreviewerでのCodexとClaudeの切り替えサポート` |
 | 特定の場合（空の応答、エラーなど）でも動くようにした | 対応 | Handle | `fix: plan-reviewの空の応答への対応` |
 
-表は、英語のコミットの1行目を意図ごとに分けた例文集（https://gist.github.com/mono0926/e6ffd032c384ee4c1cef5a2aa4f778d7）の動詞の使い分けをもとにした。
+表は、英語のコミットの1行目を意図ごとに分けた例文集（<https://gist.github.com/mono0926/e6ffd032c384ee4c1cef5a2aa4f778d7>）の動詞の使い分けをもとにした。
 
 直す前と直したあとの例を示す。
 

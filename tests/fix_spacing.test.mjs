@@ -37,6 +37,55 @@ test("行頭の箇条書き、番号、見出し、引用、タスクリスト�
   assert.equal(r.after, "# Claude Codeの設定\n- 箇条書きのAPI\n1. 番号のAPI\n> 引用のAPI\n- [ ] タスクのitem\n");
 });
 
+test("見出しと箇条書きの後ろの節の番号と、行頭の1.2.の後ろの空白は、指摘せず、--fix でも変えない", () => {
+  const text = "### 1. 状態\n### 2) 状態\n> ### 3. 状態\n- 1. 状態\n1.2. 状態\n### 1.2 状態\n";
+  assert.equal(run(text).status, 0);
+  assert.equal(fix(text).after, text);
+});
+
+test("区切りの記号の無い見出しの番号と、番号の後ろの文の中の空白は、今までどおり検査する", () => {
+  const r = run("### 1 状態\n");
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /:1: 「### 1 状態」/u);
+  assert.equal(fix("### 1. Claude Code の設定\n").after, "### 1. Claude Codeの設定\n");
+});
+
+test("自動生成のブロックの中は、検査せず、--fix でも変えない。ブロックの外は今までどおり直す", () => {
+  const text = "前の API\n<!-- skills:readme:begin（生成する）-->\n中の API と（https://example.com）\n<!-- skills:readme:end -->\n後の API\n";
+  const r = fix(text);
+  assert.equal(r.after, "前のAPI\n<!-- skills:readme:begin（生成する）-->\n中の API と（https://example.com）\n<!-- skills:readme:end -->\n後のAPI\n");
+  assert.equal(r.status, 0, r.stdout);
+});
+
+test("自動生成のブロックの終わりが無ければ、飛ばさずに検査して注意を出す。注意は終了コードに含めない", () => {
+  const r = run("<!-- x:begin -->\n中の API\n");
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /:1: 注意: 自動生成のブロックの終わりが無い/u);
+  assert.match(r.stdout, /:2: 「中の API」/u);
+  const ok = run("<!-- x:begin -->\n中の文\n");
+  assert.equal(ok.status, 0, ok.stdout);
+  assert.match(ok.stdout, /注意: 自動生成のブロックの終わりが無い/u);
+});
+
+test("コードブロックの中の自動生成のマーカーは、マーカーとして扱わない", () => {
+  const r = fix("```\n<!-- x:begin -->\n```\n外の API\n<!-- x:end -->\n");
+  assert.equal(r.after, "```\n<!-- x:begin -->\n```\n外のAPI\n<!-- x:end -->\n");
+});
+
+test("URLの直後に全角の文字が続く箇所は、直さずに指摘して終了コード1", () => {
+  const text = "見る（https://example.com/a）。\nhttps://example.com/bを開く。\n";
+  const r = fix(text);
+  assert.equal(r.after, text);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /:1: 「https:\/\/example\.com\/a）。」 URLの直後に全角の文字がある/u);
+  assert.match(r.stdout, /:2: 「https:\/\/example\.com\/bを開く。」/u);
+});
+
+test("終わりの決まったURLと、インラインコードとHTMLのコメントの中のURLは、指摘しない", () => {
+  const r = run("<https://example.com>を見る。[文字](https://example.com)を見る。[https://example.com](https://example.com)を見る。\n`https://example.com`を見る。<!-- https://example.com を -->\nhttps://example.com を見る。\n");
+  assert.equal(r.status, 0, r.stdout);
+});
+
 test("frontmatterとコードブロックは変えない", () => {
   const text = "---\ntitle: 日本語 と English\nkey: 値\n---\n\n```bash\necho 日本 語 English\n```\n\n~~~\nmix 日本 abc\n~~~\n";
   const r = fix(text);
