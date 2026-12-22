@@ -299,7 +299,8 @@ test("リーダーが実装状況を書く時点と判断を「実装状況の�
   assert.match(record, /`delivery`は`planned`/u);
   // Doneに移す条件と、closed を書く2つの時点（作業の結果の引き継ぎと、利用者の完了か保留の指示）。
   assert.match(record, /`status`が`done`で`delivery`が`merged`のタスクと、`closed`が`true`のタスクを、Doneの節に移す/u);
-  assert.match(record, /タスクの結果を、別のタスクかToDoに引き継いだとき（引き継ぎ先のタスクかToDoを作ったとき）：リーダーの判断で書く/u);
+  assert.match(record, /タスクの結果のすべてを、ToDoに移したとき（移した先のToDoを作ったとき）：リーダーの判断で書く/u);
+  assert.match(record, /結果をほかのタスクに引き継いだときは閉じない/u);
   assert.match(record, /利用者が、タスクの完了か保留を指示したとき/u);
   assert.match(record, /`note`を`保留：<理由>`にして、完了と見分けられるようにする/u);
   // Doneの節に移す2つの書き方（merged と closed）のどちらでも、Doneに移した日時を書く。
@@ -593,7 +594,14 @@ test("閉じたPRは利用者に尋ねて unmerged で外し、一連のタス�
   assert.match(line(8), /`new --chain <最初のタスクID>`を付けて、`chain`で結び付ける/u);
   assert.match(line(8), /同じ`chain`に終わっていないタスクがあれば、どれも閉じずに/u);
   assert.match(line(8), /`chain-unclosed`で見つかるので、`chain <最初のタスクID>`で閉じる/u);
-  assert.match(section(skill, "進行中のチームへのタスクの追加"), /Planのタスクから続くタスク（Planへの答えの反映、実装、Planの修正など）なら、`--chain <最初のタスクID>`を付ける/u);
+  const adding = section(skill, "進行中のチームへのタスクの追加");
+  assert.match(adding, /結果のすべてを引き継ぐタスク（Planへの追記、答えの反映、Planの実装、レビューの指摘の反映など）：`--chain <最初のタスクID>`を付ける。引き継ぎ元は閉じない/u);
+  assert.match(adding, /結果の一部（範囲の外の作業など）を引き継ぐタスク：`--depends <引き継ぎ元のタスクID>`を付ける/u);
+  // 一連のタスクの引き継ぎは dependsOn にも書き、作業中の前のタスクは書かない（並行して進める実装を待たせないため）。
+  assert.match(line(8), /作業を終えた最も新しいタスクを`dependsOn`にも書き/u);
+  assert.match(line(8), /`chain-depends-missing`で見つかる/u);
+  assert.match(section(skill, "記録のスクリプト"), /\| `depends` \| `<タスクID> <先のタスクID>\.\.\.` \|/u);
+  for (const kind of ["chain-missing", "chain-depends-missing"]) assert.match(section(skill, "割り当てと報告の決まり"), new RegExp(`\\| \`${kind}\` \\|`, "u"));
   const values = section(skill, "チームのファイル");
   assert.match(values, /^ {2}- `prs`、`closedPrs`：/mu);
   assert.match(values, /^ {2}- `chain`：/mu);

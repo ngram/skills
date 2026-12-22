@@ -32,6 +32,11 @@
 // - gh-unavailable（--gh のとき）：gh を実行できないか、PR の状態を読めない。このときは PR のずれを出さない
 // - chain-unclosed：同じ chain（一連のタスク）に、status が done で delivery が merged のタスクがあり、終わっていないタスク
 //   （status が done でなく、closed でない）が無いのに、status が done で、closed でなく、goal が planned か implemented のタスクがある。タスクごとに出す
+// - chain-missing：closed でないタスクの編集してよいファイルに Plan のファイル（plan/ の直下の .md）があり、tasks[] でそれより前の、
+//   作業を終えた閉じていない Plan のタスク（goal が planned）が同じファイルを編集したのに、両方が同じ chain でない（team_update.mjs の
+//   new の notice と同じ条件）。タスクごとに出し、detail で chain の操作を案内する
+// - chain-depends-missing：chain があり最初のタスクでない、closed でないタスクの dependsOn に、同じ chain の前のタスクが1つも無いのに、
+//   同じ chain の前に作業を終えた（status が done か closed）タスクがある。detail で chain の操作を案内する（team_update.mjs の linkChain）
 // - unrecorded-report：チームの reports/ に、記録していない報告のファイルがある（mod が、リーダーのタブに届いた報告を書く）。
 //   報告のファイルごとに出す。task は対象がタスクIDのとき、worker は担当のワーカー（対象がワーカーIDならそのID）
 // - open-ask：team.json の asks[] に、答えを待っている事項（answer が空で、heldAs が無い）がある。事項ごとに出す
@@ -40,7 +45,9 @@
 // team.json の読み込み、担当中のタスクの判定、報告のファイルの読み取りは、team_file.mjs を使う（書き込みの関数は読み込まない）。
 
 import { spawnSync } from "node:child_process";
-import { asksOf, isActiveTask, isOpenAsk, listReports, readTaskFile, readTeam, tasksOf, teamPath, workersOf } from "./team_file.mjs";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { asksOf, editablePaths, isActiveTask, isOpenAsk, listReports, overlaps, readTaskFile, readTeam, tasksOf, teamDir, teamPath, workersOf } from "./team_file.mjs";
 
 const USAGE = "使い方: node team_check.mjs <ルート> <チームID> [--gh]";
 
@@ -152,6 +159,45 @@ function main(argv) {
       emit("chain-unclosed", t.id, t.worker || null, `同じ一連のタスク（${chain}）の${merged.map((x) => x.id).join("、")}がマージ済みなのに、閉じていない`);
     }
   }
+
+  // Plan の続きのタスクに chain を付け忘れたもの。Plan のファイルは、goal の決め方と同じく plan/ の直下の .md とする。
+  const PLAN_FILE = /^plan\/[^/]+\.md$/u;
+  const pathCache = new Map();
+  const pathsOf = (id) => {
+    if (!pathCache.has(id)) {
+      let paths = [];
+      try {
+        paths = editablePaths(root, readFileSync(join(teamDir(root, teamId), "tasks", `${id}.md`), "utf8")).paths;
+      } catch {
+        // 読めないタスクのファイルは、担当中なら unreadable で出る。ここでは重なりを確かめない。
+      }
+      pathCache.set(id, paths);
+    }
+    return pathCache.get(id);
+  };
+  const sameChain = (a, b) => typeof a.chain === "string" && a.chain !== "" && a.chain === b.chain;
+  tasks.forEach((t, i) => {
+    if (t.closed === true) return;
+    const plans = pathsOf(t.id).filter((p) => PLAN_FILE.test(p));
+    if (plans.length === 0) return;
+    const found = tasks
+      .slice(0, i)
+      .filter((x) => x.status === "done" && x.closed !== true && x.goal === "planned" && !sameChain(t, x))
+      .filter((x) => pathsOf(x.id).some((q) => plans.some((p) => overlaps(p, q))));
+    if (found.length === 0) return;
+    const x = found[0];
+    emit("chain-missing", t.id, t.worker || null, `作業を終えたPlanのタスク（${found.map((y) => y.id).join("、")}）と同じPlanのファイルを編集するのに、一連のタスクになっていない。そのPlanの続きなら chain ${x.chain || x.id} ${t.id} で結び付ける`);
+  });
+
+  // 一連のタスクの引き継ぎを dependsOn に書いていないもの。
+  const finished = (t) => t.status === "done" || t.closed === true;
+  tasks.forEach((t, i) => {
+    if (t.closed === true || typeof t.chain !== "string" || t.chain === "" || t.chain === t.id) return;
+    const before = tasks.slice(0, i).filter((x) => x.chain === t.chain);
+    const deps = Array.isArray(t.dependsOn) ? t.dependsOn : [];
+    if (before.some((x) => deps.includes(x.id)) || !before.some(finished)) return;
+    emit("chain-depends-missing", t.id, t.worker || null, `一連のタスク（${t.chain}）の前のタスクが、dependsOn に無い。chain ${t.chain} ${t.id} で、作業を終えた前のタスクを書き足す`);
+  });
 
   // 記録していない報告（reports/ に残っているファイル）。
   const taskOf = new Map(tasks.map((t) => [t.id, t]));

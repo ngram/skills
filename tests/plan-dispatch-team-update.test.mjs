@@ -276,7 +276,7 @@ test("add --chain と chain：一連のタスクを最初のタスクのIDで結
   assert.equal(up(root, "add", "T09", "--title", "x", "--problem", "p", "--approach", "a", "--goal", "merged", "--chain", "T99").status, 2);
   const c = up(root, "chain", "T01", "T02");
   assert.equal(c.status, 0, c.stderr);
-  assert.deepEqual(c.json, { op: "chain", chain: "T01", tasks: ["T01", "T02", "T03", "T04"], closed: [], waiting: [] });
+  assert.deepEqual(c.json, { op: "chain", chain: "T01", tasks: ["T01", "T02", "T03", "T04"], depends: [], closed: [], waiting: [] });
   const other = up(root, "chain", "T01", "T06");
   assert.equal(other.status, 2);
   assert.match(other.stderr, /別の一連のタスク（T05）/u);
@@ -963,5 +963,83 @@ test("sync：止まっていて、依頼に応える報告も結果も無いワ�
   // 結果が依頼より前に書かれたものなら、応えたとみなさない。
   utimesSync(join(tasksDir(root), "T02.md"), new Date("2026-12-06"), new Date("2026-12-06"));
   assert.deepEqual(sync(root, agents("leader [l1]", [["WA02 [b]"]]), [["leader", "lead"]]).json.stalled, [{ worker: "WA02", kind: "assign", task: "T02" }]);
+  clean(root);
+});
+
+test("new --chain と chain：一連のタスクの、作業を終えた最も新しい前のタスクを dependsOn にも書く", () => {
+  const root = setup({
+    tasks: [
+      task("T01", { status: "done", goal: "planned", chain: "T01" }),
+      task("T02", { status: "done", goal: "planned", chain: "T01", dependsOn: ["T01"] }),
+      // 同じPlanの実装を並行して進めるタスク。作業中の T03 には依存させない。
+      task("T03", { status: "assigned", worker: "WA01", chain: "T01", dependsOn: ["T02"] }),
+      task("T05", { status: "done", goal: "planned" }),
+      task("T06", { status: "done", goal: "planned" }),
+      task("T07", { status: "done", goal: "planned" }),
+    ],
+  });
+  const a = newTask(root, ["--chain", "T01"]);
+  assert.equal(a.status, 0, a.stderr);
+  assert.deepEqual(a.json.dependsOn, ["T02"]);
+  // --depends で同じタスクを指定しても、重ねて足さない。
+  const b = newTask(root, ["--chain", "T01", "--depends", "T02", "--overlap-ok"]);
+  assert.equal(b.status, 0, b.stderr + b.stdout);
+  assert.deepEqual(b.json.dependsOn, ["T02"]);
+  // 作った後のタスクを結び付ける。tasks[] の順に、作業を終えた前のタスクを足す。最初のタスクには足さない。
+  const c = up(root, "chain", "T05", "T06", "T07");
+  assert.equal(c.status, 0, c.stderr);
+  assert.deepEqual(c.json.depends, [{ task: "T06", dependsOn: "T05" }, { task: "T07", dependsOn: "T06" }]);
+  assert.deepEqual(T(root, "T05").dependsOn, []);
+  assert.deepEqual(T(root, "T07").dependsOn, ["T06"]);
+  // 同じ操作を2回行っても、値は変わらない。
+  assert.deepEqual(up(root, "chain", "T05", "T06", "T07").json.depends, []);
+  assert.deepEqual(T(root, "T07").dependsOn, ["T06"]);
+  clean(root);
+});
+
+test("new --chain：作業を終えた前のタスクが無ければ dependsOn に書かず、割り当てを待たせない", () => {
+  const root = setup({ workers: [worker("WA01"), worker("WA02")], tasks: [task("T01", { status: "assigned", worker: "WA01", goal: "planned" })] });
+  const a = newTask(root, ["--chain", "T01", "--assign", "WA02"]);
+  assert.equal(a.status, 0, a.stderr);
+  assert.deepEqual(a.json.dependsOn, []);
+  assert.equal(T(root, "T02").status, "assigned");
+  clean(root);
+});
+
+test("depends：作ったあとのタスクに dependsOn を足し、無いタスク、自分自身、輪は終了コード2", () => {
+  const root = setup({ tasks: [task("T01", { status: "done", goal: "planned" }), task("T02", { dependsOn: ["T03"] }), task("T03")] });
+  const a = up(root, "depends", "T03", "T01");
+  assert.equal(a.status, 0, a.stderr);
+  assert.deepEqual(a.json, { op: "depends", task: "T03", dependsOn: ["T01"], added: ["T01"] });
+  assert.deepEqual(up(root, "depends", "T03", "T01").json.added, [], "既にあれば足さない");
+  for (const [args, message] of [
+    [["T03", "T09"], /T09が team\.json に無い/u],
+    [["T03", "T03"], /自分自身/u],
+    [["T03", "T02"], /輪になる/u],
+  ]) {
+    const r = up(root, "depends", ...args);
+    assert.equal(r.status, 2, args.join(" "));
+    assert.match(r.stderr, message);
+  }
+  assert.deepEqual(T(root, "T03").dependsOn, ["T01"]);
+  assert.equal(up(root, "depends", "T03").status, 1);
+  clean(root);
+});
+
+test("new：作業を終えたPlanのタスクと同じPlanのファイルを編集するのに --chain が無ければ、notice で知らせる", () => {
+  const plan = "`plan/20261201_x.md`";
+  const root = setup(
+    { tasks: [task("T01", { status: "done", goal: "planned", chain: "T01" }), task("T02", { status: "done", goal: "planned", chain: "T01" })] },
+    { T01: taskMd("T01", { edit: [plan] }), T02: taskMd("T02", { edit: [plan] }) },
+  );
+  const body = BODY.replace("- `src/a.mjs`", `- ${plan}`);
+  const a = newTask(root, ["--goal", "planned"], { body });
+  assert.equal(a.status, 0, a.stderr);
+  assert.match(a.json.notice, /作業を終えたPlanのタスク（T01、T02）と同じPlanのファイルを編集する。そのPlanの続きのタスクなら、chain T01 T03 で一連のタスクに結び付ける/u);
+  const b = newTask(root, ["--goal", "planned", "--chain", "T01", "--overlap-ok"], { body });
+  assert.equal(b.status, 0, b.stderr + b.stdout);
+  assert.doesNotMatch(b.json.notice ?? "", /同じPlanのファイル/u);
+  // Planのファイルを編集しないタスクには出さない。
+  assert.equal(newTask(root).json.notice, undefined);
   clean(root);
 });
