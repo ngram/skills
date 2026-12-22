@@ -8,7 +8,12 @@
 // 使い方: node readme_stats.mjs [オプション] <README> [ほかのファイル...]
 //
 // 予算と比べるのは最初のファイル（README）だけである。ほかのファイル（README から移した先の docs/*.md など）は、
-// リンクの検査と --moved-from の照合に使う。
+// リンクの検査と --moved-from の照合に使う。ファイルの名前の * と ?（docs/*.md など）は、シェルが展開しなかったとき
+// （PowerShell など）にスクリプトが展開する。
+//
+// --moved-from（または --moved-from-git で git のリビジョンから読んだ README）を付けると、書き換える前の README の行数を示し、
+// そのコードブロック、インラインコード、URL が README とほかのファイルのどこかに残っているかを確かめる。あわせて、引数に
+// 渡していないファイルから README の節へのリンク（README.md#節）を git grep で探し、今の README に無い節を指すものを示す。
 //
 // 予算は、次の順に上書きして決める（下ほど優先）。
 //   1. 既定の段階（standard、200行）
@@ -24,11 +29,13 @@
 // ほかの節の見出しを含む見出しの節（「インストール」と「バージョンを指定したインストール」など）は、同じ話題の節として注意に出す。
 //
 // 終了コード: 0 は指摘なし、1 は指摘あり（予算の超過、終わり方の合わない項目、句点で終わる表のセル、リンクの切れ、
-// --moved-from で見つからないもの）、2 は使い方か設定ファイルの誤り。「注意」（長いコードブロック、見つからない見出し、
+// --moved-from で見つからないもの、ほかのファイルの切れたリンク）、2 は使い方か設定ファイルの誤り（一致するファイルの無い
+// ワイルドカード、無いリビジョンを含む）。「注意」（長いコードブロック、見つからない見出し、
 // 同じ話題の節など）は終了コードに含めない。
 
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 const USAGE = `使い方: node readme_stats.mjs [オプション] <README> [ほかのファイル...]
 
@@ -43,7 +50,10 @@ const USAGE = `使い方: node readme_stats.mjs [オプション] <README> [ほ�
   --config <file>                  設定ファイル（既定は README と同じディレクトリの .readme-budget.json）
   --no-config                      設定ファイルを読まない
   --moved-from <file>              書き換える前の README。そのコードブロック、インラインコード、URL が、
-                                   README とほかのファイルのどこかに残っているかを確かめる
+                                   README とほかのファイルのどこかに残っているかを確かめる。あわせて、引数に
+                                   渡していないファイルから README の節へのリンクを、git grep で探して確かめる
+  --moved-from-git <rev>           書き換える前の README を、git のリビジョン（HEAD など）から読む。
+                                   照合の内容は --moved-from と同じ。--moved-from とは一緒に指定できない
   --json                           結果を JSON で出す`;
 
 const CONFIG_NAME = ".readme-budget.json";
@@ -148,15 +158,17 @@ function width(s) {
   return w;
 }
 
+// 先頭の BOM を除き、改行を LF にそろえる。
+function normalizeText(text) {
+  return (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).replace(/\r\n/gu, "\n");
+}
+
 function readText(file) {
-  let text;
   try {
-    text = readFileSync(file, "utf8");
+    return normalizeText(readFileSync(file, "utf8"));
   } catch {
     throw new UsageError(`${file}: 読めない`);
   }
-  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-  return text.replace(/\r\n/gu, "\n");
 }
 
 function indentWidth(line) {
@@ -318,8 +330,8 @@ function anchorsOf(text, rows) {
   return anchors;
 }
 
-function parse(file) {
-  const text = readText(file);
+// file は、指摘の場所に示す名前。text を渡せば、ファイルを読まずにそれを使う（git のリビジョンから読んだ README など）。
+function parse(file, text = readText(file)) {
   const rows = classify(text);
   return { file, text, rows };
 }
@@ -431,6 +443,7 @@ function parseArgs(argv) {
     else if (a === "--no-config") opts.noConfig = true;
     else if (a === "--config") opts.config = value();
     else if (a === "--moved-from") opts.movedFrom = value();
+    else if (a === "--moved-from-git") opts.movedFromGit = value();
     else if (a === "--preset") {
       const v = value();
       if (!Object.hasOwn(PRESETS, v)) throw new UsageError(`--preset は ${Object.keys(PRESETS).join("、")} のどれか`);
@@ -443,7 +456,100 @@ function parseArgs(argv) {
     } else if (a.startsWith("-") && a !== "-") throw new UsageError(`知らないオプション: ${a}`);
     else opts.files.push(a);
   }
+  if (opts.movedFrom !== undefined && opts.movedFromGit !== undefined) {
+    throw new UsageError("--moved-from と --moved-from-git は、一緒に指定できない");
+  }
   return opts;
+}
+
+const WILDCARD = /[*?]/u;
+
+// ワイルドカードの1段を、正規表現にする。* と ** は区切りを除く0文字以上、? は区切りを除く1文字。
+function segmentPattern(seg) {
+  const body = seg
+    .replace(/\*+/gu, "*")
+    .replace(/[.+^${}()|[\]\\]/gu, "\\$&")
+    .replace(/\*/gu, "[^/\\\\]*")
+    .replace(/\?/gu, "[^/\\\\]");
+  return new RegExp(`^${body}$`, "u");
+}
+
+// 引数のワイルドカードを展開する。シェルが展開しない環境（PowerShell など）で、docs/*.md のような引数を読めるようにする。
+// 一致したファイルは名前の順に並べる。. で始まる名前は、その段が . で始まるときだけ一致させる。
+function expandWildcard(pattern) {
+  const parts = pattern.split(/[/\\]/u);
+  let bases;
+  if (parts[0] === "") bases = [{ path: sep, shown: "/" }];
+  else if (/^[A-Za-z]:$/u.test(parts[0])) bases = [{ path: parts[0] + sep, shown: `${parts[0]}/` }];
+  else bases = null;
+  if (bases) parts.shift();
+  else bases = [{ path: ".", shown: "" }];
+  parts.forEach((part, k) => {
+    const last = k === parts.length - 1;
+    const next = [];
+    for (const b of bases) {
+      if (!WILDCARD.test(part)) {
+        next.push({ path: join(b.path, part), shown: b.shown + part });
+        continue;
+      }
+      let entries;
+      try {
+        entries = readdirSync(b.path, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const re = segmentPattern(part);
+      for (const e of entries) {
+        if (!re.test(e.name) || (e.name.startsWith(".") && !part.startsWith("."))) continue;
+        next.push({ path: join(b.path, e.name), shown: b.shown + e.name });
+      }
+    }
+    bases = next.map((b) => ({ ...b, shown: last ? b.shown : `${b.shown}/` }));
+  });
+  return bases
+    .filter((b) => existsSync(b.path) && statSync(b.path).isFile())
+    .map((b) => b.shown)
+    .sort();
+}
+
+// 引数のファイルの一覧。ワイルドカードを含み、その名前のファイルが無いものを展開し、同じファイルの重なりを除く。
+function expandFiles(files) {
+  const out = [];
+  const seen = new Set();
+  for (const f of files) {
+    const list = WILDCARD.test(f) && !existsSync(f) ? expandWildcard(f) : [f];
+    if (list.length === 0) throw new UsageError(`${f}に一致するファイルが無い`);
+    for (const g of list) {
+      const key = resolve(g).toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(g);
+    }
+  }
+  return out;
+}
+
+function git(args, cwd) {
+  return spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+}
+
+// 書き換える前の README を、git のリビジョンから読む。指摘の場所には「HEAD:README.md」の形の名前を使う。
+function readFromGit(readme, rev) {
+  const dir = dirname(resolve(readme));
+  const name = basename(readme);
+  if (rev.startsWith("-")) throw new UsageError(`--moved-from-git: リビジョン「${rev}」が無い`);
+  const prefix = git(["rev-parse", "--show-prefix"], dir);
+  if (prefix.error) throw new UsageError("--moved-from-git: git を実行できない");
+  if (prefix.status !== 0) throw new UsageError(`--moved-from-git: ${readme} は git のリポジトリの中に無い`);
+  if (git(["rev-parse", "--verify", "--quiet", `${rev}^{commit}`], dir).status !== 0) {
+    throw new UsageError(`--moved-from-git: リビジョン「${rev}」が無い`);
+  }
+  const label = `${rev}:${prefix.stdout.trim()}${name}`;
+  const shown = git(["show", `${rev}:./${name}`], dir);
+  if (shown.status !== 0) {
+    throw new UsageError(`--moved-from-git: ${label} が無い。新しく書いたときは、--moved-from-git を付けない`);
+  }
+  return parse(label, normalizeText(shown.stdout));
 }
 
 // リンク先を相対パスで解決するときの根。.git のあるディレクトリで、無ければ README のディレクトリ。
@@ -497,6 +603,55 @@ function checkLinks(doc, root, cache, problems) {
       // リンクと同じ / 区切りで示す。Windows の relative() は \ 区切りを返す。
       const where = path ? `「${relative(dirname(doc.file), resolved).split(sep).join("/") || path}」` : "このファイル";
       problems.push({ severity: "error", at, message: `アンカー「#${anchor}」が${where}に無い` });
+    }
+  }
+}
+
+// README の節へのリンクの形（README.md#節、../README#節 など）。前の部分（パス）は、空白、引用符、括弧の手前まで。
+const README_LINK = /[^\s"'`()<>[\]]*readme(?:\.md)?#[^\s"'`()<>[\]#]*/giu;
+
+// 引数に渡していないファイルの、README の節へのリンクを確かめる。git grep で探すので、git の管理するファイル（.gitignore で
+// 除いていない、まだ足していないファイルを含む）だけを見る。argFiles は引数のファイルで、checkLinks 関数で確かめている。
+function checkOtherLinks(doc, argFiles, problems) {
+  const readme = resolve(doc.file);
+  const top = git(["rev-parse", "--show-toplevel"], dirname(readme));
+  if (top.error || top.status !== 0) {
+    problems.push({ severity: "warn", at: doc.file, message: "git が無いか、git のリポジトリの中に無いので、ほかのファイルのリンクは確かめていない" });
+    return;
+  }
+  const root = resolve(top.stdout.trim());
+  const found = git(["-c", "core.quotePath=false", "grep", "--untracked", "-n", "-I", "-i", "-z", "-E", "README(\\.md)?#"], root);
+  if (found.status === 1) return; // 一致なし
+  if (found.status !== 0) {
+    problems.push({ severity: "warn", at: doc.file, message: `git grep が失敗したので、ほかのファイルのリンクは確かめていない（${found.stderr.trim()}）` });
+    return;
+  }
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  const skip = argFiles.map((f) => resolve(f));
+  const anchors = anchorsOf(doc.text, doc.rows);
+  for (const rec of found.stdout.split("\n")) {
+    const [file, line, text] = rec.split("\0");
+    if (text === undefined) continue;
+    const path = resolve(root, file);
+    if (skip.some((s) => same(s, path))) continue;
+    for (const m of text.matchAll(README_LINK)) {
+      const hash = m[0].indexOf("#");
+      const target = m[0].slice(0, hash);
+      const name = target.match(/readme(?:\.md)?$/iu)[0];
+      const prefix = target.slice(0, -name.length);
+      // 絶対 URL と、README で終わる別の名前（myREADME.md など）は除く。
+      if (prefix.includes("://") || prefix.startsWith("//") || (prefix && !/[/\\]$/u.test(prefix))) continue;
+      const resolved = resolve(dirname(path), target);
+      if (!same(resolved, readme) && !same(`${resolved}.md`, readme)) continue;
+      let anchor = m[0].slice(hash + 1).replace(/[.,;:!?]+$/u, "");
+      try {
+        anchor = decodeURIComponent(anchor);
+      } catch {
+        // 復号できないものはそのまま比べる
+      }
+      if (!anchor || anchors.has(anchor.toLowerCase())) continue;
+      const at = `${relative(process.cwd(), path).split(sep).join("/")}:${line}`;
+      problems.push({ severity: "error", at, message: `README の節へのリンク「${m[0]}」のアンカーが、今の README に無い` });
     }
   }
 }
@@ -673,14 +828,17 @@ function analyze(opts) {
     }
   }
 
-  const docs = [doc, ...others.map(parse)];
+  const docs = [doc, ...others.map((f) => parse(f))];
   const root = findRoot(dirname(readme));
   const cache = new Map();
   for (const d of docs) checkLinks(d, root, cache, problems);
 
   let moved = null;
-  if (opts.movedFrom) {
-    moved = movedFrom(parse(opts.movedFrom), docs);
+  if (opts.movedFrom !== undefined || opts.movedFromGit !== undefined) {
+    const oldDoc = opts.movedFromGit !== undefined ? readFromGit(readme, opts.movedFromGit) : parse(opts.movedFrom);
+    moved = movedFrom(oldDoc, docs);
+    moved.stats = { lines: oldDoc.rows.length, proseLines: oldDoc.rows.filter((r) => r.type === "prose").length };
+    checkOtherLinks(doc, opts.files, problems);
     for (const b of moved.codeBlocks) {
       problems.push({ severity: "error", at: `${moved.from}:${b.line}`, message: `コードブロックの${b.missing.length}行がどこにも無い（「${b.missing[0]}」など）` });
     }
@@ -721,6 +879,9 @@ function report(r) {
   const n = (v) => v.toLocaleString("en-US");
   const limit = (k, unit) => `上限${n(b[k].value)}${unit}。${b[k].source}`;
   out.push(r.file);
+  if (r.movedFrom) {
+    out.push(`  書き換える前（${r.movedFrom.from}）: 全体${n(r.movedFrom.stats.lines)}行、地の文${n(r.movedFrom.stats.proseLines)}行`);
+  }
   out.push(`  全体: ${n(r.stats.lines)}行（${limit("maxLines", "行")}）`);
   out.push(`  地の文: ${n(r.stats.proseLines)}行（${limit("maxProseLines", "行")}）`);
   out.push(`  地の文の表示幅: ${n(r.stats.proseWidth)}桁（${limit("maxProseWidth", "桁")}）`);
@@ -760,6 +921,7 @@ function main(argv) {
       return 0;
     }
     if (opts.files.length === 0) throw new UsageError("README を指定する");
+    opts.files = expandFiles(opts.files);
     const r = analyze(opts);
     console.log(opts.json ? JSON.stringify(r, null, 2) : report(r));
     return r.problems.some((p) => p.severity === "error") ? 1 : 0;

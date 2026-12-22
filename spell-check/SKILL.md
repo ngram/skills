@@ -7,7 +7,7 @@ license: MIT
 
 # 英単語の綴りの確認（typos）
 
-英単語の綴りを、typos（https://github.com/crate-ci/typos）で確かめ、誤字を直す。
+英単語の綴りを、typos（<https://github.com/crate-ci/typos>）で確かめ、誤字を直す。
 
 - typosは、よくある誤字の一覧と照らし合わせる道具で、一覧に無い誤字は見つけない。日本語の表記も確かめない
 - ほかのSkillの手順から呼ばれたときは、確かめる対象と直す範囲は、呼んだSkillの決まりに従う。指摘の扱いと辞書への登録は、このSkillに従う

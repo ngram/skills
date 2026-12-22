@@ -156,7 +156,8 @@ test("相対リンクのファイルとアンカーを確かめ、リポジト�
       "本文。",
       "",
     ].join("\n"),
-    "docs/setup.md": "# 設定\n\n## OCRをセットアップする（省略可）\n\n[戻る](../README.md#使い方)\n[壊れた](scripts/x.ps1)\n",
+    // README と .md# の間で文字列を分ける。このファイル自体が、リポジトリの README の節へのリンクとして数えられないようにするため。
+    "docs/setup.md": "# 設定\n\n## OCRをセットアップする（省略可）\n\n[戻る](../README" + ".md#使い方)\n[壊れた](scripts/x.ps1)\n",
   });
   const r = run("--json", join(dir, "README.md"), join(dir, "docs", "setup.md"));
   assert.equal(r.status, 1);
@@ -201,7 +202,8 @@ test("--moved-from で、前の README のコードブロック、インライ�
   writeFileSync(files[1], `${readFileSync(files[1], "utf8")}\n\`\`\`sh\ntemoto server --addr :8366\n\`\`\`\n\n<https://example.com/doc>\n`);
   r = run("--json", "--moved-from", join(dir, "old.md"), ...files);
   assert.equal(r.status, 0, JSON.stringify(r.json.problems));
-  assert.equal(r.json.problems.filter((p) => p.severity === "warn").length, 1, "見出しは注意だけで、終了コードに含めない");
+  // repo 関数の .git は空のディレクトリなので、ほかのファイルのリンクを確かめていないという注意も出る。
+  assert.equal(r.json.problems.filter((p) => p.severity === "warn" && /見出し/u.test(p.message)).length, 1, "見出しは注意だけで、終了コードに含めない");
 });
 
 test("長いコードブロックは注意だけで、終了コードに含めない", () => {
@@ -306,4 +308,126 @@ test("表のセルの末尾の句点を指摘し、ほかの節の見出しを�
     "error README.md:7 表のセルの末尾に句点がある",
     "warn README.md:14 節「バージョンを指定したインストール」は、節「インストール」と同じ話題なら、その中の節にする",
   ]);
+});
+
+// リポジトリの README の節へのリンクとして数えられないように、ほかのディレクトリの README を指すリンクの文字列は分けて書く。
+const UP_README = "READ" + "ME";
+
+// git のリポジトリを一時的なディレクトリに作り、files をコミットする。
+function gitRepo(files) {
+  const dir = mkdtempSync(join(tmpdir(), "readme-stats-git-"));
+  const git = (...args) => {
+    const r = spawnSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "core.autocrlf=false", ...args], { cwd: dir, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  git("init", "-q");
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+  git("add", "-A");
+  git("commit", "-q", "-m", "init");
+  return dir;
+}
+
+// 指摘の場所を、dir からの / 区切りのパスにする。
+const relAt = (dir, p) => {
+  const at = p.at.split(sep).join("/");
+  const base = dir.split(sep).join("/");
+  return `${at.startsWith(base) ? at.slice(base.length + 1) : at} ${p.message}`;
+};
+
+test("引数のワイルドカードを展開し、名前の順に並べ、重なりと . で始まる名前を除く", () => {
+  const broken = (name) => `# ${name}\n\n[切れた](missing-${name}.md)\n`;
+  const dir = repo({ "README.md": "# 名前\n", "docs/b.md": broken("b"), "docs/a.md": broken("a"), "docs/.c.md": broken("c"), "docs/x.txt": broken("x") });
+  const r = run("--json", "--no-config", join(dir, "README.md"), join(dir, "docs", "*.md"), join(dir, "docs", "a.md"), join(dir, "d?cs", "b.md"));
+  assert.equal(r.status, 1, r.stderr);
+  assert.deepEqual(r.json.problems.map((p) => relAt(dir, p)), [
+    "docs/a.md:3 リンク先「missing-a.md」が無い",
+    "docs/b.md:3 リンク先「missing-b.md」が無い",
+  ]);
+});
+
+test("ワイルドカードに一致するファイルが無ければ終了コード2", () => {
+  const dir = repo({ "README.md": "# 名前\n" });
+  const r = run("--no-config", join(dir, "README.md"), join(dir, "docs", "*.md"));
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /\*\.md に一致するファイルが無い|\*\.mdに一致するファイルが無い/u);
+});
+
+test("ワイルドカードの文字を含む名前のファイルがあれば、展開せずにそのファイルを読む", { skip: process.platform === "win32" && "Windows のファイル名には * を使えない" }, () => {
+  const dir = repo({ "README.md": "# 名前\n", "docs/*.md": "# 星\n\n[切れた](missing.md)\n", "docs/a.md": "# a\n" });
+  const r = run("--json", "--no-config", join(dir, "README.md"), join(dir, "docs", "*.md"));
+  assert.deepEqual(r.json.problems.map((p) => relAt(dir, p)), ["docs/*.md:3 リンク先「missing.md」が無い"]);
+});
+
+test("--moved-from-git で、リビジョンの README と照合し、書き換える前の行数を示す", () => {
+  const dir = gitRepo({ "README.md": "# 名前\r\n\r\n説明。\r\n\r\n```sh\r\ntemoto sync\r\n```\r\n" });
+  writeFileSync(join(dir, "README.md"), "# 名前\n\n説明。\n");
+  let r = run("--json", "--no-config", "--moved-from-git", "HEAD", join(dir, "README.md"));
+  assert.equal(r.status, 1, r.stderr);
+  assert.equal(r.json.movedFrom.from, "HEAD:README.md");
+  assert.deepEqual(r.json.movedFrom.stats, { lines: 7, proseLines: 1 });
+  assert.deepEqual(r.json.problems.filter((p) => p.severity === "error").map((p) => `${p.at} ${p.message}`), [
+    "HEAD:README.md:5 コードブロックの1行がどこにも無い（「temoto sync」など）",
+  ]);
+  r = run("--no-config", "--moved-from-git", "HEAD", join(dir, "README.md"));
+  assert.match(r.stdout, /書き換える前（HEAD:README\.md）: 全体7行、地の文1行\n {2}全体: 3行/u);
+});
+
+test("--moved-from-git の使い方の誤りと、リビジョンや README が無いときは終了コード2", () => {
+  const dir = gitRepo({ "other.md": "# ほか\n" });
+  writeFileSync(join(dir, "README.md"), "# 名前\n");
+  const readme = join(dir, "README.md");
+  let r = run("--moved-from-git", "HEAD", "--moved-from", readme, readme);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /一緒に指定できない/u);
+  r = run("--moved-from-git", "HEAD", readme);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /HEAD:README\.md が無い。新しく書いたときは、--moved-from-git を付けない/u);
+  r = run("--moved-from-git", "no-such-rev", readme);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /リビジョン「no-such-rev」が無い/u);
+  const plain = mkdtempSync(join(tmpdir(), "readme-stats-nogit-"));
+  writeFileSync(join(plain, "README.md"), "# 名前\n");
+  r = run("--moved-from-git", "HEAD", join(plain, "README.md"));
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /git のリポジトリの中に無い|git を実行できない/u);
+});
+
+test("--moved-from を付けたときは、ほかのファイルから README の無くなった節へのリンクを指摘する", () => {
+  const dir = gitRepo({
+    "README.md": "# 名前\n\n## 使い方\n\n## 古い節\n",
+    "src/main.go": `// 詳しくは ../${UP_README}#古い節 を見る\npackage main\n`,
+    "sub/README.md": "# 別\n\n## 古い節\n",
+    "sub/x.md": "[別のREADME](README.md#古い節)\n",
+    "links.md": "[外](https://github.com/o/r/blob/main/README.md#古い節) [残る](README.md#使い方) [名前の違う](myREADME.md#古い節)\n",
+  });
+  writeFileSync(join(dir, "README.md"), "# 名前\n\n## 使い方\n");
+  mkdirSync(join(dir, "docs"));
+  writeFileSync(join(dir, "docs", "new.md"), `# 新\n\n[戻る](../${UP_README}.md#古い節)\n`);
+  writeFileSync(join(dir, "docs", "arg.md"), `# 引数\n\n[戻る](../${UP_README}.md#古い節)\n`);
+  const r = run("--json", "--no-config", "--moved-from-git", "HEAD", join(dir, "README.md"), join(dir, "docs", "arg.md"));
+  assert.equal(r.status, 1, r.stderr);
+  const errors = r.json.problems.filter((p) => p.severity === "error").map((p) => relAt(dir, p).replace(/^.*?(docs|src)\//u, "$1/")).sort();
+  assert.deepEqual(errors, [
+    "docs/arg.md:3 アンカー「#古い節」が「../README.md」に無い",
+    `docs/new.md:3 README の節へのリンク「../${UP_README}.md#古い節」のアンカーが、今の README に無い`,
+    `src/main.go:1 README の節へのリンク「../${UP_README}#古い節」のアンカーが、今の README に無い`,
+  ]);
+});
+
+test("--moved-from を付けないときは、ほかのファイルのリンクを見ない。git が無ければ注意だけを出す", () => {
+  const dir = gitRepo({ "README.md": "# 名前\n\n## 古い節\n", "docs/a.md": `[戻る](../${UP_README}.md#古い節)\n` });
+  writeFileSync(join(dir, "README.md"), "# 名前\n");
+  let r = run("--json", "--no-config", join(dir, "README.md"));
+  assert.equal(r.status, 0, JSON.stringify(r.json.problems));
+  writeFileSync(join(dir, "old.md"), "# 名前\n\n## 古い節\n");
+  r = spawnSync(process.execPath, [SCRIPT, "--json", "--no-config", "--moved-from", join(dir, "old.md"), join(dir, "README.md")], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: "", Path: "" },
+  });
+  const problems = JSON.parse(r.stdout).problems;
+  assert.ok(problems.some((p) => p.severity === "warn" && /ほかのファイルのリンクは確かめていない/u.test(p.message)), r.stdout);
+  assert.ok(!problems.some((p) => p.severity === "error" && /README の節へのリンク/u.test(p.message)));
 });

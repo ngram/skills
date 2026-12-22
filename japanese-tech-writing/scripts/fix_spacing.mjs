@@ -11,20 +11,24 @@
 //   - 全角文字と英数字の間（「Claude Code の設定」→「Claude Codeの設定」）。textlint の
 //     ja-space-between-half-and-full-width（空白を入れない設定）に当たる
 //   - 全角文字とインラインコードの間（「`git log` で」→「`git log`で」）。textlint の ja-space-around-code に当たる
-// 場所を示すだけの空白:
+// 直さずに場所を示すだけの箇所:
 //   - 全角文字と、記号で始まる（または終わる）半角の語の間（「テンプレート .gitmessage」「./internal/... の」）。
 //     空白を取ると読みにくくなることがあるので、取るか「テンプレート（.gitmessage）」のように括弧で示すかを人が決める。
 //     git-commit スキルの check_message.mjs と同じ検査である
+//   - URL の直後に全角の文字が続く箇所（「（https://example.com）」）。自動リンクがその文字まで含むので、<URL> か
+//     [文字](URL) にする。どちらにするかは文書の書き方によるので、--fix では直さない
 // 変えない箇所:
 //   - ファイル先頭の frontmatter、コードブロック、インラインコードの中
 //   - URL の前後（空白を除くと、URL の自動リンクの範囲が変わる）
-//   - 行頭の引用、箇条書き、番号、見出しの記号の後ろ
+//   - 行頭の引用、箇条書き、番号、見出しの記号の後ろと、見出しや箇条書きの後ろの節の番号（### 1. 、- 1. ）の後ろ
 //   - 表の区切り（|）と強調の記号（* _ ~）の隣（空白を除くと、Markdown の解釈が変わることがある）
 //   - HTML のコメント（<!-- から --> まで。複数行にまたがるものを含む）の中と、区切りの隣。コメントは表示されない注記や、
 //     機械が読む印（sync-skills.mjs が生成するブロックのマーカーなど）なので、コードブロックと同じく検査しない。
 //     インラインコードの中の <!-- は、コメントの始まりとして扱わない
+//   - 自動生成のブロック（行頭の <!-- 名前:begin から <!-- 名前:end まで）。中身は生成元で決まるので、手で直さない。
+//     終わりのマーカーが無ければ、ブロックを飛ばさずに検査し、注意を出す（注意は終了コードに含めない）
 //
-// 空白が残っていれば、その箇所を示して終了コード1で終わる。--fix のときは、除いた後に残った箇所を示す。
+// 空白か URL の直後の全角の文字が残っていれば、その箇所を示して終了コード1で終わる。--fix のときは、除いた後に残った箇所を示す。
 // 改行（LF か CRLF）と先頭の BOM は、読み込んだときのまま書き戻す。
 
 import { readFileSync, writeFileSync } from "node:fs";
@@ -32,8 +36,12 @@ import { readFileSync, writeFileSync } from "node:fs";
 const USAGE = "使い方: node fix_spacing.mjs [--fix] <ファイル>...";
 const BOM = 0xfeff;
 
-// 行頭の書式の記号（引用、箇条書き、タスクリスト、番号付きの箇条書き、見出し）。この後ろの空白は Markdown の書式に必要なので変えない。
-const MARKER = /^[ \t]*(?:>[ \t]?)*(?:(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?|#{1,6}[ \t]+)?/u;
+// 行頭の書式の記号（引用、箇条書き、タスクリスト、番号付きの箇条書き、見出し）と、その後ろの節の番号（1.、1)、1.2、1.2.）。
+// この後ろの空白は Markdown の書式か節の番号の区切りなので変えない。箇条書きの記号の繰り返し（- 1. ）と、見出しや箇条書きの
+// 後ろの節の番号（### 1. ）も読み飛ばす。git-commit スキルの check_message.mjs の MARKER に合わせ、引用の記号と、
+// 番号付きの箇条書きの 1) の形を足したもの。
+// 区切りの記号の無い1つの数（### 1 状態）は、数と全角の文字の間の空白と見分けられないので、読み飛ばさない。
+const MARKER = /^[ \t]*(?:>[ \t]?)*(?:(?:(?:(?:[-*+]|\d+[.)])[ \t]+)+(?:\[[ xX]\][ \t]+)?(?:#{1,6}[ \t]+)?|#{1,6}[ \t]+)(?:(?:\d+(?:\.\d+)*[.)]|\d+(?:\.\d+)+)[ \t]+)?|(?:\d+(?:\.\d+)*[.)]|\d+(?:\.\d+)+)[ \t]+)?/u;
 // コードブロックの始まりと終わり。
 const FENCE = /^[ \t]{0,3}(`{3,}|~{3,})/u;
 // インラインコード（同じ数のバッククォートで囲んだ部分）。
@@ -48,6 +56,12 @@ const KEEP_NEXT_TO = new Set(["|", "*", "_", "~"]);
 // HTML のコメントの区切り。
 const COMMENT_OPEN = "<!--";
 const COMMENT_CLOSE = "-->";
+// 自動生成のブロックの始まりと終わりのマーカー。readme-writing スキルの readme_stats.mjs と同じ見分け方である。
+const GENERATED_BEGIN = /^[ \t]*<!--\s*\S+:begin\b/u;
+const GENERATED_END = /^[ \t]*<!--\s*\S+:end\b/u;
+// URL の終わりを決める半角の記号（[文字](URL)、[URL](URL)、<URL> の終わり）。この後ろの全角の文字は、自動リンクに含まれない。
+const URL_CLOSE = new Set([")", "]", ">"]);
+const ASCII_RUN = /^[!-~]+/u;
 
 // East Asian Width が W（全角）または F（Fullwidth）の範囲。git-commit スキルの check_message.mjs と同じ表である。
 const WIDE_RANGES = [
@@ -167,6 +181,26 @@ function findGaps(line, comments = []) {
   return gaps;
 }
 
+// URL の直後に全角の文字が続く箇所を探す。自動リンクは URL の終わりを空白か < で決めるので、その全角の文字までリンクに含む。
+// URL の始まりから続く半角の文字の並びの最後が ) ] > なら、リンクの終わりが決まっているので指摘しない。
+function findUrlTails(line, comments = []) {
+  const masked = maskCode(line);
+  const inComment = (i) => comments.some(([s, e]) => s <= i && i < e);
+  const tails = [];
+  for (const m of masked.matchAll(URL)) {
+    if (inComment(m.index)) continue;
+    const run = m[0].match(ASCII_RUN)[0];
+    const end = m.index + run.length;
+    if (end >= masked.length || URL_CLOSE.has(run.at(-1))) continue;
+    const next = String.fromCodePoint(masked.codePointAt(end));
+    if (!isFull(next)) continue;
+    const head = [...line.slice(m.index, end)];
+    const shown = (head.length > 30 ? "…" + head.slice(-29).join("") : head.join("")) + [...line.slice(end)].slice(0, 4).join("");
+    tails.push({ context: shown });
+  }
+  return tails;
+}
+
 // 空白の前後の数文字を、報告用に切り出す。
 function context(line, g) {
   const before = [...line.slice(0, g.start)].slice(-6).join("");
@@ -180,6 +214,8 @@ function processText(text, fix) {
   const eol = body.includes("\r\n") ? "\r\n" : "\n";
   const lines = body.split(/\r\n|\n/);
   const problems = [];
+  // 終わりのマーカーの無い、自動生成のブロックの始まりの行の番号。
+  const unclosed = [];
   let fixed = 0;
   let inFrontmatter = lines[0] === "---";
   let fence = null;
@@ -200,6 +236,16 @@ function processText(text, fix) {
       fence = f[1];
       continue;
     }
+    if (!inComment && GENERATED_BEGIN.test(line)) {
+      // 自動生成のブロックの中身は生成元で決まるので、終わりのマーカーの行まで検査も修正もしない。
+      const end = lines.findIndex((l, k) => k > n && GENERATED_END.test(l));
+      if (end !== -1) {
+        inComment = commentRanges(lines[end], false).open;
+        n = end;
+        continue;
+      }
+      unclosed.push(n + 1);
+    }
     const comments = commentRanges(line, inComment);
     inComment = comments.open;
     let out = line;
@@ -211,12 +257,20 @@ function processText(text, fix) {
       }
     }
     for (const g of gaps) {
-      if (!(fix && g.fixable)) problems.push({ line: n + 1, context: context(line, g), fixable: g.fixable });
+      if (!(fix && g.fixable)) problems.push({ line: n + 1, context: context(line, g), kind: g.fixable ? "fixable" : "symbol" });
     }
+    for (const t of findUrlTails(line, comments.ranges)) problems.push({ line: n + 1, context: t.context, kind: "url" });
     lines[n] = out;
   }
-  return { text: (bom ? String.fromCharCode(BOM) : "") + lines.join(eol), fixed, problems };
+  problems.sort((a, b) => a.line - b.line);
+  return { text: (bom ? String.fromCharCode(BOM) : "") + lines.join(eol), fixed, problems, unclosed };
 }
+
+const NOTES = {
+  fixable: "全角文字と英数字（またはインラインコード）の間に空白がある。--fix で除ける",
+  symbol: "全角文字と、記号で始まる（または終わる）語の間に空白がある。空白を取るか、括弧で示す",
+  url: "URLの直後に全角の文字がある。自動リンクがその文字まで含むので、<URL>か[文字](URL)にする",
+};
 
 function main(argv) {
   const fix = argv.includes("--fix");
@@ -233,11 +287,11 @@ function main(argv) {
       writeFileSync(file, result.text);
       console.log(`${file}: ${result.fixed} か所の空白を除いた`);
     }
+    for (const line of result.unclosed) {
+      console.log(`${file}:${line}: 注意: 自動生成のブロックの終わりが無い。ブロックを飛ばさずに検査した`);
+    }
     for (const p of result.problems) {
-      const note = p.fixable
-        ? "全角文字と英数字（またはインラインコード）の間に空白がある。--fix で除ける"
-        : "全角文字と、記号で始まる（または終わる）語の間に空白がある。空白を取るか、括弧で示す";
-      console.log(`${file}:${p.line}: 「${p.context}」 ${note}`);
+      console.log(`${file}:${p.line}: 「${p.context}」 ${NOTES[p.kind]}`);
     }
     remaining += result.problems.length;
   }

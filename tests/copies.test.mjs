@@ -20,6 +20,7 @@ const COPIES = [
     to: ["readme-writing/scripts/readme_stats.mjs", "scripts/sync-skills.mjs"],
   },
   { names: ["POLITE_END", "PADDING_END"], to: ["readme-writing/scripts/readme_stats.mjs"] },
+  { from: "readme-writing/scripts/readme_stats.mjs", names: ["GENERATED_BEGIN", "GENERATED_END"], to: ["japanese-tech-writing/scripts/fix_spacing.mjs"] },
   { from: "scripts/check-skill-updates.mjs", names: ["unzip", "readTree", "normalize"], to: ["plan-dispatch/scripts/copilot_setup.mjs"] },
 ];
 
@@ -55,6 +56,7 @@ test("コピー先の定義は、元のスクリプトと同じ", () => {
 
 test("元と同じ定義を持つスクリプトは、すべてコピーの一覧にある", () => {
   const listed = new Set(COPIES.flatMap(({ names: n, to }) => n.flatMap((name) => to.map((file) => `${file} ${name}`))));
+  const base = read(ORIGINAL);
   for (const from of new Set(COPIES.map((c) => c.from ?? ORIGINAL))) {
     const original = read(from);
     // 1行の const（リポジトリの名前やルートのパス）は、コピーでなくても同じになるので、check_message.mjs のほかでは関数だけを見る。
@@ -64,6 +66,8 @@ test("元と同じ定義を持つスクリプトは、すべてコピーの一�
       const text = read(file);
       for (const name of names) {
         const def = definition(text, name);
+        // check_message.mjs のコピーを、ほかのコピー元（readme_stats.mjs など）のコピーとして数えない。
+        if (from !== ORIGINAL && def !== null && def === definition(base, name)) continue;
         if (def !== null && def === definition(original, name)) {
           assert.ok(listed.has(`${file} ${name}`), `${file} の ${name} は ${from} のコピーなので、COPIES に足す`);
         }
