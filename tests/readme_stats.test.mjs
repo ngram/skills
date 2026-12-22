@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -414,6 +414,24 @@ test("--moved-from を付けたときは、ほかのファイルから README �
     "docs/arg.md:3 アンカー「#古い節」が「../README.md」に無い",
     `docs/new.md:3 README の節へのリンク「../${UP_README}.md#古い節」のアンカーが、今の README に無い`,
     `src/main.go:1 README の節へのリンク「../${UP_README}#古い節」のアンカーが、今の README に無い`,
+  ]);
+});
+
+test("README のパスが、git の返すパスと違う形（ジャンクションやシンボリックリンク、Windows の短い形）でも、ほかのファイルのリンクとリポジトリの中のリンクを確かめる", () => {
+  const dir = gitRepo({ "README.md": "# 名前\n\n## 古い節\n", "src/main.go": `// ../${UP_README}#古い節\npackage main\n` });
+  writeFileSync(join(dir, "README.md"), "# 名前\n\n[切れた](docs/missing.md)\n");
+  mkdirSync(join(dir, "docs"));
+  writeFileSync(join(dir, "docs", "arg.md"), `# 引数\n\n[戻る](../${UP_README}.md#古い節)\n`);
+  // 一時的なディレクトリの外から、リポジトリを指すジャンクション（Windows のほかではシンボリックリンク）を作る。
+  const link = join(mkdtempSync(join(tmpdir(), "readme-stats-link-")), "repo");
+  symlinkSync(dir, link, "junction");
+  const r = run("--json", "--no-config", "--moved-from-git", "HEAD", join(link, "README.md"), join(link, "docs", "*.md"), join(dir, "docs", "arg.md"));
+  assert.equal(r.status, 1, r.stderr);
+  const errors = r.json.problems.filter((p) => p.severity === "error").map((p) => p.message).sort();
+  assert.deepEqual(errors, [
+    `README の節へのリンク「../${UP_README}#古い節」のアンカーが、今の README に無い`,
+    "アンカー「#古い節」が「../README.md」に無い",
+    "リンク先「docs/missing.md」が無い",
   ]);
 });
 

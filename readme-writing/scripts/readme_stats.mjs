@@ -34,7 +34,7 @@
 // 同じ話題の節など）は終了コードに含めない。
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 const USAGE = `使い方: node readme_stats.mjs [オプション] <README> [ほかのファイル...]
@@ -156,6 +156,18 @@ function width(s) {
   let w = 0;
   for (const ch of s) w += isFull(ch) ? 2 : 1;
   return w;
+}
+
+// 実際のパス（シンボリックリンクとジャンクションを解決し、Windows の短い形を長い形にしたもの）。git の返すパスと
+// 比べるために使う。無いパスは、在る親ディレクトリまでを実際のパスにして、残りをつなぐ。
+function realPath(p) {
+  const abs = resolve(p);
+  try {
+    return realpathSync.native(abs);
+  } catch {
+    const parent = dirname(abs);
+    return parent === abs ? abs : join(realPath(parent), basename(abs));
+  }
 }
 
 // 先頭の BOM を除き、改行を LF にそろえる。
@@ -520,7 +532,7 @@ function expandFiles(files) {
     const list = WILDCARD.test(f) && !existsSync(f) ? expandWildcard(f) : [f];
     if (list.length === 0) throw new UsageError(`${f}に一致するファイルが無い`);
     for (const g of list) {
-      const key = resolve(g).toLowerCase();
+      const key = realPath(g).toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(g);
@@ -552,7 +564,7 @@ function readFromGit(readme, rev) {
   return parse(label, normalizeText(shown.stdout));
 }
 
-// リンク先を相対パスで解決するときの根。.git のあるディレクトリで、無ければ README のディレクトリ。
+// リンク先を相対パスで解決するときの根。.git のあるディレクトリで、無ければ README のディレクトリ。dir は実際のパスで渡す。
 function findRoot(dir) {
   for (let d = resolve(dir); ; d = dirname(d)) {
     if (existsSync(join(d, ".git"))) return d;
@@ -586,7 +598,8 @@ function checkLinks(doc, root, cache, problems) {
     } catch {
       // 復号できないものはそのまま比べる
     }
-    const resolved = path ? resolve(dirname(doc.file), path) : resolve(doc.file);
+    const base = realPath(dirname(doc.file));
+    const resolved = path ? resolve(base, path) : realPath(doc.file);
     // リポジトリの外を指すリンク（GitHub の ../../issues など）は確かめない。
     if (resolved !== root && !resolved.startsWith(root + sep)) continue;
     const at = `${doc.file}:${index + 1}`;
@@ -601,7 +614,7 @@ function checkLinks(doc, root, cache, problems) {
     }
     if (!cache.get(resolved).has(anchor.toLowerCase())) {
       // リンクと同じ / 区切りで示す。Windows の relative() は \ 区切りを返す。
-      const where = path ? `「${relative(dirname(doc.file), resolved).split(sep).join("/") || path}」` : "このファイル";
+      const where = path ? `「${relative(base, resolved).split(sep).join("/") || path}」` : "このファイル";
       problems.push({ severity: "error", at, message: `アンカー「#${anchor}」が${where}に無い` });
     }
   }
@@ -613,13 +626,13 @@ const README_LINK = /[^\s"'`()<>[\]]*readme(?:\.md)?#[^\s"'`()<>[\]#]*/giu;
 // 引数に渡していないファイルの、README の節へのリンクを確かめる。git grep で探すので、git の管理するファイル（.gitignore で
 // 除いていない、まだ足していないファイルを含む）だけを見る。argFiles は引数のファイルで、checkLinks 関数で確かめている。
 function checkOtherLinks(doc, argFiles, problems) {
-  const readme = resolve(doc.file);
+  const readme = realPath(doc.file);
   const top = git(["rev-parse", "--show-toplevel"], dirname(readme));
   if (top.error || top.status !== 0) {
     problems.push({ severity: "warn", at: doc.file, message: "git が無いか、git のリポジトリの中に無いので、ほかのファイルのリンクは確かめていない" });
     return;
   }
-  const root = resolve(top.stdout.trim());
+  const root = realPath(top.stdout.trim());
   const found = git(["-c", "core.quotePath=false", "grep", "--untracked", "-n", "-I", "-i", "-z", "-E", "README(\\.md)?#"], root);
   if (found.status === 1) return; // 一致なし
   if (found.status !== 0) {
@@ -627,7 +640,7 @@ function checkOtherLinks(doc, argFiles, problems) {
     return;
   }
   const same = (a, b) => a.toLowerCase() === b.toLowerCase();
-  const skip = argFiles.map((f) => resolve(f));
+  const skip = argFiles.map((f) => realPath(f));
   const anchors = anchorsOf(doc.text, doc.rows);
   for (const rec of found.stdout.split("\n")) {
     const [file, line, text] = rec.split("\0");
@@ -650,7 +663,7 @@ function checkOtherLinks(doc, argFiles, problems) {
         // 復号できないものはそのまま比べる
       }
       if (!anchor || anchors.has(anchor.toLowerCase())) continue;
-      const at = `${relative(process.cwd(), path).split(sep).join("/")}:${line}`;
+      const at = `${relative(realPath(process.cwd()), path).split(sep).join("/")}:${line}`;
       problems.push({ severity: "error", at, message: `README の節へのリンク「${m[0]}」のアンカーが、今の README に無い` });
     }
   }
@@ -829,7 +842,7 @@ function analyze(opts) {
   }
 
   const docs = [doc, ...others.map((f) => parse(f))];
-  const root = findRoot(dirname(readme));
+  const root = findRoot(realPath(dirname(readme)));
   const cache = new Map();
   for (const d of docs) checkLinks(d, root, cache, problems);
 
