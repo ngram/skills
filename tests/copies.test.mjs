@@ -22,13 +22,18 @@ const COPIES = [
   { names: ["POLITE_END", "PADDING_END"], to: ["readme-writing/scripts/readme_stats.mjs"] },
   { from: "readme-writing/scripts/readme_stats.mjs", names: ["GENERATED_BEGIN", "GENERATED_END"], to: ["japanese-tech-writing/scripts/fix_spacing.mjs"] },
   { from: "scripts/check-skill-updates.mjs", names: ["unzip", "readTree", "normalize"], to: ["plan-dispatch/scripts/copilot_setup.mjs"] },
+  {
+    from: "spell-check/scripts/check_spelling.mjs",
+    names: ["CONFIG_NAMES", "TYPOS_TABLE", "typosAvailable", "isTyposConfig", "repoTop"],
+    to: ["spell-check/scripts/add_word.mjs"],
+  },
 ];
 
 const read = (file) => readFileSync(join(ROOT, file), "utf8").replace(/\r\n?/gu, "\n");
 
-// トップレベルの定義（1行の const、[ ] の表の const、function の本体）を名前で取り出す。無ければ null。
+// トップレベルの定義（1行の const、[ ] の表と { } のオブジェクトの const、function の本体）を名前で取り出す。無ければ null。
 function definition(text, name) {
-  const m = text.match(new RegExp(`^const ${name} = \\[[\\s\\S]*?^\\];$|^const ${name} = .*;$|^function ${name}\\([\\s\\S]*?^\\}$`, "mu"));
+  const m = text.match(new RegExp(`^const ${name} = \\[[\\s\\S]*?^\\];$|^const ${name} = \\{[\\s\\S]*?^\\};$|^const ${name} = .*;$|^function ${name}\\([\\s\\S]*?^\\}$`, "mu"));
   return m ? m[0] : null;
 }
 
