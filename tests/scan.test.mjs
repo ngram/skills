@@ -235,3 +235,140 @@ test("--staged は、ステージしたファイルが無ければ終了コー�
   assert.equal(scan("--repo", newRepo(), "--staged").status, 0);
   assert.equal(scan("--staged", "--dir", ROOT).status, 2);
 });
+
+// ---------------------------------------------------------------------------
+// 検査の材料の節（取得先、パッケージの定義、消されたファイル、中身を調べていないファイル）
+
+// 節の見出しから、次の空行か見出しまでの行。
+function section(stdout, title) {
+  const lines = stdout.split(/\r?\n/);
+  const at = lines.findIndex((l) => l.startsWith(`== ${title}`));
+  assert.notEqual(at, -1, `節「${title}」が無い:\n${stdout}`);
+  const end = lines.findIndex((l, i) => i > at && (l === "" || l.startsWith("== ")));
+  return lines.slice(at, end === -1 ? undefined : end);
+}
+
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d]);
+
+test("取得先の URL を出し、URL の中のユーザー名とトークンは出力のどこにも出さない", () => {
+  const dir = newRepo();
+  commit(dir, { "README.md": "# 例\n" }, "最初のコミット");
+  git(dir, ["remote", "add", "origin", `https://hanako:${TOKEN}@git.example.com/o/r.git`]);
+  git(dir, ["remote", "add", "mirror", `https://${PASSWORD}@git.example.com/o/r.git`]);
+  git(dir, ["remote", "add", "ssh", "git@github.com:o/r.git"]);
+  const r = scan("--repo", dir);
+  assert.equal(r.status, 0, r.stdout);
+  assert.match(r.stdout, /^取得先: origin https:\/\/\*\*\*@git\.example\.com\/o\/r\.git$/m);
+  assert.match(r.stdout, /^取得先: mirror https:\/\/\*\*\*@git\.example\.com\/o\/r\.git$/m);
+  assert.match(r.stdout, /^取得先: ssh git@github\.com:o\/r\.git$/m);
+  for (const out of [r.stdout, r.stderr]) {
+    assert.ok(!out.includes(TOKEN) && !out.includes(PASSWORD) && !out.includes("hanako"), out);
+  }
+  assert.match(scan("--repo", newRepoWithCommit()).stdout, /^取得先: なし$/m);
+});
+
+function newRepoWithCommit() {
+  const dir = newRepo();
+  commit(dir, { "README.md": "# 例\n" }, "最初のコミット");
+  return dir;
+}
+
+test("HEAD のパッケージの定義の名前を出し、読めない名前はそう示す", () => {
+  const dir = newRepo();
+  commit(dir, {
+    "package.json": JSON.stringify({ name: "@o/web", version: "1.0.0" }),
+    "tools/package.json": JSON.stringify({ name: "tools", private: true }),
+    "node_modules/dep/package.json": JSON.stringify({ name: "dep" }),
+    "broken/package.json": "{ name: ",
+    "foo.gemspec": 'Gem::Specification.new do |s|\n  s.name = "foo-gem"\nend\n',
+    "dyn.gemspec": "Gem::Specification.new do |s|\n  s.name = NAME\nend\n",
+    "py/pyproject.toml": '[build-system]\nrequires = ["hatchling"]\n\n[project]\nname = "foo-py"\n',
+    "rs/Cargo.toml": '[package]\nname = "foo-rs"\nversion = "0.1.0"\npublish = false\n',
+    "ws/Cargo.toml": '[workspace]\nmembers = ["a"]\n',
+  }, "パッケージの定義");
+  const lines = section(scan("--repo", dir).stdout, "パッケージの定義");
+  assert.deepEqual(lines.slice(1), [
+    "broken/package.json: 名前を読めない（動的な値か、書き方が違う。ファイルを開いて確かめる）",
+    "dyn.gemspec: 名前を読めない（動的な値か、書き方が違う。ファイルを開いて確かめる）",
+    "foo.gemspec: foo-gem",
+    "package.json: @o/web（private ではない）",
+    "py/pyproject.toml: foo-py",
+    "rs/Cargo.toml: foo-rs（publish = false）",
+    "tools/package.json: tools（private）",
+    "ws/Cargo.toml: ワークスペースの定義（[package] が無い）",
+  ]);
+});
+
+test("HEAD が無いとき、パッケージの定義の節にそう示し、検査は続ける", () => {
+  const dir = newRepo();
+  commit(dir, { "package.json": JSON.stringify({ name: "x" }) }, "最初のコミット");
+  git(dir, ["checkout", "-q", "--orphan", "empty"]);
+  const r = scan("--repo", dir);
+  assert.equal(r.status, 0, r.stdout);
+  assert.deepEqual(section(r.stdout, "パッケージの定義"), ["== パッケージの定義（HEAD）", "HEAD が無い"]);
+});
+
+test("消したファイルを、最後に消したコミットとともに出し、戻したファイルは出さない", () => {
+  const dir = newRepo();
+  commit(dir, { "a.txt": "a\n", "b.txt": "b\n", "keep.txt": "k\n" }, "追加");
+  commit(dir, { "a.txt": null, "b.txt": null }, "削除");
+  commit(dir, { "a.txt": "a2\n" }, "a.txt を戻す");
+  const last = commit(dir, { "a.txt": null }, "a.txt をもう一度消す");
+  const lines = section(scan("--repo", dir).stdout, "消されたファイル");
+  const removedB = git(dir, ["rev-parse", "--short=7", "HEAD~2"]);
+  assert.deepEqual(lines, ["== 消されたファイル（2）", `a.txt（コミット ${last.slice(0, 7)} で削除）`, `b.txt（コミット ${removedB} で削除）`]);
+
+  commit(dir, { "b.txt": "b2\n" }, "b.txt を戻す");
+  assert.deepEqual(section(scan("--repo", dir).stdout, "消されたファイル"), ["== 消されたファイル（1）", `a.txt（コミット ${last.slice(0, 7)} で削除）`]);
+});
+
+test("中身を調べていないファイルを、理由と種類とともに出し、画像を先頭に並べる", () => {
+  const dir = newRepo();
+  commit(dir, { "z.bin": Buffer.from([1, 0, 2]), "docs/shot.png": PNG, "big.txt": "x".repeat(200), "skip/a.bin": Buffer.from([0]) }, "追加");
+  commit(dir, { "docs/shot.png": Buffer.concat([PNG, Buffer.from([1])]) }, "画像の差し替え");
+  const r = scan("--repo", dir, "--max-bytes", "100", "--exclude", "^skip/");
+  assert.equal(r.status, 0, r.stdout);
+  assert.deepEqual(section(r.stdout, "中身を調べていないファイル"), [
+    "== 中身を調べていないファイル（3）",
+    "docs/shot.png（バイナリ、画像、版 2）",
+    "big.txt（100 バイト超）",
+    "z.bin（バイナリ）",
+    "除外したファイル: 1（--exclude に一致。一覧には出さない）",
+  ]);
+});
+
+test("--dir と --staged も、中身を調べていないファイルを出す", () => {
+  const dir = join(ROOT, "unscanned-dir");
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  writeFileSync(join(dir, "docs", "spec.pdf"), Buffer.from("%PDF-1.4\n\0"));
+  writeFileSync(join(dir, "a.txt"), "a\n");
+  assert.deepEqual(section(scan("--dir", dir).stdout, "中身を調べていないファイル"), ["== 中身を調べていないファイル（1）", "docs/spec.pdf（バイナリ、PDF）"]);
+
+  const repo = newRepo();
+  writeFileSync(join(repo, "photo.jpg"), PNG);
+  git(repo, ["add", "-A"]);
+  assert.deepEqual(section(scan("--repo", repo, "--staged").stdout, "中身を調べていないファイル"), ["== 中身を調べていないファイル（1）", "photo.jpg（バイナリ、画像）"]);
+  assert.match(scan("--dir", join(ROOT, "unscanned-dir", "docs"), "--exclude", "pdf").stdout, /^== 中身を調べていないファイル（0）\n除外したファイル: 1/m);
+});
+
+test("100件を超える一覧は「ほか N 件」になり、材料の節は終了コードに数えない", () => {
+  const dir = join(ROOT, "many-binaries");
+  mkdirSync(dir);
+  for (let i = 0; i < 103; i++) writeFileSync(join(dir, `f${String(i).padStart(3, "0")}.bin`), Buffer.from([0, i]));
+  const r = scan("--dir", dir);
+  assert.equal(r.status, 0, r.stdout);
+  const lines = section(r.stdout, "中身を調べていないファイル");
+  assert.equal(lines[0], "== 中身を調べていないファイル（103）");
+  assert.equal(lines.length, 1 + 100 + 1);
+  assert.match(lines.at(-1), /^ほか 3 件/);
+  assert.match(r.stdout, /見つかったもの: なし/);
+});
+
+test("パスワードに @ がそのまま入った取得先の URL も、ホストの前の最後の @ までを伏せる", () => {
+  const dir = newRepoWithCommit();
+  const secret = ["Hunter", "2"].join("@");
+  git(dir, ["remote", "add", "origin", `https://hanako:${secret}@git.example.com/o/r@v1.git`]);
+  const r = scan("--repo", dir);
+  assert.match(r.stdout, /^取得先: origin https:\/\/\*\*\*@git\.example\.com\/o\/r@v1\.git$/m);
+  for (const out of [r.stdout, r.stderr]) assert.ok(!out.includes("Hunter") && !out.includes("2@git") && !out.includes("hanako"), out);
+});

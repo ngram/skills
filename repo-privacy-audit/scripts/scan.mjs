@@ -21,6 +21,10 @@
 //   --max-bytes <数>      これより大きいファイルの中身は調べない（既定 2000000）
 //   --show                見つかった値を伏せずに表示する。既定では値の先頭の数文字と長さだけを出す
 //
+// 出力: 「調べた範囲」の節と、「見つかったもの」の節。--repo では、調べた範囲の側に、取得先の URL、パッケージの定義、
+// 消されたファイル、中身を調べていないファイルの節も出す（--dir と --staged は、中身を調べていないファイルの節だけ）。
+// これらの節は検査の材料で、見つかったものの件数と終了コードには数えない。
+//
 // 終了コード: 見つかったものがあれば1、無ければ0、使い方の誤りや git の失敗は2。
 
 import { spawnSync } from "node:child_process";
@@ -45,6 +49,8 @@ const SEVERITIES = ["高", "中", "低"];
 const SHOWN_LOCATIONS = 3;
 const SHOWN_VALUES_PER_RULE = 30;
 const MAX_ORIGIN_LOOKUPS = 100;
+// 消されたファイルと中身を調べていないファイルの一覧に出す行の上限。
+const SHOWN_LIST_LINES = 100;
 
 // ---------------------------------------------------------------------------
 // 検出の規則
@@ -345,6 +351,167 @@ function scanPath(path, findings, location) {
 const isBinary = (buf) => buf.subarray(0, 8000).includes(0);
 
 // ---------------------------------------------------------------------------
+// 検査の材料の節（見つかったものには数えない）
+
+// 制御文字（改行など）を含むパスは、JSON の文字列の形で示す。1行に1件の一覧が崩れないようにするため。
+const showPath = (p) => (/[\x00-\x1f\x7f]/.test(p) ? JSON.stringify(p) : p);
+
+// 画像、PDF、Office の文書は、写った個人情報や、文書のプロパティの作成者名がありうるので、種類を添えて一覧の先頭に並べる。
+const DOCUMENT_KINDS = [
+  ["画像", /\.(?:png|jpe?g|gif|heic|heif|webp|bmp|tiff?|ico|psd)$/i],
+  ["PDF", /\.pdf$/i],
+  ["Office の文書", /\.(?:docx?|xlsx?|pptx?|odt|ods|odp|rtf|key|numbers|pages)$/i],
+];
+const documentKind = (path) => DOCUMENT_KINDS.find(([, re]) => re.test(path))?.[0] ?? null;
+
+// 中身を調べていないファイルを集める。除外したファイルは、利用者が意図して外したものなので件数だけを数える。
+class Unscanned {
+  constructor(maxBytes) {
+    this.maxBytes = maxBytes;
+    this.byPath = new Map();
+    this.excluded = 0;
+  }
+
+  add(path, reason) {
+    let e = this.byPath.get(path);
+    if (!e) {
+      e = { path, reasons: new Set(), versions: 0 };
+      this.byPath.set(path, e);
+    }
+    e.reasons.add(reason === "large" ? `${this.maxBytes} バイト超` : "バイナリ");
+    e.versions += 1;
+  }
+
+  // versions: 版の数を添えるか（--repo では、同じパスの版が複数ありうる）。
+  lines(versions) {
+    const entries = [...this.byPath.values()].map((e) => ({ ...e, kind: documentKind(e.path) }));
+    entries.sort((a, b) => (a.kind === null) - (b.kind === null) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const out = [entries.length || this.excluded ? `== 中身を調べていないファイル（${entries.length}）` : "== 中身を調べていないファイル: なし"];
+    const shown = entries.slice(0, SHOWN_LIST_LINES).map((e) => {
+      const notes = [...e.reasons, ...(e.kind ? [e.kind] : []), ...(versions && e.versions > 1 ? [`版 ${e.versions}`] : [])];
+      return `${showPath(e.path)}（${notes.join("、")}）`;
+    });
+    out.push(...shown);
+    if (entries.length > SHOWN_LIST_LINES) out.push(`ほか ${entries.length - SHOWN_LIST_LINES} 件（--exclude で確かめ終えたパスを外すと、残りが出る）`);
+    if (this.excluded) out.push(`除外したファイル: ${this.excluded}（--exclude に一致。一覧には出さない）`);
+    return out;
+  }
+}
+
+// URL の中のユーザー名とパスワード（トークン）を伏せる。https://<ユーザー>:<トークン>@host/... の形と、https://<トークン>@host/... の形。
+// パスワードに @ がそのまま入っていることがあるので、ホストの前の最後の @ までを伏せる（[^/] は貪欲に、最初の / の手前の最後の @ まで進む）。
+const maskUrlCredentials = (url) => url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/\s]+@/i, "$1***@");
+
+// 取得先の URL（git config の remote.<名前>.url）。リモートが無ければ「なし」。
+function remoteLines(git) {
+  const r = git(["config", "--get-regexp", "^remote\\..*\\.url$"], { allowFail: true });
+  // 一致が無いときの終了コードは1。それ以外の失敗は、理由を示して検査を続ける。
+  if (r.status !== 0 && r.status !== 1) return [`取得先: 読めない（${String(r.stderr).trim()}）`];
+  const remotes = String(r.stdout).split("\n").filter(Boolean).map((line) => {
+    const m = line.match(/^remote\.(.+)\.url (.*)$/s);
+    return m ? `${m[1]} ${maskUrlCredentials(m[2])}` : maskUrlCredentials(line);
+  });
+  return remotes.length ? remotes.map((r) => `取得先: ${r}`) : ["取得先: なし"];
+}
+
+// HEAD のファイル（パス、blob、大きさ）。HEAD が無ければ null。
+function headEntries(git) {
+  const r = git(["ls-tree", "-r", "-z", "-l", "HEAD"], { allowFail: true });
+  if (r.status !== 0) return null;
+  const entries = [];
+  for (const entry of r.stdout.split("\0")) {
+    const m = entry.match(/^\S+ blob (\S+)\s+(\d+)\t(.*)$/s);
+    if (m) entries.push({ sha: m[1], size: Number(m[2]), path: m[3] });
+  }
+  return entries;
+}
+
+const PACKAGE_FILE = /(?:^|\/)(?:package\.json|[^/]+\.gemspec|pyproject\.toml|Cargo\.toml)$/;
+const UNREADABLE = "名前を読めない（動的な値か、書き方が違う。ファイルを開いて確かめる）";
+
+// TOML の節（[project] など）の中の、キーの文字列のリテラルの値。節やキーが無ければ undefined、文字列でなければ null。
+function tomlValue(text, section, key) {
+  let inSection = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const head = line.match(/^\[\s*([^\]]+?)\s*\]$/);
+    if (head) {
+      inSection = head[1] === section;
+      continue;
+    }
+    if (!inSection) continue;
+    const m = line.match(new RegExp(`^${escapeRegExp(key)}\\s*=\\s*(.*)$`));
+    if (!m) continue;
+    const v = m[1].match(/^"([^"\\]*)"|^'([^']*)'/);
+    if (v) return v[1] ?? v[2];
+    if (/^(?:true|false)\b/.test(m[1])) return m[1].startsWith("true");
+    return null;
+  }
+  return undefined;
+}
+
+// パッケージの定義のファイルから、名前と、公開しない印を読む。
+function describePackage(path, text) {
+  const file = path.split("/").pop();
+  if (file === "package.json") {
+    let json;
+    try {
+      json = JSON.parse(text.replace(/^\uFEFF/, ""));
+    } catch {
+      return UNREADABLE;
+    }
+    if (typeof json?.name !== "string") return UNREADABLE;
+    return `${json.name}（${json.private === true ? "private" : "private ではない"}）`;
+  }
+  if (file.endsWith(".gemspec")) {
+    const m = text.match(/\.name\s*=\s*(?:"([^"#\\]+)"|'([^'\\]+)')/);
+    return m ? m[1] ?? m[2] : UNREADABLE;
+  }
+  if (file === "pyproject.toml") {
+    const name = tomlValue(text, "project", "name") ?? tomlValue(text, "tool.poetry", "name");
+    return typeof name === "string" ? name : UNREADABLE;
+  }
+  // Cargo.toml。[package] の無いファイルは、ワークスペースの定義だけのもの。
+  const name = tomlValue(text, "package", "name");
+  if (name === undefined && tomlValue(text, "workspace", "members") !== undefined) return "ワークスペースの定義（[package] が無い）";
+  if (typeof name !== "string") return UNREADABLE;
+  return tomlValue(text, "package", "publish") === false ? `${name}（publish = false）` : name;
+}
+
+// HEAD のパッケージの定義。node_modules/ と vendor/ の下と、--exclude に一致するパスは見ない。
+function packageLines(git, head, opts) {
+  const out = ["== パッケージの定義（HEAD）"];
+  if (head === null) return [...out, "HEAD が無い"];
+  const files = head.filter((e) => PACKAGE_FILE.test(e.path) && !/(?:^|\/)(?:node_modules|vendor)\//.test(e.path) && !opts.excludes.some((re) => re.test(e.path)));
+  if (!files.length) return [...out, "なし"];
+  files.sort((a, b) => (a.path < b.path ? -1 : 1));
+  for (const b of readBlobs(git, files)) out.push(`${showPath(b.path)}: ${describePackage(b.path, b.data.toString("utf8"))}`);
+  return out;
+}
+
+// 消されたファイル。パスごとに最後に消したコミットを1つ選び、今の HEAD にあるパス（消したあとに戻したもの）は除く。
+function deletedLines(git, head) {
+  const r = git(["log", "--all", "--no-renames", "--diff-filter=D", "--name-only", "-z", "--format=%x1e%H"], { allowFail: true });
+  if (r.status !== 0) return ["== 消されたファイル: 読めない", `  ${String(r.stderr).trim()}`];
+  const inHead = new Set((head ?? []).map((e) => e.path));
+  const deleted = new Map();
+  // 1件は「\x1e<コミット>\0\n<パス>\0<パス>\0…」の形。git log は新しいコミットから出すので、最初に出たものが最後の削除。
+  for (const rec of r.stdout.split("\x1e")) {
+    const [sha, ...paths] = rec.split("\0");
+    if (!sha) continue;
+    for (const [i, raw] of paths.entries()) {
+      const p = i === 0 ? raw.replace(/^\n/, "") : raw;
+      if (p && !inHead.has(p) && !deleted.has(p)) deleted.set(p, sha);
+    }
+  }
+  if (!deleted.size) return ["== 消されたファイル: なし"];
+  const out = [`== 消されたファイル（${deleted.size}）`];
+  for (const [p, sha] of [...deleted].slice(0, SHOWN_LIST_LINES)) out.push(`${showPath(p)}（コミット ${short(sha)} で削除）`);
+  if (deleted.size > SHOWN_LIST_LINES) out.push(`ほか ${deleted.size - SHOWN_LIST_LINES} 件（全体は git log --all --diff-filter=D --name-only --format='%h' で出る）`);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // git
 
 function makeGit(cwd) {
@@ -399,6 +566,7 @@ function scanRepo(repo, opts, rules, findings) {
   const kinds = { ブランチ: 0, タグ: 0, リモート追跡: 0, PR: 0, その他: 0 };
   for (const r of refs) kinds[refKind(r)] += 1;
   summary.push(`対象: ${repo}（git の全参照）`);
+  summary.push(...remoteLines(git));
   summary.push(`参照: ${Object.entries(kinds).map(([k, n]) => `${k} ${n}`).join("、")}`);
   if (kinds.PR === 0) {
     summary.push("  PR の参照（refs/pull/*）が無い。GitHub では、マージ後に消したブランチの内容も PR から辿れる。");
@@ -429,14 +597,19 @@ function scanRepo(repo, opts, rules, findings) {
   let excluded = 0;
   let binary = 0;
   const targets = [];
+  const unscanned = new Unscanned(opts.maxBytes);
   for (const b of blobs) {
     if (opts.excludes.some((re) => re.test(b.path))) excluded += 1;
-    else if (b.size > opts.maxBytes) large += 1;
-    else targets.push(b);
+    else if (b.size > opts.maxBytes) {
+      large += 1;
+      unscanned.add(b.path, "large");
+    } else targets.push(b);
   }
+  unscanned.excluded = excluded;
   for (const b of readBlobs(git, targets)) {
     if (isBinary(b.data)) {
       binary += 1;
+      unscanned.add(b.path, "binary");
       continue;
     }
     scanText(b.data.toString("utf8"), rules, findings, { kind: "blob", path: b.path, blob: b.sha });
@@ -507,6 +680,17 @@ function scanRepo(repo, opts, rules, findings) {
     summary.push(`${String(id.count).padStart(6)}  ${hideTerms(id.name)} <${email}>（${[...id.roles].join("・")}）`);
   }
   summary.push(`タイムゾーン: ${[...zones].sort((a, b) => b[1] - a[1]).map(([z, n]) => `${z}（${n}）`).join("、")}`);
+
+  // 検査の材料の節。git のコマンドが失敗しても、理由を示して検査を続ける（終了コードは変えない）。
+  const head = headEntries(git);
+  for (const section of [() => packageLines(git, head, opts), () => deletedLines(git, head), () => unscanned.lines(true)]) {
+    summary.push("");
+    try {
+      summary.push(...section());
+    } catch (e) {
+      summary.push(`== 読めない節: ${e.message}`);
+    }
+  }
 
   annotateLocations(git, findings);
   return summary;
@@ -602,16 +786,21 @@ function scanStaged(repo, opts, rules, findings) {
   let excluded = 0;
   let binary = 0;
   const targets = [];
+  const unscanned = new Unscanned(opts.maxBytes);
   entries.forEach((e, i) => {
     scanPath(e.path, findings, { kind: "file", path: e.path });
     const size = Number(sizes[i]);
     if (opts.excludes.some((re) => re.test(e.path))) excluded += 1;
-    else if (size > opts.maxBytes) large += 1;
-    else targets.push({ ...e, size });
+    else if (size > opts.maxBytes) {
+      large += 1;
+      unscanned.add(e.path, "large");
+    } else targets.push({ ...e, size });
   });
+  unscanned.excluded = excluded;
   for (const e of readBlobs(git, targets)) {
     if (isBinary(e.data)) {
       binary += 1;
+      unscanned.add(e.path, "binary");
       continue;
     }
     // 足した行だけを取り出さず、全体に規則を当ててから絞る。前後の行にまたがる一致も見つけるためである。
@@ -621,6 +810,7 @@ function scanStaged(repo, opts, rules, findings) {
   }
   summary.push(`ファイル ${entries.length}（中身を調べた ${targets.length - binary}、バイナリ ${binary}、${opts.maxBytes} バイト超 ${large}、除外 ${excluded}）`);
   summary.push("変更したファイルは、足した行だけを調べた。行の番号はステージした内容のもので、git show :<パス> で開ける");
+  summary.push("", ...unscanned.lines(false));
   return summary;
 }
 
@@ -641,6 +831,7 @@ function scanDir(dir, opts, rules, findings) {
   let large = 0;
   let excluded = 0;
   const files = listFiles(dir);
+  const unscanned = new Unscanned(opts.maxBytes);
   for (const file of files) {
     const rel = relative(dir, file).split(sep).join("/");
     scanPath(rel, findings, { kind: "file", path: rel });
@@ -650,11 +841,13 @@ function scanDir(dir, opts, rules, findings) {
     }
     if (statSync(file).size > opts.maxBytes) {
       large += 1;
+      unscanned.add(rel, "large");
       continue;
     }
     const buf = readFileSync(file);
     if (isBinary(buf)) {
       binary += 1;
+      unscanned.add(rel, "binary");
       continue;
     }
     scanned += 1;
@@ -663,6 +856,8 @@ function scanDir(dir, opts, rules, findings) {
   return [
     `対象: ${dir}（ディレクトリ）`,
     `ファイル ${files.length}（中身を調べた ${scanned}、バイナリ ${binary}、${opts.maxBytes} バイト超 ${large}、除外 ${excluded}）`,
+    "",
+    ...Object.assign(unscanned, { excluded }).lines(false),
   ];
 }
 
