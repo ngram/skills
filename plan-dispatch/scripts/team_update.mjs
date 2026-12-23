@@ -22,10 +22,10 @@
 //   leader <セッション名> [--ref <参照>] [--session-id <ID>]
 //   sync --agents <ファイルか->
 //   add <タスクID> --title <題名> --problem <問題> --approach <対応方針> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>]
-//   new --title <題名> --problem <問題> --approach <対応方針> --body <ファイルか-> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>] [--assign <ワーカーID>] [--overlap-ok]
+//   new --title <題名> --problem <問題> --approach <対応方針> --body <ファイルか-> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>] [--assign <ワーカーIDかauto>] [--overlap-ok]
 //   chain <最初のタスクID> [<タスクID>...]
 //   depends <タスクID> <先のタスクID>...
-//   assign <タスクID> <ワーカーID>
+//   assign <タスクID> [<ワーカーID>]（ワーカーを省くと、rankWorkers の点数で選ぶ。出力の chosen に理由）
 //   done <タスクID> <一言>
 //   blocked <タスクID> <一言>
 //   answer <タスクID> [<答え>]
@@ -87,7 +87,11 @@ import {
   prCommits,
   prFiles,
   prState,
+  rankWorkers,
+  currentSessionId,
+  choiceTarget,
   readPaths,
+  readSessions,
   readTaskFile,
   readTeam,
   readTodo,
@@ -559,6 +563,7 @@ ops.resend = ({ root, teamId, pos, opts }) => {
     w.task = t.id;
     w.status = "working";
     w.lastRequest = { kind, task: t.id, answered: false, sentAt };
+    recordSession(t, w, sentAt);
     return { op: "resend", kind, task: t.id, worker: id, sentAt };
   });
   const path = taskFilePath(root, teamId, taskId).replace(/\\/gu, "/");
@@ -612,33 +617,6 @@ function parseAgents(text, notices) {
   return { self, rows, complete };
 }
 
-// 動いているセッションの記録（名前、セッションのID、作業フォルダー）。公開された形式ではないので、読めなければ null を返す。
-function readSessions(notices) {
-  const dir = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions");
-  const out = [];
-  try {
-    for (const name of readdirSync(dir).filter((n) => n.endsWith(".json"))) {
-      let r;
-      try {
-        r = JSON.parse(readFileSync(join(dir, name), "utf8"));
-      } catch {
-        continue;
-      }
-      if (typeof r?.sessionId !== "string" || typeof r.name !== "string" || !Number.isInteger(r.pid)) continue;
-      try {
-        process.kill(r.pid, 0);
-      } catch (err) {
-        if (err?.code !== "EPERM") continue;
-      }
-      out.push({ session: r.name, sessionId: r.sessionId, cwd: typeof r.cwd === "string" ? r.cwd : "" });
-    }
-  } catch {
-    // ディレクトリが無い。
-  }
-  if (out.length > 0) return out;
-  notices.push(`Claude Code のセッションの記録（${dir.replace(/\\/gu, "/")}）を読めないので、参照が一致したセッションだけを扱った`);
-  return null;
-}
 
 // 依頼に応える結果が、タスクのファイルに書かれているか（依頼した日時のあとに書かれた要約があるか）。
 function hasResult(root, teamId, request) {
@@ -833,17 +811,55 @@ function writeAssign(t, w) {
   w.task = t.id;
   w.status = "working";
   w.lastRequest = { kind: "assign", task: t.id, answered: false, sentAt };
+  recordSession(t, w, sentAt);
   return sentAt;
+}
+
+// 割り当てた（送り直した）ときのセッションのIDと日時を、タスクに書く。ワーカーの選択が、IDの付け替えに影響されずに過去のタスクと結び付けるため。
+// セッションの記録で、ワーカーの今のセッションのIDが分かれば、そちらを書く（/clear のあとは、join のときと違うIDになるため）。
+function recordSession(t, w, at) {
+  t.sessionId = w.session === COPILOT ? "" : currentSessionId(readSessions(), w);
+  t.assignedAt = at;
+}
+
+// ワーカーを省いた assign と new --assign auto：割り当てられるワーカー（Copilot を除く）のうち、rankWorkers の一番目を選ぶ。
+// 割り当てられるワーカーがいなければ、ワーカーごとの止まった理由を添えて終了コード2で止める。
+function chooseWorker(root, teamId, team, t, markdown) {
+  const free = [];
+  const stops = [];
+  for (const w of workersOf(team)) {
+    if (w.session === COPILOT) {
+      stops.push(`${w.id}：Copilotのワーカーは自動では選ばない`);
+      continue;
+    }
+    try {
+      checkAssignable(team, t, w.id);
+      free.push(w.id);
+    } catch (err) {
+      if (!(err instanceof RuleError)) throw err;
+      stops.push(`${w.id}：${err.message}`);
+    }
+  }
+  rule(free.length > 0, `タスク${t.id}を割り当てられるワーカーがいない（${stops.join(" / ") || "ワーカーがいない"}）`);
+  const ranked = rankWorkers(root, teamId, team, choiceTarget(root, teamId, team, t, markdown), workersOf(team).filter((w) => w.status !== "gone" && w.status !== "invited"));
+  const top = ranked.find((r) => free.includes(r.worker));
+  const busyBetter = ranked.filter((r) => !r.copilot && !free.includes(r.worker) && r.score > top.score).map(({ worker, score, reason }) => ({ worker, score, reason }));
+  return { worker: findWorker(team, top.worker), chosen: { worker: top.worker, score: top.score, reason: top.reason }, ...(busyBetter.length > 0 ? { busyBetter } : {}) };
 }
 const assignMessage = (root, teamId, taskId) => [`plan-dispatch ${teamId} assign ${taskId}`, taskFilePath(root, teamId, taskId).replace(/\\/gu, "/")];
 
 ops.assign = ({ root, teamId, pos }) => {
-  need(pos.length === 2, "assign <タスクID> <ワーカーID>");
+  need(pos.length === 1 || pos.length === 2, "assign <タスクID> [<ワーカーID>]");
   const [taskId, workerId] = pos;
   const out = updateTeam(root, teamId, (team) => {
     const t = findTask(team, taskId);
-    const sentAt = writeAssign(t, checkAssignable(team, t, workerId));
-    return { op: "assign", task: taskId, worker: workerId, sentAt };
+    if (workerId !== undefined) {
+      const sentAt = writeAssign(t, checkAssignable(team, t, workerId));
+      return { op: "assign", task: taskId, worker: workerId, sentAt };
+    }
+    const { worker, ...why } = chooseWorker(root, teamId, team, t);
+    const sentAt = writeAssign(t, worker);
+    return { op: "assign", task: taskId, worker: worker.id, sentAt, ...why };
   });
   out.message = assignMessage(root, teamId, taskId);
   return out;
@@ -952,7 +968,7 @@ function samePlanTasks(root, teamId, team, t, paths) {
 
 // タスクIDの決定、タスクのファイルの作成、tasks[] への追加、割り当て（--assign）を1回で行う。
 ops.new = ({ root, teamId, pos, opts }) => {
-  need(pos.length === 0, "new --title <題名> --problem <問題> --approach <対応方針> --body <ファイルか-> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>] [--assign <ワーカーID>] [--overlap-ok]");
+  need(pos.length === 0, "new --title <題名> --problem <問題> --approach <対応方針> --body <ファイルか-> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>] [--assign <ワーカーIDかauto>] [--overlap-ok]");
   checkTaskOptions(opts);
   need(opts.body, "本文（--body）が無い");
   need(opts.assign !== "", "--assign が空");
@@ -983,8 +999,9 @@ ops.new = ({ root, teamId, pos, opts }) => {
           notices.push(`作業を終えたPlanのタスク（${plans.map((y) => y.id).join("、")}）と同じPlanのファイルを編集する。そのPlanの続きのタスクなら、chain ${x.chain ?? x.id} ${id} で一連のタスクに結び付ける`);
         }
       }
-      const w = opts.assign !== undefined ? checkAssignable(team, t, opts.assign) : null;
       const markdown = taskMarkdown(team, t, body);
+      const auto = opts.assign === "auto" ? chooseWorker(root, teamId, team, t, markdown) : null;
+      const w = auto !== null ? auto.worker : opts.assign !== undefined ? checkAssignable(team, t, opts.assign) : null;
       const path = taskFilePath(root, teamId, id);
       mkdirSync(dirname(path), { recursive: true });
       try {
@@ -996,7 +1013,7 @@ ops.new = ({ root, teamId, pos, opts }) => {
       file = path;
       // 依頼した日時は、タスクのファイルを書いたあとにする（突き合わせのスクリプトが、ファイルの更新日時と比べるため）。
       if (w !== null) writeAssign(t, w);
-      return { op: "new", task: id, file: path.replace(/\\/gu, "/"), goal, dependsOn: t.dependsOn, worker: t.worker, ...(t.chain !== undefined ? { chain: t.chain } : {}), ...noticeOf(notices) };
+      return { op: "new", task: id, file: path.replace(/\\/gu, "/"), goal, dependsOn: t.dependsOn, worker: t.worker, ...(auto !== null ? { chosen: auto.chosen, ...(auto.busyBetter ? { busyBetter: auto.busyBetter } : {}) } : {}), ...(t.chain !== undefined ? { chain: t.chain } : {}), ...noticeOf(notices) };
     },
     undo,
   );

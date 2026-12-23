@@ -11,6 +11,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   activeTasksOf,
+  choiceTarget,
+  compactTimes,
+  currentSessionId,
+  isFreeWorker,
+  rankWorkers,
   asksOf,
   changedPaths,
   copilotLegend,
@@ -355,4 +360,140 @@ test("prState と prFiles：gh pr view の結果を読み、読めなければ n
     else process.env.PLAN_DISPATCH_GH = before;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- ワーカーの選択 ----
+
+// ルートに、チームのタスクのファイルを書く。files は { タスクID: { edit, changed, plan } }。
+function choiceRoot(files) {
+  const root = temp();
+  const dir = join(root, "plan", ".dispatch", "TC", "tasks");
+  mkdirSync(dir, { recursive: true });
+  for (const [id, f] of Object.entries(files)) {
+    const lines = [`# ${id}：題名`, "", "## 目的", "", f.plan ? `plan/${f.plan}.md のとおりに実装する。` : "作業する。", "", "## 編集してよいファイル", "", ...(f.edit ?? []).map((x) => `- \`${x}\``), "", "## 結果", "", "### 要約", "", "済んだ。", "", "### 変えたファイル", "", ...(f.changed ?? []).map((x) => `- ${x}`), ""];
+    writeFileSync(join(dir, `${id}.md`), lines.join("\n"));
+  }
+  return root;
+}
+const noCompact = () => [];
+
+test("rankWorkers：同じセッションが終えたタスクとの関係の重み（dependsOn 4、chain 3、ファイル 2、Plan 1）の最大で並べる", () => {
+  const root = choiceRoot({
+    T01: { edit: ["src/a.mjs"], changed: ["src/a.mjs"] },
+    T02: { edit: ["src/b.mjs"], changed: ["src/b.mjs"], plan: "20261224_x" },
+    T03: { edit: ["src/c.mjs"], changed: ["src/c.mjs"] },
+    T04: { edit: ["src/d.mjs"], changed: ["src/d.mjs"] },
+    T09: { edit: ["src/a.mjs", "src/z.mjs"], plan: "20261224_x" },
+  });
+  const team = {
+    workers: [
+      { id: "WA01", session: "WA01", sessionId: "s1", status: "idle" },
+      { id: "WA02", session: "WA02", sessionId: "s2", status: "idle" },
+      { id: "WA03", session: "WA03", sessionId: "s3", status: "idle" },
+      { id: "WA04", session: "WA04", sessionId: "s4", status: "idle" },
+      { id: "WA05", session: "copilot", status: "idle" },
+    ],
+    tasks: [
+      { id: "T01", status: "done", worker: "WA01", sessionId: "s1" },
+      { id: "T02", status: "done", worker: "WA02", sessionId: "s2" },
+      { id: "T03", status: "done", worker: "WA03", sessionId: "s3", chain: "T03" },
+      { id: "T04", status: "done", worker: "WA04", sessionId: "s4" },
+      { id: "T09", status: "pending", dependsOn: ["T04"], chain: "T03" },
+    ],
+  };
+  const r = rankWorkers(root, "TC", team, choiceTarget(root, "TC", team, team.tasks[4]), team.workers, { compacts: noCompact, sessions: [] });
+  assert.deepEqual(r.map((x) => [x.worker, x.score, x.from]), [["WA04", 4, "T04"], ["WA03", 3, "T03"], ["WA01", 2, "T01"], ["WA02", 1, "T02"], ["WA05", 0, ""]]);
+  assert.equal(r[0].reason, "WA04：T04（先に終わる必要があるタスク）を終えた同じセッション。その後の圧縮は無い");
+  assert.equal(r[4].copilot, true, "Copilot は点数を付けずに最後");
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("rankWorkers：圧縮のあとは半分、同じ点数は新しく終えた順とID順。sessionId の無いタスクは使わず、IDを付け替えてもセッションのIDで結び付ける", () => {
+  const root = choiceRoot({ T01: { changed: ["src/a.mjs"] }, T02: { changed: ["src/a.mjs"] }, T03: { changed: ["src/a.mjs"] }, T09: { edit: ["src/a.mjs"] } });
+  const team = {
+    workers: [
+      { id: "WA01", session: "WA01", sessionId: "s1", status: "idle" },
+      // 以前 WA04 として T02 を受けたセッションを、WA03 として登録し直した。
+      { id: "WA03", session: "WA03", sessionId: "s4", status: "idle" },
+      { id: "WA05", session: "WA05", sessionId: "s5", status: "idle" },
+    ],
+    tasks: [
+      { id: "T01", status: "done", worker: "WA01", sessionId: "s1" },
+      { id: "T02", status: "done", worker: "WA04", sessionId: "s4" },
+      // 今までの team.json のタスク（sessionId が無い）。worker が WA05 でも結び付けない。
+      { id: "T03", status: "done", worker: "WA05" },
+      { id: "T09", status: "pending" },
+    ],
+  };
+  const target = choiceTarget(root, "TC", team, team.tasks[3]);
+  const same = rankWorkers(root, "TC", team, target, team.workers, { compacts: noCompact, sessions: [] });
+  assert.deepEqual(Object.fromEntries(same.map((x) => [x.worker, x.score])), { WA01: 2, WA03: 2, WA05: 0 });
+  assert.equal(same.find((x) => x.worker === "WA03").from, "T02");
+  assert.equal(same.find((x) => x.worker === "WA05").reason, "WA05：関係するタスクを終えていない");
+  // s1 だけが、T01 を終えたあとに圧縮された。
+  const half = rankWorkers(root, "TC", team, target, team.workers, { compacts: (sid) => (sid === "s1" ? [Date.now() + 60000] : []), sessions: [] });
+  assert.deepEqual(half.map((x) => [x.worker, x.score, x.compacted]), [["WA03", 2, false], ["WA01", 1, true], ["WA05", 0, null]]);
+  assert.match(half[1].reason, /その後に会話が圧縮された/u);
+  // 会話の記録を読めなければ、圧縮を数えず、理由に書く。
+  const unknown = rankWorkers(root, "TC", team, target, team.workers, { compacts: () => null, sessions: [] });
+  assert.match(unknown.find((x) => x.worker === "WA01").reason, /圧縮は確かめていない/u);
+  // /clear で今のセッションのIDが変わったワーカーは、前のセッションのタスクと結び付けない。
+  const cleared = rankWorkers(root, "TC", team, target, team.workers, { compacts: noCompact, sessions: [{ session: "WA01", sessionId: "s1-new" }] });
+  assert.equal(cleared.find((x) => x.worker === "WA01").score, 0);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("rankWorkers：同じ点数なら、関係するタスクを新しく終えたワーカー、それも同じならIDの小さいワーカーを先にする", () => {
+  const root = choiceRoot({ T01: { changed: ["src/a.mjs"] }, T02: { changed: ["src/a.mjs"] }, T09: { edit: ["src/a.mjs"] } });
+  const dir = join(root, "plan", ".dispatch", "TC", "reports", "done");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "20261201T000000000Z-T01-done.json"), "{}");
+  writeFileSync(join(dir, "20261202T000000000Z-T02-done.json"), "{}");
+  const team = {
+    workers: [
+      { id: "WA01", session: "WA01", sessionId: "s1", status: "idle" },
+      { id: "WA02", session: "WA02", sessionId: "s2", status: "idle" },
+      { id: "WA03", session: "WA03", sessionId: "s3", status: "idle" },
+      { id: "WA04", session: "WA04", sessionId: "s4", status: "idle" },
+    ],
+    tasks: [
+      { id: "T01", status: "done", sessionId: "s1" },
+      { id: "T02", status: "done", sessionId: "s2" },
+      { id: "T09", status: "pending" },
+    ],
+  };
+  const r = rankWorkers(root, "TC", team, choiceTarget(root, "TC", team, team.tasks[2]), [...team.workers].reverse(), { compacts: noCompact, sessions: [] });
+  assert.deepEqual(r.map((x) => x.worker), ["WA02", "WA01", "WA03", "WA04"]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("currentSessionId と isFreeWorker：名前が1つだけ一致するセッションの記録のID、無ければ join のときのID。割り当てられないワーカーの理由", () => {
+  const w = { id: "WA01", session: "WA01", sessionId: "old", status: "idle" };
+  assert.equal(currentSessionId([{ session: "WA01", sessionId: "new" }], w), "new");
+  assert.equal(currentSessionId([{ session: "WA01", sessionId: "a" }, { session: "WA01", sessionId: "b" }], w), "old", "同じ名前が2つなら決めない");
+  assert.equal(currentSessionId(null, w), "old");
+  assert.equal(currentSessionId([], { id: "WA02", session: "x" }), "");
+  const team = { workers: [w], tasks: [{ id: "T01", status: "assigned", worker: "WA02" }] };
+  assert.equal(isFreeWorker(team, w), null);
+  assert.match(isFreeWorker(team, { ...w, lastRequest: { kind: "assign", task: "T01", answered: false } }), /報告を処理していない/u);
+  assert.match(isFreeWorker(team, { ...w, id: "WA02" }), /担当中のタスク（T01）/u);
+  assert.match(isFreeWorker(team, { ...w, status: "gone" }), /参加していない/u);
+});
+
+test("compactTimes：会話の記録の compact_boundary の行の日時を返し、記録が無ければ null", () => {
+  const config = temp();
+  const dir = join(config, "projects", "c--work-repo");
+  mkdirSync(dir, { recursive: true });
+  const lines = [
+    JSON.stringify({ type: "user", message: { content: "compact_boundary という語だけの行" }, timestamp: "2026-12-01T00:00:00.000Z" }),
+    JSON.stringify({ type: "system", subtype: "compact_boundary", timestamp: "2026-12-03T00:00:00.000Z" }),
+    '{"type":"system","subtype":"compact_boundary",',
+    JSON.stringify({ type: "system", subtype: "compact_boundary", timestamp: "2026-12-02T00:00:00.000Z" }),
+  ];
+  writeFileSync(join(dir, "sid-1.jsonl"), lines.join("\n"));
+  assert.deepEqual(compactTimes("sid-1", config), [Date.parse("2026-12-02T00:00:00.000Z"), Date.parse("2026-12-03T00:00:00.000Z")]);
+  assert.equal(compactTimes("sid-2", config), null);
+  assert.equal(compactTimes("../x", config), null, "パスの区切りを含むIDは読まない");
+  assert.equal(compactTimes("sid-1", join(config, "none")), null);
+  rmSync(config, { recursive: true, force: true });
 });

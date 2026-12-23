@@ -40,8 +40,10 @@ function setup(team = {}, files = {}) {
   return root;
 }
 
+// 手元の Claude Code のセッションの記録と会話の記録を読まないように、設定のディレクトリを無いディレクトリにする。
+const NO_CONFIG = join(tmpdir(), "plan-dispatch-no-config");
 const run = (root, ...args) => {
-  const r = spawnSync(process.execPath, [SCRIPT, root, ...args], { encoding: "utf8" });
+  const r = spawnSync(process.execPath, [SCRIPT, root, ...args], { encoding: "utf8", env: { ...process.env, CLAUDE_CONFIG_DIR: NO_CONFIG } });
   const lines = r.stdout.split("\n").filter(Boolean);
   return { ...r, json: r.status === 0 ? JSON.parse(lines[0]) : null, message: lines.slice(1) };
 };
@@ -709,7 +711,8 @@ test("create：同時に実行しても、チームIDとチームの文字が重
 test("引数の誤りと、読めないファイルは終了コード1", () => {
   const root = setup({ tasks: [task("T01")] });
   assert.equal(up(root, "nope").status, 1);
-  assert.equal(up(root, "assign", "T01").status, 1);
+  assert.equal(up(root, "assign").status, 1);
+  assert.equal(up(root, "assign", "T01", "WA01", "WA02").status, 1);
   assert.equal(up(root, "add", "T02", "--title").status, 1);
   assert.equal(up(root, "close", "T01", "--bad", "x").status, 1);
   assert.equal(run(root, "nosuchteam", "status", "done").status, 1);
@@ -751,7 +754,7 @@ test("同時に実行しても、両方の変更が残る", async () => {
 const BODY = "成り立たせること。\n\n## 編集してよいファイル\n\n- `src/a.mjs`\n\n## 完了の条件\n\n- 直る\n\n## 補足\n\n```bash\n# コメント\n## 結果\n```\n\n## 確認の方法\n\n- `node x.mjs`\n";
 const tasksDir = (root) => join(root, "plan", ".dispatch", TEAM_ID, "tasks");
 function newTask(root, extra = [], { body = BODY, node = [] } = {}) {
-  const r = spawnSync(process.execPath, [...node, SCRIPT, root, TEAM_ID, "new", "--title", "新しい題名", "--problem", "困る", "--approach", "直す", "--body", "-", ...(extra.includes("--goal") ? [] : ["--goal", "merged"]), ...extra], { encoding: "utf8", input: body });
+  const r = spawnSync(process.execPath, [...node, SCRIPT, root, TEAM_ID, "new", "--title", "新しい題名", "--problem", "困る", "--approach", "直す", "--body", "-", ...(extra.includes("--goal") ? [] : ["--goal", "merged"]), ...extra], { encoding: "utf8", input: body, env: { ...process.env, CLAUDE_CONFIG_DIR: NO_CONFIG } });
   return { ...r, json: r.status === 0 ? JSON.parse(r.stdout.split("\n")[0]) : null, message: r.stdout.split("\n").filter(Boolean).slice(1) };
 }
 
@@ -1340,5 +1343,82 @@ test("sync：完了か中止のチームにいて、進行中のチームにい�
   assert.equal(wide.status, 0, wide.stderr);
   assert.deepEqual([wide.json.candidates.map((c) => c.worker), wide.json.reusable.map((c) => c.worker)], [["WA002"], ["WA003", "WA004"]]);
   assert.deepEqual(team(root).workers.map((w) => w.id), ["WA01"]);
+  clean(root);
+});
+
+// ---- ワーカーの選択（assign <タスクID>、new --assign auto） ----
+
+test("assign <タスクID>：割り当てられるワーカーのうち、関係するタスクを終えた同じセッションを選び、理由と、作業中で点数の高いワーカーを出す", () => {
+  const root = setup(
+    {
+      workers: [
+        worker("WA01", { sessionId: "s1" }),
+        worker("WA02", { sessionId: "s2" }),
+        worker("WA03", { sessionId: "s3", status: "working", task: "T05" }),
+        worker("WA04", { session: "copilot", sessionId: "" }),
+      ],
+      tasks: [
+        task("T01", { status: "done", worker: "WA01", sessionId: "s1" }),
+        task("T02", { status: "done", worker: "WA02", sessionId: "s2" }),
+        task("T03", { status: "done", worker: "WA03", sessionId: "s3" }),
+        task("T04", { dependsOn: ["T03"] }),
+        task("T05", { status: "assigned", worker: "WA03", sessionId: "s3" }),
+      ],
+    },
+    { T01: taskMd("T01", { edit: ["`src/b.mjs`"], changed: ["`src/b.mjs`"] }), T02: taskMd("T02", { edit: ["`src/a.mjs`"], changed: ["`src/a.mjs`"] }), T03: taskMd("T03", { edit: ["`src/c.mjs`"], changed: ["`src/c.mjs`"] }), T04: taskMd("T04") },
+  );
+  const r = up(root, "assign", "T04");
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.json.worker, "WA02");
+  assert.deepEqual(r.json.chosen, { worker: "WA02", score: 2, reason: "WA02：T02（ファイルが重なるタスク）を終えた同じセッション。圧縮は確かめていない" });
+  assert.deepEqual(r.json.busyBetter, [{ worker: "WA03", score: 4, reason: "WA03：T03（先に終わる必要があるタスク）を終えた同じセッション。圧縮は確かめていない" }]);
+  assert.deepEqual(r.message, [`plan-dispatch ${TEAM_ID} assign T04`, join(tasksDir(root), "T04.md").replace(/\\/gu, "/")]);
+  const t4 = team(root).tasks[3];
+  assert.deepEqual([t4.status, t4.worker, t4.sessionId, t4.assignedAt], ["assigned", "WA02", "s2", r.json.sentAt]);
+  clean(root);
+});
+
+test("assign <タスクID>：割り当てられるワーカーがいなければ、ワーカーごとの理由を出して終了コード2で、何も書かない。Copilot は選ばない", () => {
+  const root = setup({
+    workers: [worker("WA01", { lastRequest: { kind: "assign", task: "T09", answered: false } }), worker("WA02", { session: "copilot" })],
+    tasks: [task("T01")],
+  });
+  const before = readFileSync(join(root, "plan", ".dispatch", TEAM_ID, "team.json"), "utf8");
+  const r = up(root, "assign", "T01");
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /WA01：.*報告を、まだ処理していない/u);
+  assert.match(r.stderr, /WA02：Copilotのワーカーは自動では選ばない/u);
+  assert.equal(readFileSync(join(root, "plan", ".dispatch", TEAM_ID, "team.json"), "utf8"), before);
+  clean(root);
+});
+
+test("assign <タスクID> <ワーカーID>：指定したワーカーに割り当て、セッションのIDと日時を記録する。Copilot は sessionId を空にし、resend は書き直す", () => {
+  const root = setup({ workers: [worker("WA01", { sessionId: "s1" }), worker("WA02", { session: "copilot", sessionId: "" })], tasks: [task("T01"), task("T02")] });
+  const a = up(root, "assign", "T01", "WA01");
+  assert.equal(a.status, 0, a.stderr);
+  assert.equal(a.json.chosen, undefined, "指定したときは選ばない");
+  assert.deepEqual([team(root).tasks[0].sessionId, team(root).tasks[0].assignedAt], ["s1", a.json.sentAt]);
+  assert.equal(up(root, "assign", "T02", "WA02").status, 0);
+  assert.equal(team(root).tasks[1].sessionId, "");
+  // 参加し直したセッション（sessionId が変わった）に送り直すと、タスクの sessionId も書き直す。
+  const json = team(root);
+  json.workers[0].sessionId = "s1b";
+  writeFileSync(join(root, "plan", ".dispatch", TEAM_ID, "team.json"), JSON.stringify(json));
+  const re = up(root, "resend", "WA01");
+  assert.equal(re.status, 0, re.stderr);
+  assert.deepEqual([team(root).tasks[0].sessionId, team(root).tasks[0].assignedAt], ["s1b", re.json.sentAt]);
+  clean(root);
+});
+
+test("new --assign auto：作ったタスクを、関係するタスクを終えたワーカーに割り当て、理由を出す", () => {
+  const root = setup(
+    { workers: [worker("WA01", { sessionId: "s1" }), worker("WA02", { sessionId: "s2" })], tasks: [task("T01", { status: "done", worker: "WA02", sessionId: "s2" })] },
+    { T01: taskMd("T01", { changed: ["`src/a.mjs`"] }) },
+  );
+  const r = newTask(root, ["--assign", "auto"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual([r.json.task, r.json.worker, r.json.chosen.worker, r.json.chosen.score], ["T02", "WA02", "WA02", 2]);
+  assert.equal(r.message[0], `plan-dispatch ${TEAM_ID} assign T02`);
+  assert.equal(team(root).tasks[1].sessionId, "s2");
   clean(root);
 });
