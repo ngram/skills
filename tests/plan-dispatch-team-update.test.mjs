@@ -1071,6 +1071,8 @@ const teamText = (root) => readFileSync(join(root, "plan", ".dispatch", TEAM_ID,
 test("commit --from-git：同じファイルを変えたタスクをまとめて選び、残りのあるタスク、戻したタスク、読めないタスク、どのタスクにも無いファイルを分ける", (t) => {
   if (!hasGit) return t.skip("git が無い");
   const implemented = (id, extra = {}) => task(id, { status: "done", delivery: "implemented", ...extra });
+  // ルートの外の絶対パス（worktree）。C:/ で書くと、Linux では絶対パスと判定されないので、動かしている OS の一時ディレクトリから作る。
+  const elsewhere = join(tmpdir(), "elsewhere", "worktree", "src", "a.mjs").replace(/\\/gu, "/");
   const root = setup(
     { tasks: [implemented("T01"), implemented("T02"), implemented("T03"), implemented("T04"), implemented("T05"), implemented("T06"), implemented("T07", { goal: "implemented" }), implemented("T08"), task("T09", { status: "done", delivery: "committed" })] },
     {
@@ -1081,7 +1083,7 @@ test("commit --from-git：同じファイルを変えたタスクをまとめて
       T05: taskMd("T05", { changed: ["`plan/20261223_x.md`"] }),
       T06: taskMd("T06", { changed: ["なし"] }),
       T07: taskMd("T07", { changed: ["`src/a.mjs`"] }),
-      T08: taskMd("T08", { changed: ["`C:/elsewhere/worktree/src/a.mjs`"] }),
+      T08: taskMd("T08", { changed: [`\`${elsewhere}\``] }),
       T09: taskMd("T09", { changed: ["`src/a.mjs`"] }),
     },
   );
