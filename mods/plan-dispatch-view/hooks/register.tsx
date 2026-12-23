@@ -44,8 +44,9 @@ function shorten(s: string, max = NAME_MAX): string {
   }
   return `${out}…`
 }
-// Skill の呼び出し名（スラッシュを除く）。入れ方で変わる。
-const SKILL_NAMES = new Set(['plan-dispatch', 'plan-dispatch:plan-dispatch', 'anthropic-skills:plan-dispatch'])
+// Skill の呼び出し名（スラッシュを除く）。入れ方で、コロンの前のプラグイン名が変わる（plan-dispatch:、ngram:、claude.aiからの同期の
+// anthropic-skills: など）ので、名前を並べずに、コロンの後ろが plan-dispatch かで見分ける。プラグイン名が増えても、modを直さずに済むため。
+const SKILL_NAME = /^(?:[^:\s]+:)?plan-dispatch$/u
 
 const view = atom({ plugin: 'plan-dispatch-view', key: 'view' } as const, { kind: 'none', dir: DIR } as View, {
   shape: 'view-6',
@@ -1012,7 +1013,7 @@ export const register: Register = (on, options) => {
   // Skill を呼んだプロンプトでペインを開く。プロンプトは、そのまま次に渡す。
   on('prompt.submit', async ($, e, next) => {
     const name = e.command?.name
-    if (name !== undefined && SKILL_NAMES.has(name)) {
+    if (name !== undefined && SKILL_NAME.test(name)) {
       try {
         const words = (e.command?.args ?? '').trim().split(/\s+/u)
         if (words[0] === 'join') {
