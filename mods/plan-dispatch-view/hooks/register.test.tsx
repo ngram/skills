@@ -1,4 +1,4 @@
-import type { On } from 'claude-code'
+import type { FsEntry, On } from 'claude-code'
 import { expect, mock, test, type Engine } from 'claude-code/testing'
 
 // 利用者がプロンプトでEnterを押したときの送信元。
@@ -97,7 +97,8 @@ function engine(
     reportDirs.set(dir, [...(reportDirs.get(dir) ?? []), rel.slice(rel.lastIndexOf('/') + 1)])
   }
   const OUTBOX = `${BASE}/copilot/outbox`
-  const file = (name: string) => ({ name, kind: 'file', size: 0, mtimeMs: 0, isLink: false })
+  // $.fs.list の1件。kind を FsEntry の型にするため、戻り値の型を書く（書かないと string に広がる）。
+  const file = (name: string, kind: FsEntry['kind'] = 'file'): FsEntry => ({ name, kind, size: 0, mtimeMs: 0, isLink: false })
   const opened: string[] = []
   const paths: string[] = []
   // $.fs.read に渡したパスだけ。modがタスクのファイルを読まないことを確かめるために使う。
@@ -160,11 +161,9 @@ function engine(
     paths.push(norm(e.path ?? ''))
     const reports = reportDirs.get(norm(e.path ?? ''))
     // reports/ の中の done/ は、記録した報告の置き場で、数えないことを確かめるために、いつも置く。
-    if (reports !== undefined) return { value: [...reports.map(file), { ...file('done'), kind: 'dir' }] }
-    if (norm(e.path ?? '') === OUTBOX) return { value: [...(options.outbox ?? []).map(file), { ...file('done'), kind: 'dir' }] }
-    return {
-      value: Object.keys(teams ?? {}).map(name => ({ name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })),
-    }
+    if (reports !== undefined) return { value: [...reports.map(name => file(name)), file('done', 'dir')] }
+    if (norm(e.path ?? '') === OUTBOX) return { value: [...(options.outbox ?? []).map(name => file(name)), file('done', 'dir')] }
+    return { value: Object.keys(teams ?? {}).map(name => file(name, 'dir')) }
   })
   on('fs.stat', (_, e) => {
     const git = options.git?.[norm(e.path)]
@@ -2104,4 +2103,70 @@ test('一覧は30秒ごとに読み、team.json の読み直しのたびには�
   await submit($, 'plan-dispatch', 'x')
   await clock.settle()
   expect(agentCalls.count).toBe(2)
+})
+
+// ---- ワーカーの並び順 ----
+// Workerの表の見出しの行の名前（状態の絵文字を除く）と、2行目の担当中のタスク。
+const headNames = (table: string) => (table.split('\n')[0] ?? '').split('|').slice(1, -1).map(c => c.trim().replace(/^\S+ /u, ''))
+const taskCells = (table: string) => taskRow(table).split('|').slice(1, -1).map(c => c.trim())
+const ID_01 = '44444444-4444-4444-8444-444444444401'
+const ID_02 = '44444444-4444-4444-8444-444444444402'
+const ID_04 = '44444444-4444-4444-8444-444444444404'
+
+test('Workerの表は、参加した順によらず、Claude CodeのワーカーをIDの順に並べ、Copilotを右端に置く', async ($, on) => {
+  // 今のチームの形。参加した順は WA04、WA03（Copilot）、WA01、WA02。担当中のタスクは、ワーカーごとに違うものにする。
+  const worker = (id: string, session: string, sessionId: string, task: string) => ({ id, session, ref: '', sessionId, status: 'working', task })
+  const team = {
+    ...TEAM,
+    leaderSessionId: LEADER_ID,
+    workers: [
+      worker('WA04', 'tab-04', ID_04, 'T04'),
+      worker('WA03', 'copilot', '', 'T03'),
+      worker('WA01', 'tab-01', ID_01, 'T01'),
+      worker('WA02', 'tab-02', ID_02, 'T02'),
+    ],
+  }
+  const { runs, writes } = engine(on, one(JSON.stringify(team)), { sessionId: LEADER_ID })
+  await $.session.start({ cwd: REPO, surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  for (const surface of ['vscode', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const table = await plainTable(ui)
+    expect(headNames(table), `${surface}の画面`).toEqual(['tab\\-01', 'tab\\-02', 'tab\\-04', 'Copilot'])
+    // 2行目のセルも、見出しと同じワーカーのものが並ぶ。
+    expect(taskCells(table), `${surface}の画面`).toEqual(['T01', 'T02', 'T04', 'T03'])
+    await ui.unmount()
+  }
+  // タブを開くリンクも、見出しの名前と同じワーカーを指す。
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const raw = await workersTable(ui)
+  for (const [name, id] of [['01', ID_01], ['02', ID_02], ['04', ID_04]] as const) expect(raw).toContain(`[tab\\-${name}](${hrefOf(id)})`)
+  await ui.press({ key: 'workers', link: { href: hrefOf(ID_04) } })
+  expect(runs).toEqual([['code', '--open-url', `vscode://anthropic.claude-code/open?session=${ID_04}`]])
+  await ui.unmount()
+  // 並べるのは描くときだけで、team.json は書き換えない。
+  expect(writes.filter(w => w.path.endsWith('team.json'))).toEqual([])
+})
+
+test('ワーカーの番号は数として比べ、IDを読み取れないワーカーも落とさず、Copilotが複数なら右側でIDの順にする', async ($, on) => {
+  const worker = (id: string, session: string, task: string) => ({ id, session, ref: '', sessionId: '', status: 'working', task })
+  const team = {
+    ...TEAM,
+    workers: [
+      worker('WA100', 'w100', 'T100'),
+      worker('WA12', 'copilot', 'T12'),
+      worker('manual', 'w-manual', 'TM'),
+      worker('WA10', 'w10', 'T10'),
+      worker('WA05', 'copilot', 'T05'),
+      worker('WA9', 'w9', 'T9'),
+    ],
+  }
+  engine(on, one(JSON.stringify(team)))
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const table = await plainTable(ui)
+  expect(headNames(table)).toEqual(['w9', 'w10', 'w100', 'w\\-manual', 'Copilot', 'Copilot'])
+  expect(taskCells(table)).toEqual(['T9', 'T10', 'T100', 'TM', 'T05', 'T12'])
+  await ui.unmount()
 })

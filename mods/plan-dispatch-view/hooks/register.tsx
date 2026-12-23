@@ -435,6 +435,21 @@ function dependencyGraph(tasks: Task[]): { source: string; alt: string; width: n
   return { source, alt, width, height }
 }
 
+// ワーカーID（`W`、チームの文字、番号）。番号は数として比べる（文字列の比較では、`WA100`が`WA99`より前になるため）。
+const WORKER_ID = /^W([A-Z]+)(\d+)$/u
+// ペインに並べるワーカーの順。Claude Codeのワーカーを左からIDの順に、Copilotのワーカーを右端にIDの順に置く。
+// IDを読み取れないワーカーは、それぞれの組の後ろに、team.json の順のまま置く（Array.prototype.sort は安定ソート）。
+// 描くときに並べるだけで、team.json の workers[] の順は変えない。
+function compareWorkers(a: Worker, b: Worker): number {
+  const copilot = (w: Worker) => (w.session === COPILOT_SESSION ? 1 : 0)
+  if (copilot(a) !== copilot(b)) return copilot(a) - copilot(b)
+  const ma = WORKER_ID.exec(a.id)
+  const mb = WORKER_ID.exec(b.id)
+  if (ma === null || mb === null) return (ma === null ? 1 : 0) - (mb === null ? 1 : 0)
+  if (ma[1] !== mb[1]) return ma[1]!.length - mb[1]!.length || (ma[1]! < mb[1]! ? -1 : 1)
+  return Number(ma[2]) - Number(mb[2])
+}
+
 const text = (v: unknown): string => (typeof v === 'string' ? v : '')
 // 1行で書く値（問題と対応方針）。改行が入っていたら、空白に置き換えて1行にする。
 const oneLine = (v: unknown): string => text(v).replace(/\s*\r?\n\s*/gu, ' ').trim()
@@ -449,7 +464,7 @@ function toTeam(data: Record<string, unknown>): Team {
     sessionId: text(w.sessionId),
     status: text(w.status),
     task: typeof w.task === 'string' && w.task !== '' ? w.task : null,
-  }))
+  })).sort(compareWorkers)
   const parsed = list(data.tasks).map(t => {
     const status = text(t.status)
     const delivery = DELIVERIES.find(d => d === t.delivery) ?? null
