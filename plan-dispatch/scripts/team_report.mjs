@@ -39,13 +39,18 @@
 //   idle のワーカーの数を引いた数にする
 // - 上限：maxAgents（無ければ10）から、gone でないワーカーの数を引いた数。超えれば上限に切り詰め、標準エラー出力に知らせる
 // - 数が0なら何も出さない。リーダーの名前は team.json の leader を使う（sync のあとに実行する）
+//
+// ワーカーの候補: node team_report.mjs <ルート> <チームID> --pick [<タスクID>...]
+// - タスクごとに、参加しているワーカー（gone と invited を除く）を、team_file.mjs の rankWorkers の点数の順に、状態と理由と一緒に表で出す
+// - タスクを省くと、すぐに始められるタスク（--tabs と同じ数え方）すべてを出し、点数の高い組から順に、空いているワーカーと結んだ組み合わせを添える
+// - 読むだけで、何も書かない。割り当ては team_update.mjs の assign で行う
 
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { asksOf, copilotLegend, freeWorkerIds, isActiveTask, isOpenAsk, readTeam, readTodo, taskRef, tasksOf, teamPath, workerLabel, workersOf } from "./team_file.mjs";
+import { asksOf, choiceTarget, copilotLegend, freeWorkerIds, isActiveTask, isFreeWorker, rankWorkers, isOpenAsk, readTeam, readTodo, taskRef, tasksOf, teamPath, workerLabel, workersOf } from "./team_file.mjs";
 
-const USAGE = "使い方: node team_report.mjs <ルート> <チームID> [--asks] [--todos] | --tabs [<数>] [--except <ワーカーID,...>]";
+const USAGE = "使い方: node team_report.mjs <ルート> <チームID> [--asks] [--todos] | --tabs [<数>] [--except <ワーカーID,...>] | --pick [<タスクID>...]";
 const FLAGS = new Set(["--asks", "--todos"]);
 const DEFAULT_MAX_AGENTS = 10;
 
@@ -159,13 +164,75 @@ export function report(root, teamId, team, { asksOnly = false, todosOnly = false
   return out.join("\n");
 }
 
+// すぐに始められるタスク：pending で閉じておらず、先に終わる必要があるタスクがすべて終わったもの。
+function readyTasks(team) {
+  const tasks = tasksOf(team);
+  return tasks.filter((t) => t.status === "pending" && t.closed !== true && (Array.isArray(t.dependsOn) ? t.dependsOn : []).every((id) => { const d = tasks.find((x) => x.id === id); return d !== undefined && isFinished(d); }));
+}
+
+// ワーカーの候補の表。ids を省くと（null）、すぐに始められるタスクすべて。知らないタスクIDがあれば例外を投げる。
+// options.compacts は rankWorkers に渡す（テスト用）。
+export function pick(root, teamId, team, ids = null, options = {}) {
+  const tasks = tasksOf(team);
+  const targets = ids === null ? readyTasks(team) : ids.map((id) => tasks.find((t) => t.id === id) ?? (() => { throw new Error(`タスク${id}が無い`); })());
+  if (targets.length === 0) return "すぐに始められるタスクは無い。\n";
+  const workers = workersOf(team).filter((w) => w.status !== "gone" && w.status !== "invited");
+  const out = [];
+  const pairs = [];
+  for (const t of targets) {
+    out.push(`## ${t.id}：${t.title ?? ""}`, "", "| ワーカー | 状態 | 点数 | 理由 |", "| --- | --- | --- | --- |");
+    for (const r of rankWorkers(root, teamId, team, choiceTarget(root, teamId, team, t), workers, options)) {
+      const w = workers.find((x) => x.id === r.worker);
+      const stop = isFreeWorker(team, w);
+      out.push(`| ${r.worker} | ${stop === null ? "空き" : stop} | ${r.copilot ? "-" : r.score} | ${r.reason} |`);
+      if (stop === null && !r.copilot) pairs.push({ task: t.id, worker: r.worker, score: r.score });
+    }
+    out.push("");
+  }
+  if (ids === null && targets.length > 1) {
+    // 点数の高い組から順に、まだ使っていないタスクとワーカーを結ぶ（同じ点数ならタスク、ワーカーの順）。
+    const order = (a, b) => b.score - a.score || targets.findIndex((t) => t.id === a.task) - targets.findIndex((t) => t.id === b.task) || (a.worker < b.worker ? -1 : a.worker > b.worker ? 1 : 0);
+    const used = new Set();
+    const lines = [];
+    for (const p of pairs.sort(order)) {
+      if (used.has(p.task) || used.has(p.worker)) continue;
+      used.add(p.task);
+      used.add(p.worker);
+      lines.push(`- ${p.task} → ${p.worker}（点数${p.score}）`);
+    }
+    out.push("## 組み合わせ", "", ...(lines.length > 0 ? lines : ["- 空いているワーカーがいない"]), "");
+  }
+  return out.join("\n");
+}
+
+function mainPick(argv) {
+  const i = argv.indexOf("--pick");
+  const rest = [...argv.slice(0, i), ...argv.slice(i + 1)];
+  if (rest.length < 2 || rest.some((a) => a === "" || a.startsWith("--"))) return usage();
+  const [root, teamId, ...ids] = rest;
+  let team;
+  try {
+    team = readTeam(root, teamId);
+  } catch (err) {
+    console.error(`team.json を読めない: ${teamPath(root, teamId)}（${err?.message ?? err}）`);
+    return 1;
+  }
+  try {
+    process.stdout.write(pick(root, teamId, team, ids.length > 0 ? ids : null));
+  } catch (err) {
+    console.error(err?.message ?? err);
+    return 1;
+  }
+  return 0;
+}
+
 // 新しいタブのコマンド。count を省くと（null）、すぐに始められるタスクの数から idle のワーカーの数を引いた数にする。
 // 返り値は、出力する文と、標準エラー出力に出す知らせ。
 export function tabs(teamId, team, { count = null, except = [] } = {}) {
   const notes = [];
   const tasks = tasksOf(team);
   const workers = workersOf(team);
-  const ready = tasks.filter((t) => t.status === "pending" && t.closed !== true && (Array.isArray(t.dependsOn) ? t.dependsOn : []).every((id) => { const d = tasks.find((x) => x.id === id); return d !== undefined && isFinished(d); }));
+  const ready = readyTasks(team);
   let n = count ?? Math.max(0, ready.length - workers.filter((w) => w.status === "idle").length);
   const max = Number.isInteger(team.maxAgents) && team.maxAgents >= 1 ? team.maxAgents : DEFAULT_MAX_AGENTS;
   const limit = Math.max(0, max - workers.filter((w) => w.status !== "gone").length);
@@ -220,6 +287,7 @@ function usage() {
 
 function main(argv) {
   if (argv.includes("--tabs")) return mainTabs(argv);
+  if (argv.includes("--pick")) return mainPick(argv);
   const args = argv.filter((a) => !FLAGS.has(a));
   if (args.length !== 2 || args.some((a) => a === "" || a.startsWith("--"))) {
     console.error(USAGE);

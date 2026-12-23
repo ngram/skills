@@ -12,6 +12,7 @@
 // - 書き方：workerLabel、taskRef、copilotLegend（報告の書き方の決まり。mod の register.tsx にも同じ書き方がある）
 // - 番号付け：nextNumber、formatId、formatWorkerId、freeWorkerIds
 // - GitHub：prState、prFiles、prCommits（gh pr view で読むだけ）
+// - ワーカーの選択：readSessions、currentSessionId、compactTimes、choiceTarget、rankWorkers、isFreeWorker（読むだけ）
 //
 // team.json の値（進捗のペイン（mod）も読むので、キーの名前を変えない）：
 // - version：1
@@ -42,6 +43,8 @@
 //   - chain：一連のタスクの最初のタスクのID（最初のタスクにも書く）
 //   - closed：true なら、マージで終わらないタスクを Done に移す
 //   - doneAt：Done に移した日時。既に書いてあれば書き直さない。Done に移したタスクも消さない
+//   - sessionId、assignedAt：最後に割り当てた（送り直した）ときの、ワーカーのセッションのIDと日時。Copilot のワーカーは sessionId を空にする。
+//     ワーカーの選択が、ワーカーIDではなくこの値で、過去のタスクと今のセッションを結び付ける。今までの team.json には無い
 // - asks[]：id（Q01 など）、task（タスクIDか空）、text、askedAt、answer（答えるまで空）、answeredAt、heldAs（保留にしたときの ToDo のID）。答え済みの事項も消さない
 // - updatedAt：最後に書いた日時（ISO 8601）
 //
@@ -483,6 +486,178 @@ export function prFiles(number, cwd) {
   const files = prView(number, "files", cwd)?.files;
   if (!Array.isArray(files)) return null;
   return files.map((f) => f?.path).filter((p) => typeof p === "string" && p !== "");
+}
+
+// ---- ワーカーの選択 ----
+// 割り当てるタスク（target）と、ワーカーの組に点数を付ける。ワーカーの今のセッションが過去に担当したタスク（tasks[].sessionId が同じもの）
+// それぞれとの関係の重みの最大を点数とし、そのタスクを終えたあとに会話が圧縮されていれば半分にする。詳しいことは plan/20261224_plan-dispatch-worker-choice.md。
+
+export const CHOICE_WEIGHTS = { depends: 4, chain: 3, files: 2, plan: 1 };
+const CHOICE_LABELS = { depends: "先に終わる必要があるタスク", chain: "同じ一連のタスク", files: "ファイルが重なるタスク", plan: "同じPlanのタスク" };
+const PLAN_REF = /plan\/\d{8}_[\w.-]+\.md/gu;
+
+// 動いているセッションの記録（名前、セッションのID、作業フォルダー）。公開された形式ではないので、読めなければ null を返す。
+export function readSessions(notices = []) {
+  const dir = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions");
+  const out = [];
+  try {
+    for (const name of readdirSync(dir).filter((n) => n.endsWith(".json"))) {
+      let r;
+      try {
+        r = JSON.parse(readFileSync(join(dir, name), "utf8"));
+      } catch {
+        continue;
+      }
+      if (typeof r?.sessionId !== "string" || typeof r.name !== "string" || !Number.isInteger(r.pid)) continue;
+      try {
+        process.kill(r.pid, 0);
+      } catch (err) {
+        if (err?.code !== "EPERM") continue;
+      }
+      out.push({ session: r.name, sessionId: r.sessionId, cwd: typeof r.cwd === "string" ? r.cwd : "" });
+    }
+  } catch {
+    // ディレクトリが無い。
+  }
+  if (out.length > 0) return out;
+  notices.push(`Claude Code のセッションの記録（${dir.replace(/\\/gu, "/")}）を読めないので、参照が一致したセッションだけを扱った`);
+  return null;
+}
+
+// ワーカーの今のセッションのID。セッションの記録（sessions）に、名前がワーカーの session と同じ記録が1つだけあれば、そのID。
+// 無いか、決められなければ、workers[].sessionId（join のときの値。無ければ空）。
+export function currentSessionId(sessions, w) {
+  const same = Array.isArray(sessions) ? sessions.filter((s) => s.session === w.session) : [];
+  if (same.length === 1) return same[0].sessionId;
+  return typeof w.sessionId === "string" ? w.sessionId : "";
+}
+
+// 会話の記録（<設定のディレクトリ>/projects/*/<セッションのID>.jsonl）にある、会話の圧縮の日時（ミリ秒）の一覧。
+// 記録が見つからないか読めなければ null。記録の形式は公開されていないので、compact_boundary の行だけを読む。
+export function compactTimes(sessionId, configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude")) {
+  if (typeof sessionId !== "string" || !/^[\w-]+$/u.test(sessionId)) return null;
+  try {
+    const projects = join(configDir, "projects");
+    for (const d of readdirSync(projects, { withFileTypes: true }).filter((x) => x.isDirectory()).map((x) => x.name).sort()) {
+      const path = join(projects, d, `${sessionId}.jsonl`);
+      if (!existsSync(path)) continue;
+      const out = [];
+      for (const line of readFileSync(path, "utf8").split("\n")) {
+        if (!line.includes('"compact_boundary"')) continue;
+        try {
+          const j = JSON.parse(line);
+          const at = Date.parse(j.timestamp);
+          if (j.subtype === "compact_boundary" && Number.isFinite(at)) out.push(at);
+        } catch {
+          // 書きかけの行は数えない。
+        }
+      }
+      return out.sort((a, b) => a - b);
+    }
+  } catch {
+    // projects が無い。
+  }
+  return null;
+}
+
+// タスクの一連のタスクの最初のID。chain が無くても、ほかのタスクの chain に書かれていれば、そのタスク自身のID。
+const chainOf = (team, t) => (typeof t.chain === "string" && t.chain !== "" ? t.chain : tasksOf(team).some((o) => o.chain === t.id) ? t.id : undefined);
+
+// 選択に使うタスクの情報（dependsOn、chain、編集してよいファイル、変えたファイル、書かれたPlan）。markdown を省くとタスクのファイルを読む。
+export function choiceTarget(root, teamId, team, t, markdown) {
+  let md = markdown;
+  if (md === undefined) {
+    try {
+      md = readFileSync(join(teamDir(root, teamId), "tasks", `${t.id}.md`), "utf8");
+    } catch {
+      md = "";
+    }
+  }
+  return {
+    id: t.id,
+    dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn : [],
+    chain: chainOf(team, t),
+    editable: editablePaths(root, md).paths,
+    changed: changedPaths(root, md).paths,
+    plans: [...new Set(md.match(PLAN_REF) ?? [])],
+  };
+}
+
+// タスクの作業を終えた日時（ミリ秒）。done の報告のファイル（reports/ と reports/done/）の受け取った日時、無ければタスクのファイルの更新日時。
+function finishedTimes(root, teamId) {
+  const out = new Map();
+  const stamp = (s) => Date.parse(s.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z$/u, "$1-$2-$3T$4:$5:$6.$7Z"));
+  for (const dir of [reportsDir(root, teamId), join(reportsDir(root, teamId), "done")]) {
+    let names = [];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const m = name.match(REPORT_NAME);
+      if (m === null || m[3] !== "done") continue;
+      const at = stamp(m[1]);
+      if (Number.isFinite(at)) out.set(m[2], Math.max(out.get(m[2]) ?? 0, at));
+    }
+  }
+  return (id) => out.get(id) ?? readTaskFile(root, teamId, id)?.mtimeMs ?? 0;
+}
+
+// 割り当てられる状態のワーカーか（assign の操作の、ワーカーについての3つの止まる条件と同じ）。止まる理由か null を返す。
+export function isFreeWorker(team, w) {
+  if (w.status === "gone" || w.status === "invited") return `参加していない（${w.status}）`;
+  if (w.lastRequest?.answered === false) return `前の依頼（${w.lastRequest?.kind} ${w.lastRequest?.task ?? ""}）への報告を処理していない`;
+  const busy = activeTasksOf(team, w.id);
+  if (busy.length > 0) return `担当中のタスク（${busy.map((x) => x.id).join("、")}）がある`;
+  return null;
+}
+
+// target（choiceTarget の値）に対する、workers（workers[] の要素）の点数の順。同じ入力からいつも同じ順を返す。
+// 返り値の各要素：worker（ID）、score、from（点数の元のタスクID。無ければ空）、why（関係の種類）、compacted（元のタスクのあとに圧縮されたか。分からなければ null）、reason（1行の理由）。
+// Copilot のワーカーは点数を付けず、copilot: true を付けて最後に並べる。
+// options.compacts：セッションのID から圧縮の日時の一覧（読めなければ null）を返す関数。省くと会話の記録を読む。
+// options.sessions：readSessions の値（省くと読む）。ワーカーの今のセッションのIDを決めるのに使う。
+export function rankWorkers(root, teamId, team, target, workers, { compacts = (sid) => compactTimes(sid), sessions = readSessions() } = {}) {
+  const tasks = tasksOf(team);
+  const finished = finishedTimes(root, teamId);
+  const cache = new Map();
+  const compactOf = (sid) => {
+    if (!cache.has(sid)) cache.set(sid, compacts(sid));
+    return cache.get(sid);
+  };
+  const ranked = [];
+  for (const w of workers) {
+    if (w.session === "copilot") {
+      ranked.push({ worker: w.id, score: 0, from: "", why: [], compacted: null, copilot: true, reason: `${w.id}：Copilotのワーカー（自動では選ばない）` });
+      continue;
+    }
+    const sid = currentSessionId(sessions, w);
+    let best = { score: 0, from: "", why: [], at: 0, compacted: null };
+    if (sid !== "") {
+      for (const p of tasks) {
+        if (p.id === target.id || p.sessionId !== sid || p.status !== "done") continue;
+        const info = choiceTarget(root, teamId, team, p);
+        const why = [];
+        if (target.dependsOn.includes(p.id)) why.push("depends");
+        if (target.chain !== undefined && target.chain === info.chain) why.push("chain");
+        if (target.editable.some((a) => [...info.changed, ...info.editable].some((b) => overlaps(a, b)))) why.push("files");
+        if (target.plans.some((x) => info.plans.includes(x))) why.push("plan");
+        if (why.length === 0) continue;
+        const at = finished(p.id);
+        const times = compactOf(sid);
+        const compacted = times === null ? null : times.some((c) => c > at);
+        const score = Math.max(...why.map((x) => CHOICE_WEIGHTS[x])) * (compacted ? 0.5 : 1);
+        if (score > best.score || (score === best.score && at > best.at)) best = { score, from: p.id, why, at, compacted };
+      }
+    }
+    const after = best.compacted === null ? "圧縮は確かめていない" : best.compacted ? "その後に会話が圧縮された" : "その後の圧縮は無い";
+    const reason = best.from === "" ? `${w.id}：関係するタスクを終えていない` : `${w.id}：${best.from}（${CHOICE_LABELS[best.why[0]]}）を終えた同じセッション。${after}`;
+    ranked.push({ worker: w.id, score: best.score, from: best.from, why: best.why, compacted: best.compacted, reason, at: best.at });
+  }
+  const byId = (a, b) => (a.worker < b.worker ? -1 : a.worker > b.worker ? 1 : 0);
+  ranked.sort((a, b) => Number(a.copilot === true) - Number(b.copilot === true) || b.score - a.score || (b.at ?? 0) - (a.at ?? 0) || byId(a, b));
+  return ranked.map(({ at, ...rest }) => rest);
 }
 
 // PR のコミット（sha と件名の組）。読めなければ null。

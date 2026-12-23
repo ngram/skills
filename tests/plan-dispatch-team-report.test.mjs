@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { pick } from "../plan-dispatch/scripts/team_report.mjs";
+
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "plan-dispatch", "scripts", "team_report.mjs");
 
 // 一時的なルートに、チームの team.json（teams はチームIDから中身への対応）と todo.json を置く。
@@ -237,5 +239,46 @@ test("--tabs：上限が100以上のチームでは、新しく振るワーカ�
   assert.deepEqual(ids("T100"), ["/rename WA002", "/rename WA003"]);
   // いなくなったワーカーの2桁のIDは、書き換えずにそのまま使い直す。
   assert.deepEqual(ids("TG"), ["/rename WA02", "/rename WA005"]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+// ---- --pick ----
+
+test("--pick：タスクごとにワーカーを点数の順に状態と理由と一緒に出し、タスクを省くと、すぐに始められるタスクの組み合わせを添える。何も書かない", () => {
+  const team = {
+    version: 1,
+    teamId: "P1",
+    teamLetter: "A",
+    workers: [
+      { id: "WA01", session: "WA01", sessionId: "s1", status: "idle" },
+      { id: "WA02", session: "WA02", sessionId: "s2", status: "idle" },
+      { id: "WA03", session: "WA03", sessionId: "s3", status: "working", task: "T09" },
+      { id: "WA04", session: "copilot", status: "idle" },
+      { id: "WA05", session: "WA05", status: "gone" },
+    ],
+    tasks: [
+      { id: "T01", status: "done", sessionId: "s1", chain: "T01" },
+      { id: "T02", status: "done", sessionId: "s2" },
+      { id: "T03", title: "続き", status: "pending", chain: "T01", dependsOn: ["T02"] },
+      { id: "T04", title: "別の作業", status: "pending", dependsOn: ["T02"] },
+      { id: "T09", status: "assigned", worker: "WA03" },
+    ],
+  };
+  const root = setup({ P1: team });
+  const before = JSON.stringify(team);
+  const text = pick(root, "P1", team, null, { compacts: () => [], sessions: [] });
+  assert.match(text, /## T03：続き\n\n\| ワーカー \| 状態 \| 点数 \| 理由 \|\n\| --- \| --- \| --- \| --- \|\n\| WA02 \| 空き \| 4 \| WA02：T02（先に終わる必要があるタスク）を終えた同じセッション。その後の圧縮は無い \|\n\| WA01 \| 空き \| 3 \|/u);
+  assert.match(text, /\| WA03 \| 担当中のタスク（T09）がある \| 0 \|/u);
+  assert.match(text, /\| WA04 \| 空き \| - \| WA04：Copilotのワーカー（自動では選ばない） \|/u);
+  assert.doesNotMatch(text, /WA05/u, "いなくなったワーカーは出さない");
+  // T03 と T04 はどちらも WA02 が4点。T03 を WA02、T04 を残りの WA01 と結ぶ。
+  assert.match(text, /## 組み合わせ\n\n- T03 → WA02（点数4）\n- T04 → WA01（点数0）/u);
+  assert.equal(JSON.stringify(team), before);
+  // タスクを指定すると、組み合わせを出さない。知らないタスクは例外。
+  assert.doesNotMatch(pick(root, "P1", team, ["T04"], { compacts: () => [], sessions: [] }), /組み合わせ/u);
+  assert.throws(() => pick(root, "P1", team, ["T99"], { compacts: () => [], sessions: [] }), /T99/u);
+  // コマンドとして実行しても、引数の誤りは終了コード1。
+  assert.equal(run(root, "P1", "--pick", "T99").status, 1);
+  assert.equal(run(root, "P1", "--pick", "--asks").status, 1);
   rmSync(root, { recursive: true, force: true });
 });

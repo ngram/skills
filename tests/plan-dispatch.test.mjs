@@ -266,7 +266,7 @@ test("todo の引数でToDoを足し、タスクにしない作業と残った�
 
 test("タスクの問題、対応方針、実装状況、最後の段階、PR、Doneの印を SKILL.md が説明し、値を限る", () => {
   const files = section(skill, "チームのファイル");
-  for (const key of ["problem", "approach", "delivery", "goal", "prs", "commits", "closed", "doneAt"]) {
+  for (const key of ["problem", "approach", "delivery", "goal", "prs", "commits", "assignedAt", "closed", "doneAt"]) {
     assert.match(files, new RegExp(`^  - (?:\`\\w+\`、)*\`${key}\`(?:、\`\\w+\`)*：`, "mu"), `SKILL.md に tasks[].${key} の説明が無い`);
   }
   assert.match(files, /`problem`：.*38文字以内/u);
@@ -525,6 +525,11 @@ test("割り当ての前に、前の報告の処理、ほかの担当中のタ�
   assert.match(check, /利用者がワーカーを指定して頼んだとき/u);
   // Copilot の招待し直しで assign を書き直すのは、新しい割り当てではない。
   assert.match(check, /招待し直しの5）は、新しい割り当てではないので、この確認をしない/u);
+  // ワーカーはスクリプトに選ばせ、利用者が指定したときだけ指定する。理由と作業中のワーカーの扱い、--pick の使い方を持つ。
+  const choice = section(skill, "ワーカーの選び方");
+  assert.match(choice, /`assign <タスクID>`か`new --assign auto`でスクリプトに選ばせる/u);
+  for (const word of ["`chosen`", "`busyBetter`", "--pick", "`/clear`", "利用者がワーカーを指定したときは、指定に従う"]) assert.ok(choice.includes(word), `「ワーカーの選び方」に${word}が無い`);
+  assert.match(section(skill, "リーダーの手順").split("\n").find((l) => l.startsWith("    1. `assign")), /`assign <タスクID>`を実行する（ワーカーを省き/u);
   // 手順の10、11の4、タスクの追加の3から、確認を指す。
   const steps = section(skill, "リーダーの手順");
   assert.match(steps.split("\n").find((l) => l.startsWith("10. ")), /割り当ての前の確認/u);
@@ -655,7 +660,7 @@ test("リーダーの手順の記録を、記録のスクリプトの操作で�
   assert.match(steps, /切り分けたタスクを、`new`で1つずつ作る（「タスクの作成」）/u);
   assert.match(line(6), /欠番/u);
   assert.match(line(4), /5の`create`のあとに行う/u);
-  assert.match(steps, /1\. `assign <タスクID> <ワーカーID>`を実行する/u);
+  assert.match(steps, /1\. `assign <タスクID>`を実行する.*`assign <タスクID> <ワーカーID>`にする/u);
   assert.match(steps, /2\. 出力の2行目と3行目を`assign`のメッセージとして/u);
   assert.match(steps, /`done <タスクID> <一言>`で記録し、続けて`check <タスクID>`で`delivery`と`goal`を書き直す/u);
   assert.match(line(12), /`blocked <タスクID> <一言>`で記録する/u);
