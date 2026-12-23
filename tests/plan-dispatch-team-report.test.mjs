@@ -169,3 +169,62 @@ test("引数が誤っているか、team.json を読めなければ、終了コ�
   assert.match(r.stderr, /team\.json を読めない/u);
   rmSync(root, { recursive: true, force: true });
 });
+
+// ---- --tabs ----
+
+// コードブロックの中の行の組（タブごと）。
+const tabBlocks = (stdout) => [...stdout.matchAll(/```text\n([\s\S]*?)\n```/gu)].map((m) => m[1].split("\n"));
+const TABS_TEAM = {
+  version: 1,
+  teamId: "T1",
+  teamLetter: "A",
+  leader: "boss",
+  invokedAs: "/anthropic-skills:plan-dispatch",
+  maxAgents: 5,
+  workers: [
+    { id: "WA01", status: "working", task: "T01" },
+    { id: "WA02", status: "gone", session: "s2" },
+    { id: "WA03", status: "idle" },
+    { id: "WA04", status: "gone", session: "copilot" },
+  ],
+  tasks: [
+    { id: "T01", status: "assigned", worker: "WA01" },
+    { id: "T02", status: "pending", dependsOn: [] },
+    { id: "T03", status: "pending", dependsOn: ["T01"] },
+    { id: "T04", status: "pending" },
+    { id: "T05", status: "pending", closed: true },
+    { id: "T06", status: "pending" },
+  ],
+};
+
+test("--tabs：数を省くと、すぐに始められるタスクから空いているワーカーを引いた数のコマンドを、gone のIDを使い直して出す", () => {
+  const root = setup({ T1: TABS_TEAM });
+  const r = run(root, "T1", "--tabs");
+  assert.equal(r.status, 0, r.stderr);
+  // すぐに始められるのは T02、T04、T06 の3つで、空いているワーカーが1人なので2つ。
+  assert.deepEqual(tabBlocks(r.stdout), [
+    ["/rename WA02", "/anthropic-skills:plan-dispatch join T1 WA02 boss"],
+    ["/rename WA05", "/anthropic-skills:plan-dispatch join T1 WA05 boss"],
+  ]);
+  assert.match(r.stdout, /2回に分けて入力する/u);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("--tabs：--except のIDを使わず、上限で切り詰め、0なら何も出さない", () => {
+  const root = setup({ T1: TABS_TEAM, T2: { ...TABS_TEAM, teamId: "T2", maxAgents: 2 }, T3: { ...TABS_TEAM, teamId: "T3", invokedAs: "plan-dispatch", maxAgents: undefined } });
+  const a = run(root, "T1", "--tabs", "2", "--except", "WA02,WA05");
+  assert.deepEqual(tabBlocks(a.stdout).map((b) => b[0]), ["/rename WA06", "/rename WA07"]);
+  // 上限は5から、gone でない2人を引いた3。
+  const b = run(root, "T1", "--tabs", "9");
+  assert.equal(tabBlocks(b.stdout).length, 3);
+  assert.match(b.stderr, /上限（5）までの3に切り詰めた/u);
+  const full = run(root, "T2", "--tabs", "1");
+  assert.deepEqual([full.status, full.stdout], [0, ""]);
+  assert.match(full.stderr, /上限（2）に達している/u);
+  const zero = run(root, "T1", "--tabs", "0");
+  assert.deepEqual([zero.status, zero.stdout, zero.stderr], [0, "", ""]);
+  // 呼ばれた名前に / を補い、maxAgents が無ければ上限を10とする。
+  assert.deepEqual(tabBlocks(run(root, "T3", "--tabs", "1").stdout), [["/rename WA02", "/plan-dispatch join T3 WA02 boss"]]);
+  for (const args of [["--tabs", "x"], ["--tabs", "1", "--except"], ["--tabs", "--asks"]]) assert.equal(run(root, "T1", ...args).status, 1, args.join(" "));
+  rmSync(root, { recursive: true, force: true });
+});
