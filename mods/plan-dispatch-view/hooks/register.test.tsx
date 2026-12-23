@@ -81,6 +81,9 @@ function engine(
     reports?: Record<string, string>
     // Copilotの送信箱（plan/.dispatch/copilot/outbox）のファイル名。無ければ、送信箱が無いものとする。
     outbox?: string[]
+    // ListAgents ツールの結果の列。呼び出しごとに次の値を返し、使い切ったら最後の値を返し続ける。
+    // 'throw' なら呼び出しが失敗したことにする。無ければ、ListAgents が無いものとする。
+    agents?: (Record<string, unknown> | 'throw')[]
   } = {},
 ) {
   // $.fs.write に渡したパス（「/work/repo」から）と本文。
@@ -116,7 +119,17 @@ function engine(
     return { value: { isPlaced: true } }
   })
   // 読み直しのタイマーは、テストが時計を進めない限り動かない。
-  mock.clock(on)
+  const clock = mock.clock(on)
+  // ListAgents の呼び出しの回数。
+  const agentCalls = { count: 0 }
+  on('tool.call', { tool: 'ListAgents' }, () => {
+    const list = options.agents
+    if (list === undefined) throw new Error('No such tool available: ListAgents')
+    const r = list[Math.min(agentCalls.count, list.length - 1)]
+    agentCalls.count += 1
+    if (r === 'throw' || r === undefined) throw new Error('ListAgents failed')
+    return { result: r, text: '' }
+  })
   on('session.repo', () => ({
     value: options.repo === false ? null : { root: options.root ?? REPO, remote: null, internal: false, name: null },
   }))
@@ -208,7 +221,7 @@ function engine(
   on('session.receive', (_, e) => ({ text: e.text }))
   on('command.run', () => ({ text: '' }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  return { opened, paths, readPaths, runs, toasts, writes, contexts }
+  return { opened, paths, readPaths, runs, toasts, writes, contexts, clock, agentCalls }
 }
 
 // 1つのチーム（20261115_sample）だけがあるときの teams。
@@ -1911,4 +1924,184 @@ test('チーム202611290003のT111〜T121の記録を直したあとの値で、
     T120: '状況: Plan済み（結果の確認待ち）',
     T121: '状況: 作業中',
   })
+})
+
+// ---- ワーカーのつながり（ListAgents の一覧との照らし合わせ）----
+// WA01（tab-d3、T02を作業中）とWA02（tab-00、待機中）が ref とセッションのIDを持つチーム。このタブはリーダー（ME）。
+const WA02_ID = '33333333-3333-4333-8333-333333333333'
+const LINKED = {
+  ...TEAM,
+  workers: [
+    { ...TEAM.workers[0], ref: 'aaa111', sessionId: WA01_ID },
+    { ...TEAM.workers[1], ref: 'bbb222', sessionId: WA02_ID },
+  ],
+}
+// ListAgents の結果。行は、Claude Code 2.1.355で確かめた形（name、ref、type、status。id は無い）にする。
+const agentsOf = (...rows: { name: string; ref: string }[]) => ({
+  listing: '',
+  sections: [{ kind: 'sessions', source: 'peers', total: rows.length, rows: rows.map(r => ({ ...r, type: 'interactive', status: 'idle' })) }],
+  notes: [],
+})
+const WA01_ROW = { name: 'tab-d3', ref: 'aaa111' }
+const WA02_ROW = { name: 'tab-00', ref: 'bbb222' }
+// 一覧を読む間隔（team.json の読み直しの10回分）。
+const CHECK_MS = 30000
+// Workerの表の本文から、タブを開くリンクを外したもの。名前の前の絵文字だけを比べる。
+const plainTable = async (ui: Parameters<typeof workersTable>[0]) =>
+  (await workersTable(ui)).replace(/\[((?:\\.|[^\]])*)\]\([^)]*\)/gu, '$1')
+// Taskの節の行の文字から、題名のリンクの記法を外したもの。
+const plainLine = async (ui: { find: (q: { key: string }) => Promise<{ text: string } | undefined> }, key: string) =>
+  ((await ui.find({ key }))?.text ?? '').replace(/\*\*\[((?:\\.|[^\]])*)\]\([^)]*\)\*\*/gu, '$1 ')
+const INLINE = { ...PANE.props, placement: 'inline', bodyColumns: 60, scroll: { offset: 0, bodyRows: 12 } } as const
+
+test('一覧に2回続けて無かったワーカーを赤にし、一覧に戻ると元の色に戻す（vscodeとterminal）', async ($, on) => {
+  // 1回目（ペインを開いたとき）と2回目は、WA01が一覧に無い。3回目で戻る。
+  const { clock, agentCalls } = engine(on, one(JSON.stringify(LINKED)), {
+    agents: [agentsOf(WA02_ROW), agentsOf(WA02_ROW), agentsOf(WA01_ROW, WA02_ROW)],
+  })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  await clock.settle()
+  expect(agentCalls.count, 'ペインを開いたときに一覧を読んでいない').toBe(1)
+  let ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await plainTable(ui), '1回だけで赤にしている').toBe('| 🟢 tab\\-d3 | 🟠 tab\\-00 |\n| :---: | :---: |\n| T02 | \\- |')
+  await ui.unmount()
+
+  await clock.advance(CHECK_MS)
+  expect(agentCalls.count).toBe(2)
+  for (const surface of ['vscode', 'terminal'] as const) {
+    const pane = await $.ui.mount({ ...PANE, surface })
+    // 見出しの行だけを赤にし、2行目の担当中のタスクは変えない。
+    expect(await plainTable(pane), `${surface}の画面`).toBe('| 🔴 tab\\-d3 | 🟠 tab\\-00 |\n| :---: | :---: |\n| T02 | \\- |')
+    // Taskの節の行の先頭はタスクの状態のまま、右端の担当のワーカーの前に赤を付ける。
+    expect(await plainLine(pane, 'T02'), `${surface}の画面のT02の行`).toMatch(/^🟢 T02: テストを書く\s*🔴 tab-d3$/)
+    expect(await plainLine(pane, 'T01')).toMatch(/^🟠 T01: 雛形を書く\s*tab-00$/)
+    expect(await pane.find({ text: /未接続/ }), `${surface}の画面に「未接続」の語を書いている`).toBeFalsy()
+    await pane.unmount()
+    const inline = await $.ui.mount({ ...PANE, surface, props: INLINE })
+    expect((await inline.find({ type: 'Text', text: /Workers 2/ }))?.text).toBe('Active  Workers 2 (1 working, 🔴 1), Tasks 1/3 done, 0 blocked')
+    expect(await inline.find({ text: /未接続/ })).toBeFalsy()
+    await inline.unmount()
+  }
+
+  await clock.advance(CHECK_MS)
+  expect(agentCalls.count).toBe(3)
+  ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await plainTable(ui), '一覧に戻っても赤のまま').toBe('| 🟢 tab\\-d3 | 🟠 tab\\-00 |\n| :---: | :---: |\n| T02 | \\- |')
+  expect(await plainLine(ui, 'T02')).toMatch(/^🟢 T02: テストを書く\s*tab-d3$/)
+  await ui.unmount()
+})
+
+for (const [label, rows, red] of [
+  ['ref が同じ行', [{ name: 'renamed', ref: 'aaa111' }], false],
+  ['名前が同じ行が1つだけ', [{ name: 'tab-d3', ref: 'zzz999' }], false],
+  ['名前が同じ行が2つ', [{ name: 'tab-d3', ref: 'zzz998' }, { name: 'tab-d3', ref: 'zzz999' }], true],
+] as const) {
+  test(`一覧に${label}があれば、${red ? '名前では照らし合わせず赤にする' : 'つながっているものとする'}`, async ($, on) => {
+    const { clock } = engine(on, one(JSON.stringify(LINKED)), { agents: [agentsOf(...rows, WA02_ROW)] })
+    await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+    await submit($, 'plan-dispatch', 'x')
+    await clock.settle()
+    await clock.advance(CHECK_MS)
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    expect(await plainTable(ui)).toMatch(red ? /^\| 🔴 tab\\-d3 \| 🟠 tab\\-00 \|$/mu : /^\| 🟢 tab\\-d3 \| 🟠 tab\\-00 \|$/mu)
+    await ui.unmount()
+  })
+}
+
+test('このタブ自身、Copilot、参加前（invited）のワーカーは、一覧に無くても赤にしない', async ($, on) => {
+  const team = {
+    ...TEAM,
+    workers: [
+      // このタブ自身（WA01）。一覧は、呼んだセッションを出さない。
+      { ...LINKED.workers[0] },
+      { id: 'WA02', session: 'copilot', ref: '', sessionId: '', status: 'idle', task: null },
+      { id: 'WA03', session: 'tab-new', ref: 'ccc333', sessionId: '', status: 'invited', task: null },
+    ],
+  }
+  const { clock, agentCalls } = engine(on, one(JSON.stringify(team)), { sessionId: WA01_ID, agents: [agentsOf()] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  await clock.settle()
+  await clock.advance(CHECK_MS * 2)
+  expect(agentCalls.count).toBe(3)
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await plainTable(ui)).not.toContain('🔴')
+  await ui.unmount()
+})
+
+test('gone のワーカーは一覧にいても赤のままにし、Taskの節の担当と狭いときの要約でも、一覧に無いワーカーと合わせて示す', async ($, on) => {
+  // WA01 は一覧に無い。WA02（tab-00、T01の担当）は gone と記録されているが、一覧にいる。WA03 は切れたCopilotのワーカー。
+  const team = {
+    ...LINKED,
+    workers: [
+      LINKED.workers[0],
+      { ...LINKED.workers[1], status: 'gone' },
+      { id: 'WA03', session: 'copilot', ref: '', sessionId: '', status: 'gone', task: 'T03' },
+    ],
+    tasks: LINKED.tasks.map(t => (t.id === 'T03' ? { ...t, status: 'assigned', worker: 'WA03' } : t)),
+  }
+  const { clock } = engine(on, one(JSON.stringify(team)), { agents: [agentsOf(WA02_ROW)] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  await clock.settle()
+  await clock.advance(CHECK_MS)
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const table = await plainTable(ui)
+  expect(table).toMatch(/^\| 🔴 tab\\-d3 \| 🔴 tab\\-00 \| 🔴 Copilot \|$/mu)
+  expect(taskRow(table)).toBe('| T02 | \\- | 要再接続（T03） |')
+  expect(await plainLine(ui, 'T01')).toMatch(/^🟠 T01: 雛形を書く\s*🔴 tab-00$/)
+  expect(await plainLine(ui, 'T02')).toMatch(/^🟢 T02: テストを書く\s*🔴 tab-d3$/)
+  expect(await plainLine(ui, 'T03')).toMatch(/^🟢 T03: READMEを書く\s*🔴 Copilot$/)
+  await ui.unmount()
+  const inline = await $.ui.mount({ ...PANE, surface: 'vscode', props: INLINE })
+  expect((await inline.find({ type: 'Text', text: /Workers 3/ }))?.text).toBe('Active  Workers 3 (1 working, 🔴 3), Tasks 1/3 done, 0 blocked')
+  await inline.unmount()
+})
+
+for (const [label, agents] of [
+  ['ListAgents が無い', undefined],
+  ['呼び出しが失敗した', ['throw'] as const],
+  ['結果に構造化した行が無い', [{ listing: 'This session is x' }]],
+] as const) {
+  test(`${label}ときは、今と同じ表示にする`, async ($, on) => {
+    const { clock } = engine(on, one(JSON.stringify(LINKED)), { agents: agents === undefined ? undefined : [...agents] })
+    await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+    await submit($, 'plan-dispatch', 'x')
+    await clock.settle()
+    await clock.advance(CHECK_MS * 2)
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    expect(await plainTable(ui)).toBe('| 🟢 tab\\-d3 | 🟠 tab\\-00 |\n| :---: | :---: |\n| T02 | \\- |')
+    await ui.unmount()
+  })
+}
+
+test('赤にしたあとで一覧の読み取りが失敗したら、前の結果を消して今と同じ表示にする', async ($, on) => {
+  const { clock } = engine(on, one(JSON.stringify(LINKED)), { agents: [agentsOf(WA02_ROW), agentsOf(WA02_ROW), 'throw'] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  await clock.settle()
+  await clock.advance(CHECK_MS)
+  let ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await plainTable(ui)).toMatch(/^\| 🔴 tab\\-d3 /u)
+  await ui.unmount()
+  await clock.advance(CHECK_MS)
+  ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await plainTable(ui)).toMatch(/^\| 🟢 tab\\-d3 /u)
+  await ui.unmount()
+})
+
+test('一覧は30秒ごとに読み、team.json の読み直しのたびには読まない', async ($, on) => {
+  const { clock, agentCalls } = engine(on, one(JSON.stringify(LINKED)), { agents: [agentsOf(WA01_ROW, WA02_ROW)] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'plan-dispatch', 'x')
+  await clock.settle()
+  await clock.advance(CHECK_MS - 3000)
+  expect(agentCalls.count).toBe(1)
+  await clock.advance(3000)
+  expect(agentCalls.count).toBe(2)
+  // 結果があるときは、ペインを開き直しても、すぐには読まない（続けて読むと、1分より早く赤になるため）。
+  await submit($, 'plan-dispatch', 'x')
+  await clock.settle()
+  expect(agentCalls.count).toBe(2)
 })

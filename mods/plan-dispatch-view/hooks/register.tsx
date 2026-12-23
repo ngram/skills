@@ -295,8 +295,9 @@ const CELL_PAD = '  '
 const TASK_DOT: Record<string, Dot> = { pending: 'none', assigned: 'working', done: 'done', blocked: 'waiting' }
 const taskDot = (t: Task): Dot => (isClosed(t) ? 'closed' : (TASK_DOT[t.status] ?? 'none'))
 // ワーカーの状態。担当中のタスクがblockedなら青、作業中なら緑、終えたタスクがあって次を待っていればオレンジ。
-function workerDot(w: Worker, tasks: Task[]): Dot {
-  if (w.status === 'gone') return 'gone'
+// つながっていないワーカー（リーダーが gone を記録したか、modがセッションの一覧に無いと見つけた。offline）は赤。
+function workerDot(w: Worker, tasks: Task[], offline = false): Dot {
+  if (w.status === 'gone' || offline) return 'gone'
   if (w.status === 'working') return tasks.find(t => t.id === w.task)?.status === 'blocked' ? 'waiting' : 'working'
   if (w.status === 'idle' && tasks.some(t => t.worker === w.id && t.status === 'done')) return 'done'
   return 'none'
@@ -498,6 +499,95 @@ function toTeam(data: Record<string, unknown>): Team {
 
 // 読み直しのタイマー。ペインを開いたときに始め、閉じたときに止める。modを読み直すと、作り直される。
 let timer: { cancel: () => void } | undefined
+
+// ---- ワーカーのつながりの確認 ----
+// ペインを開いている間、同じマシンのセッションの一覧（ListAgents ツール）を読み、team.json のワーカーと照らし合わせる。
+// 続けて MISSES_TO_OFFLINE 回、一覧に無かったワーカーを、つながっていないものとして gone と同じ赤で示す。
+// 1回だけで決めないのは、一時的に一覧から外れたワーカーを、つながっていないと誤って示さないため。
+// 結果はmodの変数に持ち、team.json にも $.state にも書かない。modを読み直すと消え、次の読み取りまで、つながりを表示しない。
+// 一覧の行には、セッションのID（team.json の sessionId）が無い（Claude Code 2.1.355で確かめた）ので、ref と名前で照らし合わせる。
+// 一覧を読む間隔。team.json の読み直しの CHECK_EVERY 回に1回（30秒ごと）にする。1回の読み取りは、およそ0.1秒で終わる。
+const CHECK_EVERY = 10
+const MISSES_TO_OFFLINE = 2
+type LinkTarget = { id: string; session: string; ref: string }
+// 照らし合わせるワーカー。refresh 関数が、表示するチームの team.json から決める。チームを表示していなければ null。
+let linkTargets: { teamId: string; workers: LinkTarget[] } | null = null
+// 照らし合わせの結果。ワーカーIDごとの続けて一覧に無かった回数と、つながっていないワーカーのID。null なら、つながりを表示しない。
+let links: { teamId: string; misses: Map<string, number>; offline: Set<string> } | null = null
+// 一覧を読んでいる間の印。読み取りが次の間隔までに終わらなくても、重ねて読まない。
+let checking = false
+let ticks = 0
+
+// 照らし合わせるワーカー。Copilotのワーカー（一覧に出ない）、参加前（invited）と gone のワーカー、
+// 照らし合わせる値（ref と sessionId）の無いワーカー、このタブ自身（一覧は呼んだセッションを出さない）は除く。
+function linkTargetsOf(record: Record<string, unknown>, self: string): LinkTarget[] {
+  const workers = Array.isArray(record.workers) ? record.workers : []
+  return workers
+    .filter((w): w is Record<string, unknown> => typeof w === 'object' && w !== null)
+    .filter(w => text(w.session) !== COPILOT_SESSION && (w.status === 'working' || w.status === 'idle'))
+    .filter(w => (text(w.sessionId) !== '' || text(w.ref) !== '') && !(self !== '' && w.sessionId === self))
+    .map(w => ({ id: text(w.id), session: text(w.session), ref: text(w.ref) }))
+}
+
+type AgentRow = { name: string; ref: string }
+// ListAgents の結果から、セッションの行（kind が sessions の節の行）を取り出す。失敗したときと、構造化した行の無い結果は null。
+// 一覧に誰もいないとき（nobodyListed）は、空の配列にする。
+function agentRowsOf(r: unknown): AgentRow[] | null {
+  if (typeof r !== 'object' || r === null) return null
+  const call = r as { result?: unknown; isError?: unknown; deny?: unknown }
+  if (call.deny !== undefined || call.isError === true) return null
+  if (typeof call.result !== 'object' || call.result === null) return null
+  const result = call.result as { sections?: unknown; nobodyListed?: unknown }
+  if (!Array.isArray(result.sections)) return typeof result.nobodyListed === 'string' ? [] : null
+  return result.sections
+    .filter((s): s is { kind: unknown; rows?: unknown } => typeof s === 'object' && s !== null && (s as { kind?: unknown }).kind === 'sessions')
+    .flatMap(s => (Array.isArray(s.rows) ? s.rows : []))
+    .filter((row): row is Record<string, unknown> => typeof row === 'object' && row !== null)
+    .map(row => ({ name: text(row.name), ref: text(row.ref) }))
+}
+
+// ワーカーを一覧の行と照らし合わせる。ref が同じ行か、セッション名が同じでその名前の行が1つだけなら、つながっている。
+// 同じ名前の行が2つ以上あれば、どちらのセッションか分からないので、名前では照らし合わせない。
+function judgeLinks(prev: typeof links, targets: NonNullable<typeof linkTargets>, rows: AgentRow[]): NonNullable<typeof links> {
+  const misses = new Map<string, number>()
+  for (const w of targets.workers) {
+    const byRef = w.ref !== '' && rows.some(r => r.ref === w.ref)
+    const byName = w.session !== '' && rows.filter(r => r.name === w.session).length === 1
+    if (byRef || byName) continue
+    const before = prev !== null && prev.teamId === targets.teamId ? (prev.misses.get(w.id) ?? 0) : 0
+    misses.set(w.id, before + 1)
+  }
+  const offline = new Set([...misses].filter(([, n]) => n >= MISSES_TO_OFFLINE).map(([id]) => id))
+  return { teamId: targets.teamId, misses, offline }
+}
+
+// 照らし合わせの結果を置き換え、表示が変わるときだけペインを描き直す。
+function setLinks($: EngineInterface, next: typeof links): void {
+  const shown = (l: typeof links) => (l === null ? '' : `${l.teamId}:${[...l.offline].sort().join(',')}`)
+  const changed = shown(links) !== shown(next)
+  links = next
+  if (changed) $.ui.invalidate('ui.render')
+}
+
+// セッションの一覧を読み、照らし合わせの結果を更新する。ツールが無いときと、失敗したときは、結果を消す（つながりを表示しない）。
+async function checkLinks($: EngineInterface): Promise<void> {
+  const targets = linkTargets
+  if (checking) return
+  if (targets === null) {
+    setLinks($, null)
+    return
+  }
+  checking = true
+  try {
+    const rows = agentRowsOf(await $.tool.call({ tool: 'ListAgents' }))
+    // 読んでいる間に表示するチームが変わったら、結果を使わない。
+    setLinks($, rows === null || linkTargets?.teamId !== targets.teamId ? null : judgeLinks(links, targets, rows))
+  } catch {
+    setLinks($, null)
+  } finally {
+    checking = false
+  }
+}
 
 // チームのディレクトリの絶対パス。worktreeの中のセッションでも、メインの作業ツリーのものを使う（リーダーもそこに書く）。
 // gitのメインの作業ツリーのルートは、エンジンが答えたリポジトリのルート（$.session.repo()）か、答えないときはセッションの
@@ -845,6 +935,7 @@ async function refresh($: EngineInterface): Promise<void> {
   const self = await $.session.id().catch(() => '')
   const picked = choose(candidates, await read($, pinned), self)
   if (picked === null) {
+    linkTargets = null
     // team.json が1つも無いときと、ほかのタブのチームだけがあるときとで、表示を分ける。
     const kind = candidates.length === 0 ? 'none' : 'not-created'
     await update($, view, () => ({ kind, dir: base }) as View)
@@ -852,12 +943,15 @@ async function refresh($: EngineInterface): Promise<void> {
   }
   const { record } = picked
   if (record.version !== KNOWN_VERSION) {
+    linkTargets = null
     await update($, view, () => ({ kind: 'unknown-version', version: String(record.version) }) as View)
     return
   }
   const dir = `${base}/${picked.dir}`
   // タスクの表示は team.json の値だけで描き、タスクのファイルは読まない（結果の要約は、リーダーが完了の確認で読むもので、ペインには出さない）。
   const team: Team = toTeam(record)
+  // ワーカーの ref は表示に使わないので Team に入れず、照らし合わせのためにだけ持つ。
+  linkTargets = { teamId: team.teamId, workers: linkTargetsOf(record, self) }
   // 記録していない報告の対象。reports/ と Copilotの送信箱のファイル名だけを読む（中身は読まない）。
   const reported = [...(await listReports($, dir, false)), ...(await listOutbox($, base, team))].map(r => r.target)
   await update($, view, () => ({ kind: 'team', team, dir, self, reported: [...new Set(reported)] }) as View)
@@ -867,9 +961,15 @@ async function refresh($: EngineInterface): Promise<void> {
 async function openPane($: EngineInterface): Promise<boolean> {
   const placed = await $.ui.open({ id: PANE, title: TITLE })
   await refresh($)
+  // セッションの一覧は、ペインを開いたときにすぐ1回読む。結果が既にあれば、タイマーの間隔を守る（続けて読むと、1分より早く赤になるため）。
+  if (links === null) void checkLinks($).catch(() => undefined)
   if (timer === undefined) {
     timer = $.clock.every(INTERVAL_MS, () => {
-      void refresh($).catch(() => undefined)
+      ticks = (ticks + 1) % CHECK_EVERY
+      const due = ticks === 0
+      void refresh($)
+        .then(() => (due ? checkLinks($) : undefined))
+        .catch(() => undefined)
     })
   }
   return placed.isPlaced
@@ -931,6 +1031,9 @@ export const register: Register = (on, options) => {
     if (e.id === PANE) {
       timer?.cancel()
       timer = undefined
+      // ペインを閉じている間は一覧を読まないので、古くなる結果を消す。
+      links = null
+      ticks = 0
     }
 
     return next(e)
@@ -1101,6 +1204,12 @@ export const register: Register = (on, options) => {
     const toClose = team.tracked ? openTasks.filter(t => t.status === 'done').length : 0
     const working = team.workers.filter(w => w.status === 'working').length
     const blocked = team.tasks.filter(t => t.status === 'blocked').length
+    // modがセッションの一覧に無いと見つけたワーカー。照らし合わせの対象（working か idle）のままのワーカーだけにする。
+    const isOffline = (w: Worker) =>
+      links !== null && links.teamId === team.teamId && links.offline.has(w.id) && (w.status === 'working' || w.status === 'idle')
+    // つながっていないワーカー（gone と、一覧に無いワーカー）。どちらも、利用者がすることはタブを開き直すことなので、同じ赤で示す。
+    const isDown = (w: Worker | undefined) => w !== undefined && (w.status === 'gone' || isOffline(w))
+    const down = team.workers.filter(isDown).length
     // チームIDは長くなりやすく、狭い幅では切り詰められる。チームの状態は、次の行の先頭に置いて必ず見えるようにする。
     const state = statusOf(TEAM_STATUS, team.status)
     const max = total > 0 ? total : 1
@@ -1113,7 +1222,7 @@ export const register: Register = (on, options) => {
           <Progress label="Progress:" value={done} max={max} valueText={`${done} / ${total}`} />
           <Line>
             <Label status={state} />
-            {`  Workers ${team.workers.length} (${working} working), Tasks ${done}/${total} done${toClose > 0 ? `, ${toClose} to close` : ''}, ${blocked} blocked${team.asks.length > 0 ? `, Ask ${team.asks.length}` : ''}${todoCount > 0 ? `, ToDo ${todoCount}` : ''}`}
+            {`  Workers ${team.workers.length} (${working} working${down > 0 ? `, ${DOT_EMOJI.gone} ${down}` : ''}), Tasks ${done}/${total} done${toClose > 0 ? `, ${toClose} to close` : ''}, ${blocked} blocked${team.asks.length > 0 ? `, Ask ${team.asks.length}` : ''}${todoCount > 0 ? `, ToDo ${todoCount}` : ''}`}
           </Line>
         </Box>
       )
@@ -1134,7 +1243,7 @@ export const register: Register = (on, options) => {
       const hrefs = team.workers.filter(w => canJump(w.sessionId)).map(w => jumpHref(w.sessionId))
       const head = team.workers.map(w => {
         const name = escapeMarkdown(workerName(w))
-        return `${DOT_EMOJI[workerDot(w, team.tasks)]} ${canJump(w.sessionId) ? `[${name}](${jumpHref(w.sessionId)})` : name}`
+        return `${DOT_EMOJI[workerDot(w, team.tasks, isOffline(w))]} ${canJump(w.sessionId) ? `[${name}](${jumpHref(w.sessionId)})` : name}`
       })
       const tasks = team.workers.map(w => escapeMarkdown(workerTaskCell(w)))
       // どの列も中央そろえにし、セルの中身の前後に改行なしの空白（U+00A0）を置いて、左右に余白を作る。ふつうの空白は、Markdownで消えるため。
@@ -1162,6 +1271,12 @@ export const register: Register = (on, options) => {
     const workerNameOf = (workerId: string | null) => {
       const w = team.workers.find(x => x.id === workerId)
       return w ? workerName(w) : (workerId ?? '-')
+    }
+    // Taskの節の行の右端の担当のワーカー。つながっていなければ、名前の前に赤の絵文字を付ける。
+    // 行の先頭の絵文字はタスクの状態のままにし、担当のつながりとは分ける。名前の省略の桁数（WORKER_NAME_MAX）には、絵文字を数えない。
+    const assigneeOf = (workerId: string | null) => {
+      const name = workerNameOf(workerId)
+      return isDown(team.workers.find(x => x.id === workerId)) ? `${DOT_EMOJI.gone} ${name}` : name
     }
     // ジャンプのリンク。押されたリンクのURLからセッションIDを取り出し、形を確かめてからタブを開く。
     // Markdownは段落として描かれ、Textと横に並べると次の行に回り込むので、前後の文字（prefix、suffix）も同じMarkdownに入れる。
@@ -1303,7 +1418,7 @@ export const register: Register = (on, options) => {
           ]
           return (
             <Box key={t.id} flexDirection="column">
-              <TaskLine task={t} suffix={suffix} right={workerNameOf(t.worker)} />
+              <TaskLine task={t} suffix={suffix} right={assigneeOf(t.worker)} />
               {lines
                 .filter(([, line]) => line !== '')
                 .map(([kind, line]) => {
