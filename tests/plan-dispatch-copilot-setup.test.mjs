@@ -455,3 +455,24 @@ test("「今は直さない」、保留、未回答の項目は促さず、「�
   env.team([ask("Q01", "今は直さない")]);
   assert.equal((await run(env, P, "--fix", "--force", "copy:worker.md")).get("copy:worker.md").fixed, true);
 });
+
+// replaceFile 関数は、読み込むと main を実行するスクリプトの中にあり、差し替えて呼べない。そのため、名前を変える処理が
+// retryTransient 関数を通ることをソースで確かめ、retryTransient が EACCES でも取り直すことを、直接呼んで確かめる。
+test("コピーの置き換えは、名前を変えるのが一時的な EACCES、EPERM、EBUSY で失敗しても取り直す", async () => {
+  const source = readFileSync(join(SKILL, "scripts", "copilot_setup.mjs"), "utf8");
+  const body = source.match(/^function replaceFile\([\s\S]*?^\}$/mu)?.[0] ?? "";
+  assert.match(body, /retryTransient\(\(\) => renameSync\(tmp, path\)\)/u);
+  assert.doesNotMatch(source, /err\?\.code !== "EBUSY"/u);
+  const { retryTransient, TRANSIENT_CODES } = await import(new URL("../plan-dispatch/scripts/team_file.mjs", import.meta.url).href);
+  assert.deepEqual([...TRANSIENT_CODES].sort(), ["EACCES", "EBUSY", "EPERM"]);
+  for (const code of TRANSIENT_CODES) {
+    let n = 0;
+    const r = retryTransient(() => {
+      n += 1;
+      if (n < 3) throw Object.assign(new Error(code), { code });
+      return "renamed";
+    }, { waitMs: 1 });
+    assert.equal(r, "renamed", code);
+    assert.equal(n, 3, code);
+  }
+});

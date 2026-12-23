@@ -7,7 +7,7 @@
 //
 // - 読み込み：readTeam、readTodo、tasksOf、workersOf、asksOf、summaryLines、readTaskFile、listReports
 // - タスクのファイルのパスの読み取り：toRelative、bulletsOf、pathsOfBullet、readPaths、editablePaths、changedPaths、covers、overlaps
-// - 書き込み：withLock、writeJsonAtomic（読むだけのスクリプトは、この2つを読み込まない）
+// - 書き込み：withLock、writeJsonAtomic（読むだけのスクリプトは、この2つを読み込まない）。Windows の一時的なエラーの取り直し：retryTransient
 // - 判定：isActiveTask、activeTasksOf、isOpenAsk
 // - 書き方：workerLabel、taskRef、copilotLegend（報告の書き方の決まり。mod の register.tsx にも同じ書き方がある）
 //
@@ -69,11 +69,32 @@ export const len = (s) => [...(s ?? "")].length;
 
 // ---- 読み込み ----
 
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// Windows で、ほかのプロセスが開いているか、削除やリネームの途中のファイルを扱うと出る、一時的なエラーの種類。
+// 削除の途中のファイルを開くと EPERM、共有の違反は EBUSY になる。EACCES も、同じ状況で出ることがあるので含める。
+export const TRANSIENT_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+export const RENAME_TRIES = 10;
+export const RENAME_WAIT_MS = 100;
+
+// fn を実行し、一時的なエラー（TRANSIENT_CODES）なら waitMs ごとに tries 回まで試す。ほかのエラーと、最後のエラーはそのまま投げる。
+export function retryTransient(fn, { tries = RENAME_TRIES, waitMs = RENAME_WAIT_MS } = {}) {
+  for (let i = 1; ; i++) {
+    try {
+      return fn();
+    } catch (err) {
+      if (!TRANSIENT_CODES.has(err?.code) || i >= tries) throw err;
+      sleep(waitMs);
+    }
+  }
+}
+
 // JSON のファイルを読む。読めないか、オブジェクトでなければ例外を投げる（メッセージにパスを含める）。
+// Windows で、ほかのプロセスがリネームで置き換えている途中のファイルを開くと、一時的に EPERM などになるので、取り直す。
 function readJsonObject(path) {
   let data;
   try {
-    data = JSON.parse(readFileSync(path, "utf8"));
+    data = JSON.parse(retryTransient(() => readFileSync(path, "utf8")));
   } catch (err) {
     throw new Error(`${path} を読めない（${err?.message ?? err}）`);
   }
@@ -307,7 +328,6 @@ export function copilotLegend(team) {
 
 // ---- 書き込み ----
 
-const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 export const LOCK_WAIT_MS = 5000;
 export const LOCK_POLL_MS = 50;
@@ -315,20 +335,23 @@ export const LOCK_STALE_MS = 30000;
 
 // <path>.lock を排他の作成（wx）で取り、fn を実行してから外す。fn の戻り値を返す。
 // 取れなければ LOCK_POLL_MS ごとに LOCK_WAIT_MS まで待ち、待っても取れなければ例外を投げる。
+// ロックが既にある（EEXIST）ときのほか、一時的なエラー（TRANSIENT_CODES）のときも待つ。Windows では、ほかのプロセスが
+// 外している途中のロックを開くと EPERM になるため。権限が本当に無いときは、期限で終わり、最後のエラーを例外のメッセージに含める。
 // LOCK_STALE_MS より古いロックは、止まったプロセスのものとみなして消す。
-export function withLock(path, fn, { waitMs = LOCK_WAIT_MS, staleMs = LOCK_STALE_MS } = {}) {
+// openLock と removeLock は、テストで一時的なエラーを起こすためのもの。
+export function withLock(path, fn, { waitMs = LOCK_WAIT_MS, staleMs = LOCK_STALE_MS, openLock = (p) => openSync(p, "wx"), removeLock = (p) => rmSync(p, { force: true }) } = {}) {
   const lock = `${path}.lock`;
   const deadline = Date.now() + waitMs;
   for (;;) {
+    let fd;
     try {
-      const fd = openSync(lock, "wx");
-      try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, at: isoNow() }));
-      } finally {
-        closeSync(fd);
-      }
-      break;
+      fd = openLock(lock);
     } catch (err) {
+      if (TRANSIENT_CODES.has(err?.code)) {
+        if (Date.now() >= deadline) throw new Error(`${lock} を取れない（${waitMs}ミリ秒待った。最後のエラー: ${err.code}: ${err.message}）`);
+        sleep(LOCK_POLL_MS);
+        continue;
+      }
       if (err?.code !== "EEXIST") throw err;
       try {
         if (Date.now() - statSync(lock).mtimeMs > staleMs) {
@@ -341,20 +364,33 @@ export function withLock(path, fn, { waitMs = LOCK_WAIT_MS, staleMs = LOCK_STALE
       }
       if (Date.now() >= deadline) throw new Error(`${lock} を取れない（${waitMs}ミリ秒待った。ほかの書き込みが終わらないか、ロックが残っている）`);
       sleep(LOCK_POLL_MS);
+      continue;
     }
+    try {
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, at: isoNow() }));
+    } catch (err) {
+      // ロックの中身を書けなかった。取ったロックを残さない。
+      closeSync(fd);
+      removeLock(lock);
+      throw err;
+    }
+    closeSync(fd);
+    break;
   }
   try {
     return fn();
   } finally {
-    rmSync(lock, { force: true });
+    // 外すのも、一時的なエラーなら取り直す。外せなくても、fn の結果は変えない。残ったロックは LOCK_STALE_MS で古いものとして消される。
+    try {
+      retryTransient(() => removeLock(lock));
+    } catch (err) {
+      process.stderr.write(`${lock} を外せなかった（${err?.code ?? ""} ${err?.message ?? err}）。${LOCK_STALE_MS / 1000}秒たつと、古いロックとして消される\n`);
+    }
   }
 }
 
-export const RENAME_TRIES = 10;
-export const RENAME_WAIT_MS = 100;
-
 // data を JSON にして、一時ファイルに書いてから path にリネームする。読む側が書きかけのファイルを読まないため。
-// リネームが EBUSY か EPERM で失敗したら（Windows で、ほかのプロセスが開いているとき）、RENAME_WAIT_MS ごとに RENAME_TRIES 回まで試す。
+// リネームが一時的なエラー（TRANSIENT_CODES）で失敗したら（Windows で、ほかのプロセスが開いているとき）、RENAME_WAIT_MS ごとに RENAME_TRIES 回まで試す。
 // 失敗し続けたら一時ファイルを消して例外を投げる。path は前の内容のまま残る。
 export function writeJsonAtomic(path, data) {
   const tmp = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
@@ -364,7 +400,7 @@ export function writeJsonAtomic(path, data) {
       renameSync(tmp, path);
       return;
     } catch (err) {
-      if ((err?.code === "EBUSY" || err?.code === "EPERM") && i < RENAME_TRIES) {
+      if (TRANSIENT_CODES.has(err?.code) && i < RENAME_TRIES) {
         sleep(RENAME_WAIT_MS);
         continue;
       }
