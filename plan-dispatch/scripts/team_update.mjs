@@ -73,6 +73,7 @@ import {
   dispatchDir,
   editablePaths,
   formatId,
+  formatWorkerId,
   freeWorkerIds,
   isActiveTask,
   isDispatchPath,
@@ -83,6 +84,7 @@ import {
   covers,
   nextNumber,
   overlaps,
+  prCommits,
   prFiles,
   prState,
   readPaths,
@@ -718,7 +720,7 @@ ops.sync = ({ root, teamId, pos, opts }) => {
       out.candidates = free.map((r) => {
         let worker = r.session;
         if (!named(r)) {
-          worker = formatId(prefix, nextNumber(ids, prefix), ids);
+          worker = formatWorkerId(team, prefix, nextNumber(ids, prefix), ids);
           ids.push(worker);
         }
         const cwd = recordOf(r)?.cwd;
@@ -732,7 +734,7 @@ ops.sync = ({ root, teamId, pos, opts }) => {
         .map((r) => ({ r, of: teamsOf(r) }))
         .filter(({ of }) => of.length > 0 && of.every((t) => t.status === "done" || t.status === "stopped"))
         .map(({ r, of }) => {
-          const worker = formatId(prefix, nextNumber(ids, prefix), ids);
+          const worker = formatWorkerId(team, prefix, nextNumber(ids, prefix), ids);
           ids.push(worker);
           return { worker, session: r.session, ref: r.ref, team: of[of.length - 1].teamId };
         });
@@ -1092,22 +1094,41 @@ function git(root, args) {
 }
 
 // コミットか範囲（<前>..<後>）が変えたファイル。名前を変えたファイルは、前と後の両方の名前を入れ、renamed に前と後の組を入れる。
+// commits には、コミットごとの sha、件名（subject）、変えたファイルを入れる。
 function commitFiles(root, spec) {
   need(!spec.startsWith("-"), `コミットか範囲（${spec}）を - で始めない`);
   const range = spec.includes("..");
-  const tokens = git(root, ["log", "--name-status", "-M", "-z", "--format=", ...(range ? [] : ["-1"]), spec, "--"]).split("\0").filter((x) => x !== "");
+  const tokens = git(root, ["log", "--name-status", "-M", "-z", "--format=%x01%H%x09%s", ...(range ? [] : ["-1"]), spec, "--"]).split("\0").filter((x) => x !== "");
   const files = [];
   const renamed = [];
+  const commits = [];
   for (let i = 0; i < tokens.length; i++) {
-    const status = tokens[i].replace(/^\n+/u, "");
-    if (!/^[ACDMRTUXB]\d*$/u.test(status)) continue;
-    const n = /^[RC]/u.test(status) ? 2 : 1;
+    const token = tokens[i].replace(/^\n+/u, "");
+    if (token.startsWith("\x01")) {
+      const [sha, ...subject] = token.slice(1).split("\t");
+      commits.push({ sha, subject: subject.join("\t"), files: [] });
+      continue;
+    }
+    if (!/^[ACDMRTUXB]\d*$/u.test(token)) continue;
+    const n = /^[RC]/u.test(token) ? 2 : 1;
     const paths = tokens.slice(i + 1, i + 1 + n);
-    for (const p of paths) if (!files.includes(p)) files.push(p);
-    if (/^R/u.test(status) && paths.length === 2) renamed.push(paths);
+    for (const p of paths) {
+      if (!files.includes(p)) files.push(p);
+      commits.at(-1)?.files.push(p);
+    }
+    if (/^R/u.test(token) && paths.length === 2) renamed.push(paths);
     i += n;
   }
-  return { files, renamed };
+  return { files, renamed, commits };
+}
+
+// git の参照（ブランチ、リモートのブランチ、タグ）のうち、sha のコミットを含むものの数。sha が無いか、読めなければ null。
+function refsContaining(root, sha) {
+  try {
+    return git(root, ["for-each-ref", "--contains", sha, "--format=%(refname)"]).split("\n").filter((x) => x !== "").length;
+  } catch {
+    return null;
+  }
 }
 
 // git status で、変更が残っているファイル（未追跡を含む。管理外は含まない）。
@@ -1179,31 +1200,70 @@ function selectTasks(root, teamId, candidates, files, { whole, dirty = [], renam
 
 const isOpenTask = (t) => t.closed !== true && (t.goal ?? "merged") === "merged";
 
-// commit --from-git [<コミットか範囲>]：コミットに入った、作業を終えた実装済みのタスクを committed にする。
+// commit --from-git [<コミットか範囲>]：コミットに入った、作業を終えた実装済みのタスクを committed にし、タスクのファイルを変えたコミットを commits に足す。
 function commitFromGit({ root, teamId, pos }) {
   need(pos.length <= 1 && !pos.some((p) => TASK_ID.test(p)), "commit --from-git [<コミットか範囲>]（タスクIDと一緒には受け付けない）");
   const spec = pos[0] ?? "HEAD";
-  const { files, renamed } = commitFiles(root, spec);
+  const { files, renamed, commits } = commitFiles(root, spec);
   const dirty = dirtyFiles(root);
   return updateTeam(root, teamId, (team) => {
     const candidates = tasksOf(team).filter((t) => t.status === "done" && t.delivery === "implemented" && isOpenTask(t));
     const out = selectTasks(root, teamId, candidates, files, { whole: false, dirty, renamed });
     rule(out.tasks.length > 0, `${spec} に入ったタスクが無い。${JSON.stringify({ partial: out.partial, unparsed: out.unparsed, unmatched: out.unmatched })}`);
-    for (const id of out.tasks) findTask(team, id).delivery = "committed";
+    for (const id of out.tasks) {
+      const t = findTask(team, id);
+      t.delivery = "committed";
+      // タスクのファイルを変えたコミットを記録する（pr --gh が、PRのコミットと比べる）。名前の変更は、前か後の名前で当てはめる。
+      const { paths } = comparablePaths(root, teamId, t);
+      const touches = (c) => c.files.some((f) => paths.some((p) => covers(p, f)) || renamed.some((pair) => pair.includes(f) && pair.some((x) => paths.some((p) => covers(p, x)))));
+      const known = recordedCommits(t);
+      const added = commits.filter(touches).filter((c) => !known.some((k) => k.sha === c.sha));
+      if (known.length + added.length > 0) t.commits = [...known, ...added.map(({ sha, subject }) => ({ sha, subject }))];
+    }
     return { op: "commit", from: spec, ...out };
   });
 }
 
-// pr <PRの番号> --gh：PRのファイルに、変えたファイルがすべて入る、コミット済みでPRの無いタスクに、PRの番号を足す。
+const recordedCommits = (t) => (Array.isArray(t.commits) ? t.commits.filter((c) => typeof c?.sha === "string" && c.sha !== "") : []);
+
+// pr --gh で、変えたファイルがすべてPRに入るタスク（ids）を、PRのコミットと比べて分ける。
+// - コミットの記録があるタスク：sha か件名がPRのコミットにあれば選ぶ（件名は、PRの前の amend と rebase で sha が変わったとき）。
+//   どちらも無く、記録したコミットをほかの参照（ブランチなど）が含めば excluded（ほかのブランチのタスク）、どの参照にも無ければ undecided（amend か rebase のおそれ）
+// - コミットの記録が無いタスク：同じファイルを変えたほかの候補が無ければ選び、あれば undecided
+function splitByCommits(root, teamId, team, ids, candidates, commits) {
+  const out = { tasks: [], undecided: [], excluded: [] };
+  const pathsOf = new Map(candidates.map((t) => [t.id, comparablePaths(root, teamId, t).paths]));
+  for (const id of ids) {
+    const t = findTask(team, id);
+    const known = recordedCommits(t);
+    if (known.length > 0) {
+      if (known.some((k) => commits.some((c) => c.sha === k.sha))) out.tasks.push(id);
+      else if (known.some((k) => k.subject !== "" && commits.some((c) => c.subject === k.subject))) out.tasks.push(id);
+      else if (known.every((k) => (refsContaining(root, k.sha) ?? 0) > 0)) out.excluded.push({ task: id, reason: `記録したコミット（${known[0].sha.slice(0, 7)}）が、PRに無く、ほかのブランチにある` });
+      else out.undecided.push({ task: id, reason: `記録したコミット（${known[0].sha.slice(0, 7)}）が、PRに無く、どのブランチにも無い（amend か rebase のおそれ）` });
+      continue;
+    }
+    const mine = pathsOf.get(id) ?? [];
+    const others = candidates.filter((o) => o.id !== id && (pathsOf.get(o.id) ?? []).some((p) => mine.some((m) => overlaps(m, p)))).map((o) => o.id);
+    if (others.length === 0) out.tasks.push(id);
+    else out.undecided.push({ task: id, reason: `コミットの記録が無く、同じファイルを変えたタスク（${others.join("、")}）と見分けられない` });
+  }
+  return out;
+}
+
+// pr <PRの番号> --gh：PRのファイルに、変えたファイルがすべて入る、コミット済みでPRの無いタスクのうち、PRに入ったと決められるタスクに、PRの番号を足す。
 function prFromGh({ root, teamId, pos }) {
   need(pos.length === 1 && /^\d+$/u.test(pos[0]) && Number(pos[0]) > 0, "pr <PRの番号> --gh（タスクIDと一緒には受け付けない）");
   const n = Number(pos[0]);
   const files = prFiles(n, root);
-  if (files === null) throw new Error(`PR #${n} のファイルを gh で読めない（gh が無い、ログインしていない、ネットワークにつながらない、PRが無いなど）。何も書いていない`);
+  const commits = files === null ? null : prCommits(n, root);
+  if (files === null || commits === null) throw new Error(`PR #${n} のファイルかコミットを gh で読めない（gh が無い、ログインしていない、ネットワークにつながらない、PRが無いなど）。何も書いていない`);
   return updateTeam(root, teamId, (team) => {
     const candidates = tasksOf(team).filter((t) => t.delivery === "committed" && validPrs(t).length === 0 && isOpenTask(t));
-    const out = selectTasks(root, teamId, candidates, files, { whole: true });
-    rule(out.tasks.length > 0, `PR #${n} に入ったタスクが無い。${JSON.stringify({ partial: out.partial, unparsed: out.unparsed, unmatched: out.unmatched })}`);
+    const { tasks: whole, ...rest } = selectTasks(root, teamId, candidates, files, { whole: true });
+    const split = splitByCommits(root, teamId, team, whole, candidates, commits);
+    const out = { ...split, ...rest };
+    rule(out.tasks.length > 0, `PR #${n} に入ったと決められるタスクが無い。${JSON.stringify({ undecided: out.undecided, excluded: out.excluded, partial: out.partial, unparsed: out.unparsed, unmatched: out.unmatched })}`);
     for (const id of out.tasks) {
       const t = findTask(team, id);
       t.prs = [...validPrs(t), n];

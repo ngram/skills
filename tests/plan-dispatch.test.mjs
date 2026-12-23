@@ -266,7 +266,7 @@ test("todo の引数でToDoを足し、タスクにしない作業と残った�
 
 test("タスクの問題、対応方針、実装状況、最後の段階、PR、Doneの印を SKILL.md が説明し、値を限る", () => {
   const files = section(skill, "チームのファイル");
-  for (const key of ["problem", "approach", "delivery", "goal", "prs", "closed", "doneAt"]) {
+  for (const key of ["problem", "approach", "delivery", "goal", "prs", "commits", "closed", "doneAt"]) {
     assert.match(files, new RegExp(`^  - (?:\`\\w+\`、)*\`${key}\`(?:、\`\\w+\`)*：`, "mu"), `SKILL.md に tasks[].${key} の説明が無い`);
   }
   assert.match(files, /`problem`：.*38文字以内/u);
@@ -299,6 +299,8 @@ test("リーダーが実装状況を書く時点と判断を「実装状況の�
   // コミット、PR、マージの記録は、スクリプトが git と gh を読んで対象のタスクを選ぶ。
   assert.match(record, /`commit --from-git`/u);
   assert.match(record, /`pr <PRの番号> --gh`/u);
+  // PRに入ったかを決められないタスクは、出力の undecided に出て、リーダーが読んで記録する。
+  assert.match(record.split("\n").find((l) => l.startsWith("4. ")), /`undecided`.*`pr <PRの番号> <タスクID>\.\.\.`で記録する/u);
   assert.match(record, /`merged --gh`/u);
   assert.match(record, /`delivery`は`planned`/u);
   // Doneに移す条件と、closed を書く2つの時点（作業の結果の引き継ぎと、利用者の完了か保留の指示）。
