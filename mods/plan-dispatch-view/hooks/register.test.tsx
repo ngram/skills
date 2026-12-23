@@ -369,18 +369,24 @@ test('チームの状態の語に色を付け、ワーカーとタスクの状�
   await ui.unmount()
 })
 
-test('3つの呼び出し名のどれでもペインを開き、ほかのプロンプトでは開かない', async ($, on) => {
+// Skill の呼び出し名。入れ方（そのまま、plan-dispatch か ngram のプラグイン、claude.aiからの同期）で、コロンの前が変わる。
+const SKILL_CALLS = ['plan-dispatch', 'plan-dispatch:plan-dispatch', 'ngram:plan-dispatch', 'anthropic-skills:plan-dispatch']
+
+test('どの入れ方の呼び出し名でもペインを開き、ほかのプロンプトでは開かない', async ($, on) => {
   const { opened } = engine(on, one(JSON.stringify(TEAM)))
   await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
 
   await $.prompt.submit({ ...TYPED, text: 'ふつうのプロンプト' })
-  await submit($, 'plan-dispatch-view-other', 'x')
+  // コロンの後ろが plan-dispatch でない名前では開かない。
+  for (const name of ['plan-dispatch-view-other', 'plan-dispatch-view', 'ngram:plan-dispatch-x', 'plan-dispatch:plan-review', 'ngram:', 'plan-dispatch:']) {
+    await submit($, name, 'x')
+  }
   expect(opened.length).toBe(0)
 
-  for (const name of ['plan-dispatch', 'plan-dispatch:plan-dispatch', 'anthropic-skills:plan-dispatch']) {
+  for (const name of SKILL_CALLS) {
     await submit($, name, 'plan/20261115_sample.md')
   }
-  expect(opened).toEqual(['plan-dispatch-view', 'plan-dispatch-view', 'plan-dispatch-view'])
+  expect(opened).toEqual(SKILL_CALLS.map(() => 'plan-dispatch-view'))
 })
 
 test('autoOpen が無効なら、Skill を呼んでも開かない', { options: { autoOpen: false } }, async ($, on) => {
@@ -543,20 +549,23 @@ for (const autoOpen of [true, false]) {
   })
 }
 
-test('join で参加したタブは、そのチームを表示する', async ($, on) => {
-  const target = { ...TEAM, teamId: '202611181000', leaderSessionId: 'other' }
-  const newer = { ...TEAM, teamId: '202611181100', leaderSessionId: 'other' }
-  engine(on, { '202611181000': [JSON.stringify(target)], '202611181100': [JSON.stringify(newer)] }, {
-    mtimes: { '202611181000': 1, '202611181100': 2 },
+for (const name of SKILL_CALLS) {
+  test(`join で参加したタブは、そのチームを表示する（${name}）`, async ($, on) => {
+    const target = { ...TEAM, teamId: '202611181000', leaderSessionId: 'other' }
+    const newer = { ...TEAM, teamId: '202611181100', leaderSessionId: 'other' }
+    const { opened } = engine(on, { '202611181000': [JSON.stringify(target)], '202611181100': [JSON.stringify(newer)] }, {
+      mtimes: { '202611181000': 1, '202611181100': 2 },
+    })
+    await $.session.start({ cwd: REPO, surface: 'vscode', isInteractive: true })
+    await submit($, name, 'join 202611181000 WA03 skills-e1')
+    expect(opened, 'join でペインを開いている').toEqual([])
+    // join ではペインを自動で開かないので、利用者が /plan-dispatch-view で開く。
+    await $.command.run(VIEW_COMMAND)
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    expect(await ui.find({ type: 'Text', text: /^202611181000$/ }), '参加したチームを表示していない').toBeTruthy()
+    await ui.unmount()
   })
-  await $.session.start({ cwd: REPO, surface: 'vscode', isInteractive: true })
-  await submit($, 'plan-dispatch', 'join 202611181000 WA03 skills-e1')
-  // join ではペインを自動で開かないので、利用者が /plan-dispatch-view で開く。
-  await $.command.run(VIEW_COMMAND)
-  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
-  expect(await ui.find({ type: 'Text', text: /^202611181000$/ })).toBeTruthy()
-  await ui.unmount()
-})
+}
 
 // 結果の表示とタブへのジャンプ。リーダーとWA01はセッションのIDを持ち、WA02は持たない（参加を受け付ける前）。
 const LEADER_ID = '11111111-1111-4111-8111-111111111111'
