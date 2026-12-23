@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -24,6 +24,7 @@ import {
   readPaths,
   readTeam,
   readTodo,
+  retryTransient,
   todoPath,
   summaryLines,
   taskRef,
@@ -165,6 +166,69 @@ test("ロックは使い終えたら外し、例外でも外す。新しいロ�
   assert.equal(withLock(path, () => "取れた"), "取れた");
   assert.equal(existsSync(`${path}.lock`), false);
   rmSync(root, { recursive: true, force: true });
+});
+
+// Windows で、外している途中のロックを開いたときの EPERM を、偶然の競合に頼らずに起こす。
+const transient = (code) => Object.assign(new Error(`${code}: operation not permitted`), { code });
+
+test("ロックの取得が一時的な EPERM、EBUSY、EACCES で失敗しても、待って取り直す。続けば期限で終わり、元のエラーを示す", () => {
+  const root = temp();
+  const path = join(root, "team.json");
+  for (const code of ["EPERM", "EBUSY", "EACCES"]) {
+    let calls = 0;
+    const openLock = (p) => {
+      calls += 1;
+      if (calls <= 2) throw transient(code);
+      return openSync(p, "wx");
+    };
+    assert.equal(withLock(path, () => "取れた", { openLock }), "取れた", code);
+    assert.equal(calls, 3, code);
+    assert.equal(existsSync(`${path}.lock`), false, code);
+  }
+  const started = Date.now();
+  assert.throws(() => withLock(path, () => 1, { waitMs: 200, openLock: () => { throw transient("EPERM"); } }), /team\.json\.lock を取れない（200ミリ秒待った。最後のエラー: EPERM: EPERM: operation not permitted）/u);
+  assert.ok(Date.now() - started >= 200, "待たずに諦めた");
+  // 一時的でないエラーは、待たずに投げる。
+  assert.throws(() => withLock(path, () => 1, { openLock: () => { throw transient("ENOENT"); } }), /ENOENT/u);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("ロックを外すのが一時的なエラーで失敗しても取り直し、外せなくても fn の結果を返す", () => {
+  const root = temp();
+  const path = join(root, "team.json");
+  let calls = 0;
+  const removeLock = (p) => {
+    calls += 1;
+    if (calls === 1) throw transient("EBUSY");
+    rmSync(p, { force: true });
+  };
+  assert.equal(withLock(path, () => 7, { removeLock }), 7);
+  assert.equal(calls, 2);
+  assert.equal(existsSync(`${path}.lock`), false);
+  // 外せないまま。ロックは残り、古くなれば次の取得で消される。
+  const write = process.stderr.write;
+  let warned = "";
+  process.stderr.write = (s) => ((warned += s), true);
+  try {
+    assert.equal(withLock(path, () => 8, { removeLock: () => { throw transient("EPERM"); } }), 8);
+  } finally {
+    process.stderr.write = write;
+  }
+  assert.match(warned, /team\.json\.lock を外せなかった（EPERM/u);
+  assert.equal(existsSync(`${path}.lock`), true);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("retryTransient：一時的なエラーは回数まで試し、ほかのエラーはすぐに投げる", () => {
+  let n = 0;
+  assert.equal(retryTransient(() => { if (++n < 3) throw transient("EPERM"); return "ok"; }, { waitMs: 1 }), "ok");
+  assert.equal(n, 3);
+  n = 0;
+  assert.throws(() => retryTransient(() => { n += 1; throw transient("EBUSY"); }, { tries: 4, waitMs: 1 }), /EBUSY/u);
+  assert.equal(n, 4);
+  n = 0;
+  assert.throws(() => retryTransient(() => { n += 1; throw transient("ENOENT"); }, { waitMs: 1 }), /ENOENT/u);
+  assert.equal(n, 1);
 });
 
 test("2つのプロセスが同時にロックを取って書いても、両方の変更が残る", async () => {

@@ -35,7 +35,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inflateRawSync } from "node:zlib";
-import { asksOf, dispatchDir, isoNow, readTeam, RENAME_TRIES, RENAME_WAIT_MS, withLock, writeJsonAtomic } from "./team_file.mjs";
+import { asksOf, dispatchDir, isoNow, readTeam, retryTransient, withLock, writeJsonAtomic } from "./team_file.mjs";
 
 const USAGE =
   "使い方: node copilot_setup.mjs <ルート> <チームID> [--items copies|all] [--prepare] [--fix] [--force <項目,...>] [--remote]";
@@ -59,10 +59,10 @@ const COMPARE_MAX_FILES = 300;
 const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
 const slash = (p) => p.replace(/\\/gu, "/");
 
-// 読めなければ null。
+// 読めなければ null。Windows で、ほかのプロセスが置き換えている途中に出る一時的なエラー（team_file.mjs の TRANSIENT_CODES）は、取り直す。
 const readOrNull = (path) => {
   try {
-    return readFileSync(path);
+    return retryTransient(() => readFileSync(path));
   } catch {
     return null;
   }
@@ -91,22 +91,13 @@ const updateSteps = (install) => {
 
 // ---- コピー ----
 
-const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-
 // 一時ファイルに書いてから名前を変える（Copilot が書きかけのファイルを読まないため）。失敗したら、元のファイルを残して例外を投げる。
+// 名前を変えるのが一時的なエラー（team_file.mjs の TRANSIENT_CODES）で失敗したら、retryTransient 関数で取り直す。
 function replaceFile(path, buf) {
   const tmp = `${path}.${process.pid}.tmp`;
   try {
     writeFileSync(tmp, buf);
-    for (let i = 1; ; i++) {
-      try {
-        renameSync(tmp, path);
-        return;
-      } catch (err) {
-        if ((err?.code !== "EBUSY" && err?.code !== "EPERM") || i >= RENAME_TRIES) throw err;
-        sleep(RENAME_WAIT_MS);
-      }
-    }
+    retryTransient(() => renameSync(tmp, path));
   } catch (err) {
     rmSync(tmp, { force: true });
     throw err;
@@ -488,9 +479,10 @@ function parseArgs(argv) {
   return { root: pos[0], teamId: pos[1], ...opts };
 }
 
+// 一時的なエラーは取り直す。ロックの中で読み違えて {} にすると、書き戻すときにほかの記録を消すため。
 function readSetup(path) {
   try {
-    const data = JSON.parse(readFileSync(path, "utf8"));
+    const data = JSON.parse(retryTransient(() => readFileSync(path, "utf8")));
     if (typeof data === "object" && data !== null && !Array.isArray(data)) return data;
   } catch {
     // 無いか壊れていれば、記録が無いものとして扱う。
