@@ -512,6 +512,7 @@ node <このSkillのディレクトリ>/scripts/team_report.mjs <ルート> <チ
 | `review` | 担当中のタスクの結果の節を、報告として処理（リーダーの手順の11か12） |
 | `resend` | `resend <ワーカーID>`での依頼の送り直し。`next.kind`が空なら`--kind`を付け、`answer`なら答えを引数に付ける。Copilotのワーカーは「Copilotのセッションが切れたとき」の招待し直しの5のとおり |
 | `assign` | 待っているタスクの割り当て |
+
 - `decline`を受けたら、`decline <ワーカーID>`でそのワーカーを`team.json`から外し、理由を利用者に示す。報告のファイルは、スクリプトが`reports/done/`に移す
 
 ## 通知の見分け方
