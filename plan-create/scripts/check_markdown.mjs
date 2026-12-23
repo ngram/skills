@@ -447,9 +447,16 @@ function checkBundled(text, fix) {
 
 // ---- リポジトリの markdownlint-cli2 ----
 
+// リポジトリの直下。ファイルのパスと比べるので、実際のパスにそろえる（Windows の8.3形式の短い名前と、シンボリックリンクを解く）。
 function repoRoot(dir) {
   const r = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8" });
-  return r.status === 0 ? r.stdout.replace(/\r?\n$/u, "") : null;
+  if (r.status !== 0) return null;
+  const root = r.stdout.replace(/\r?\n$/u, "");
+  try {
+    return realpathSync.native(root);
+  } catch {
+    return root;
+  }
 }
 
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/u, ""));
@@ -567,7 +574,8 @@ function main(argv) {
   for (const name of opts.files) {
     let file;
     try {
-      file = realpathSync(resolve(name));
+      // リポジトリの直下と比べるので、実際のパスにそろえる。利用者に示す名前は、渡されたままにする。
+      file = realpathSync.native(resolve(name));
       if (!statSync(file).isFile()) throw new Error("ファイルではない");
     } catch (e) {
       console.log(`== ${name}\nファイルを読めない：${e.code ?? e.message}\n`);

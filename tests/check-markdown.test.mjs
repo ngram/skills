@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -187,6 +187,35 @@ test("直下に設定と markdownlint-cli2 があれば、それを起動し、-
   assert.match(r.stdout, /\+ 3: 直した/u);
   const { args } = JSON.parse(readFileSync(repo.log, "utf8"));
   assert.deepEqual(args, ["--no-globs", "--fix", ":plan/doc.md"]);
+});
+
+// Windows の8.3形式の短い名前。作られない環境（ボリュームで無効にしているなど）では null。
+function shortPath(path) {
+  if (process.platform !== "win32") return null;
+  const r = spawnSync("cmd.exe", ["/d", "/c", `for %I in ("${path}") do @echo %~sI`], { encoding: "utf8", windowsVerbatimArguments: true });
+  const short = r.status === 0 ? r.stdout.trim() : "";
+  return short && short.toLowerCase() !== path.toLowerCase() ? short : null;
+}
+
+test("シンボリックリンク（Windows ではジャンクション）を経由したパスでも、リポジトリの直下からの相対パスを渡す", () => {
+  const repo = gitRepo({ config: [".markdownlint.json", "{}"], cli: true });
+  const link = join(tempDir(), "link");
+  symlinkSync(repo.dir, link, process.platform === "win32" ? "junction" : "dir");
+  const r = runIn(repo, [join(link, "plan", "doc.md")]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(r.stdout.includes(`== ${join(link, "plan", "doc.md")}（`), "示す名前は渡されたまま");
+  assert.deepEqual(JSON.parse(readFileSync(repo.log, "utf8")).args, ["--no-globs", ":plan/doc.md"]);
+});
+
+test("Windows の短い名前のパスでも、リポジトリの直下からの相対パスを渡す", (t) => {
+  const repo = gitRepo({ config: [".markdownlint.json", "{}"], cli: true });
+  // 一時ディレクトリの名前（check-markdown-…）は8文字より長いので、短い名前が作られる環境では、短い名前のパスになる。
+  const short = shortPath(repo.file);
+  if (!short) return t.skip("短い名前を作れない環境");
+  const r = runIn(repo, [short]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(r.stdout.includes(`== ${short}（`), "示す名前は渡されたまま");
+  assert.deepEqual(JSON.parse(readFileSync(repo.log, "utf8")).args, ["--no-globs", ":plan/doc.md"]);
 });
 
 test("package.json の markdownlint-cli2 のキーは、--config と --configPointer で渡す", () => {
