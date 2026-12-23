@@ -1043,3 +1043,246 @@ test("new：作業を終えたPlanのタスクと同じPlanのファイルを編
   assert.equal(newTask(root).json.notice, undefined);
   clean(root);
 });
+
+// ---- commit --from-git、pr --gh、merged --gh ----
+
+const hasGit = spawnSync("git", ["--version"]).status === 0;
+const git = (root, ...args) => {
+  const r = spawnSync("git", args, { cwd: root, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+};
+const writeAt = (root, path, text = "x\n") => {
+  mkdirSync(dirname(join(root, path)), { recursive: true });
+  writeFileSync(join(root, path), text);
+};
+// 偽の gh。prs は PR の番号から { state, files } への対応。無い番号は、読めない（終了コード1）。
+function fakeGh(root, prs) {
+  const path = join(root, "gh.mjs");
+  writeFileSync(path, `const prs = ${JSON.stringify(prs)};\nconst [, , , , n, , field] = process.argv;\nconst pr = prs[n];\nif (pr === undefined) process.exit(1);\nconsole.log(JSON.stringify(field === "state" ? { state: pr.state } : { files: (pr.files ?? []).map((path) => ({ path })) }));\n`);
+  return path;
+}
+const upGh = (root, gh, ...args) => {
+  const r = spawnSync(process.execPath, [SCRIPT, root, TEAM_ID, ...args], { encoding: "utf8", env: { ...process.env, PLAN_DISPATCH_GH: gh } });
+  return { ...r, json: r.status === 0 ? JSON.parse(r.stdout.split("\n")[0]) : null };
+};
+const teamText = (root) => readFileSync(join(root, "plan", ".dispatch", TEAM_ID, "team.json"), "utf8");
+
+test("commit --from-git：同じファイルを変えたタスクをまとめて選び、残りのあるタスク、戻したタスク、読めないタスク、どのタスクにも無いファイルを分ける", (t) => {
+  if (!hasGit) return t.skip("git が無い");
+  const implemented = (id, extra = {}) => task(id, { status: "done", delivery: "implemented", ...extra });
+  const root = setup(
+    { tasks: [implemented("T01"), implemented("T02"), implemented("T03"), implemented("T04"), implemented("T05"), implemented("T06"), implemented("T07", { goal: "implemented" }), implemented("T08"), task("T09", { status: "done", delivery: "committed" })] },
+    {
+      T01: taskMd("T01", { changed: ["`src/a.mjs`"] }),
+      T02: taskMd("T02", { changed: ["`src/a.mjs`", "`src/new.mjs`"] }),
+      T03: taskMd("T03", { changed: ["`src/b.mjs`", "`src/c.mjs`"] }),
+      T04: taskMd("T04", { changed: ["`src/d.mjs`"] }),
+      T05: taskMd("T05", { changed: ["`plan/20261223_x.md`"] }),
+      T06: taskMd("T06", { changed: ["なし"] }),
+      T07: taskMd("T07", { changed: ["`src/a.mjs`"] }),
+      T08: taskMd("T08", { changed: ["`C:/elsewhere/worktree/src/a.mjs`"] }),
+      T09: taskMd("T09", { changed: ["`src/a.mjs`"] }),
+    },
+  );
+  git(root, "init", "-q");
+  git(root, "config", "user.email", "a@example.com");
+  git(root, "config", "user.name", "a");
+  writeFileSync(join(root, ".gitignore"), "plan/\n");
+  // 名前の変更を、同じ内容の別のファイルと取り違えて検出させないように、ファイルごとに内容を変える。
+  for (const p of ["src/a.mjs", "src/b.mjs", "src/c.mjs", "src/d.mjs", "src/old.mjs"]) writeAt(root, p, `${p}\n`);
+  git(root, "add", ".");
+  git(root, "commit", "-qm", "最初");
+  // T04 の変更は戻したので、コミットにも git status にも出ない。T03 の src/c.mjs は、コミットせずに残っている。
+  writeAt(root, "src/a.mjs", "a2\n");
+  writeAt(root, "src/b.mjs", "b2\n");
+  writeAt(root, "src/e.mjs", "e\n");
+  git(root, "mv", "src/old.mjs", "src/new.mjs");
+  git(root, "add", "src/a.mjs", "src/b.mjs", "src/e.mjs");
+  git(root, "commit", "-qm", "変更");
+  writeAt(root, "src/c.mjs", "c2\n");
+  const r = up(root, "commit", "--from-git");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.json.tasks, ["T01", "T02"]);
+  assert.deepEqual(r.json.partial, [{ task: "T03", remaining: ["src/c.mjs"] }]);
+  assert.deepEqual(r.json.unparsed.map((u) => u.task), ["T05", "T06", "T08"]);
+  assert.match(r.json.unparsed[2].reason, /ルートの外/u);
+  assert.deepEqual(r.json.unmatched, ["src/e.mjs"]);
+  assert.deepEqual(team(root).tasks.map((x) => x.delivery), ["committed", "committed", "implemented", "implemented", "implemented", "implemented", "implemented", "implemented", "committed"]);
+  // タスクのファイルの無いコミットでは、選ばれるタスクが無いので終了コード2で、何も書かない。
+  writeAt(root, "docs/z.md");
+  git(root, "add", "docs/z.md");
+  git(root, "commit", "-qm", "文書");
+  const before = teamText(root);
+  const none = up(root, "commit", "--from-git");
+  assert.equal(none.status, 2);
+  assert.match(none.stderr, /入ったタスクが無い/u);
+  assert.equal(teamText(root), before);
+  // 範囲の指定。残っていた src/c.mjs をコミットしたあとの、2つのコミットの範囲。
+  git(root, "add", "src/c.mjs");
+  git(root, "commit", "-qm", "残り");
+  const range = up(root, "commit", "--from-git", "HEAD~2..HEAD");
+  assert.equal(range.status, 0, range.stderr);
+  assert.deepEqual(range.json.tasks, ["T03"], "残りが無くなれば選ぶ");
+  // タスクIDと一緒には受け付けない。範囲に無いコミットは終了コード1。
+  assert.equal(up(root, "commit", "--from-git", "T04").status, 1);
+  assert.equal(up(root, "commit", "--from-git", "no-such-commit").status, 1);
+  clean(root);
+});
+
+test("commit --from-git：gitのリポジトリでなければ終了コード1で、何も書かない", () => {
+  const root = setup({ tasks: [task("T01", { status: "done", delivery: "implemented" })] }, { T01: taskMd("T01", { changed: ["`src/a.mjs`"] }) });
+  const before = teamText(root);
+  assert.equal(up(root, "commit", "--from-git").status, 1);
+  assert.equal(teamText(root), before);
+  clean(root);
+});
+
+test("pr --gh：PRにすべて入るタスクに番号を足し、一部だけのタスク、PRのあるタスクを分ける。gh を読めなければ終了コード1", () => {
+  const committed = (id, extra = {}) => task(id, { status: "done", delivery: "committed", ...extra });
+  const root = setup(
+    { tasks: [committed("T01"), committed("T02"), committed("T03", { prs: [50] }), committed("T04"), task("T05", { status: "done", delivery: "implemented" })] },
+    {
+      T01: taskMd("T01", { changed: ["`src/a.mjs`", "`src/b.mjs`"] }),
+      T02: taskMd("T02", { changed: ["`src/a.mjs`", "`src/c.mjs`"] }),
+      T03: taskMd("T03", { changed: ["`src/a.mjs`"] }),
+      T04: taskMd("T04", { changed: ["`src/z.mjs`"] }),
+      T05: taskMd("T05", { changed: ["`src/a.mjs`"] }),
+    },
+  );
+  const gh = fakeGh(root, { 51: { files: ["src/a.mjs", "src/b.mjs", "docs/x.md"] }, 52: { files: ["docs/y.md"] } });
+  const r = upGh(root, gh, "pr", "51", "--gh");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual([r.json.pr, r.json.tasks, r.json.partial, r.json.unmatched], [51, ["T01"], [{ task: "T02", missing: ["src/c.mjs"] }], ["docs/x.md"]]);
+  assert.deepEqual(team(root).tasks.map((x) => x.prs), [[51], [], [50], [], []]);
+  const before = teamText(root);
+  assert.equal(upGh(root, gh, "pr", "52", "--gh").status, 2, "入ったタスクが無い");
+  assert.equal(upGh(root, gh, "pr", "53", "--gh").status, 1, "gh で読めない");
+  assert.equal(upGh(root, gh, "pr", "51", "T02", "--gh").status, 1, "タスクIDと一緒には受け付けない");
+  assert.equal(teamText(root), before);
+  clean(root);
+});
+
+test("merged --gh：PRがすべてマージされたタスクを記録し、閉じられたPRと開いているPRのタスクを分ける。一連のタスクを閉じる", () => {
+  const committed = (id, prs, extra = {}) => task(id, { status: "done", delivery: "committed", prs, ...extra });
+  const root = setup({
+    tasks: [
+      task("T01", { status: "done", delivery: "planned", goal: "planned", chain: "T01" }),
+      committed("T02", [51], { chain: "T01" }),
+      committed("T03", [51, 52]),
+      committed("T04", [53]),
+      task("T05", { status: "done", delivery: "implemented" }),
+    ],
+  });
+  const gh = fakeGh(root, { 51: { state: "MERGED" }, 52: { state: "OPEN" }, 53: { state: "CLOSED" } });
+  const r = upGh(root, gh, "merged", "--gh");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual([r.json.tasks, r.json.open, r.json.closed], [["T02"], [{ task: "T03", prs: [52] }], [{ task: "T04", prs: [53] }]]);
+  assert.deepEqual(r.json.chains, [{ chain: "T01", closed: ["T01"], waiting: [] }]);
+  assert.equal(T(root, "T02").delivery, "merged");
+  assert.equal(T(root, "T03").delivery, "committed");
+  assert.equal(T(root, "T01").closed, true);
+  // 記録するタスクが無くても、終了コード0。
+  const again = upGh(root, gh, "merged", "--gh");
+  assert.deepEqual([again.status, again.json.tasks], [0, []]);
+  // どれかのPRの状態を読めなければ、何も書かずに終了コード1。
+  const partial = fakeGh(root, { 52: { state: "MERGED" } });
+  const before = teamText(root);
+  assert.equal(upGh(root, partial, "merged", "--gh").status, 1);
+  assert.equal(teamText(root), before);
+  assert.equal(upGh(root, gh, "merged", "T03", "--gh").status, 1, "タスクIDと一緒には受け付けない");
+  clean(root);
+});
+
+// ---- join の判定と next ----
+
+// sync と同じく、セッションの記録を CLAUDE_CONFIG_DIR に置いて join を実行する。records が null なら記録を置かない。
+function join_(root, args, records) {
+  const config = join(root, "config");
+  rmSync(config, { recursive: true, force: true });
+  if (records !== null) {
+    mkdirSync(join(config, "sessions"), { recursive: true });
+    records.forEach(([name, sessionId, pid = process.pid], i) => writeFileSync(join(config, "sessions", `${i}.json`), JSON.stringify({ name, sessionId, cwd: root, pid })));
+  }
+  const r = spawnSync(process.execPath, [SCRIPT, root, TEAM_ID, "join", ...args], { encoding: "utf8", env: { ...process.env, CLAUDE_CONFIG_DIR: config } });
+  return { ...r, json: r.status === 0 ? JSON.parse(r.stdout) : null };
+}
+
+test("join：動いているセッションが使っているワーカーIDと、二重の参加は終了コード2で、何も書かない", () => {
+  const root = setup({ teamLetter: "A", workers: [worker("WA01", { sessionId: "s1" }), worker("WA02", { sessionId: "s2", status: "gone" })] });
+  const before = teamText(root);
+  const busy = join_(root, ["WA01", "tab", "s9"], [["WA01", "s1"]]);
+  assert.equal(busy.status, 2);
+  assert.match(busy.stderr, /動いているセッション（WA01）が使っている。空いているワーカーID: WA02/u);
+  const twice = join_(root, ["WA03", "tab", "s1"], [["WA01", "s1"]]);
+  assert.equal(twice.status, 2);
+  assert.match(twice.stderr, /ワーカーWA01として参加している/u);
+  assert.equal(teamText(root), before);
+  // 前のセッションのプロセスが動いていなければ、タブを閉じたあとの参加し直しとして結び付け直す。
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+  const again = join_(root, ["WA01", "tab", "s9"], [["WA01", "s1", dead], ["tab", "s9"]]);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(W(root, "WA01").sessionId, "s9");
+  clean(root);
+});
+
+test("join：セッションの記録が無ければ書き換えて知らせ、Copilot、invited、gone のワーカーは判定しない", () => {
+  const root = setup({ workers: [worker("WA01", { sessionId: "s1" }), worker("WA02", { sessionId: "s2", status: "invited" }), worker("WA03", { sessionId: "s3", status: "gone" }), worker("WA04", { session: "copilot", sessionId: "" })] });
+  const r = join_(root, ["WA01", "tab", "s9"], null);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.json.notice, /確かめていない/u);
+  const alive = [["WA02", "s2"], ["WA03", "s3"]];
+  assert.equal(join_(root, ["WA02", "tab2", "s8"], alive).status, 0, "招待したワーカー");
+  assert.equal(join_(root, ["WA03", "tab3", "s7"], alive).status, 0, "いなくなったワーカー");
+  assert.equal(join_(root, ["WA04", "copilot", ""], alive).status, 0, "Copilot");
+  clean(root);
+});
+
+test("join：next で、割り当て、送り直し、報告としての処理を決め、kind に最後の依頼の種類を出す", () => {
+  const sentAt = "2026-12-20T00:00:00.000Z";
+  const root = setup(
+    {
+      workers: [
+        worker("WA01", { sessionId: "s1" }),
+        worker("WA02", { sessionId: "s2", status: "working", task: "T02", lastRequest: { kind: "answer", task: "T02", answered: false, sentAt } }),
+        worker("WA03", { sessionId: "s3", status: "working", task: "T03", lastRequest: { kind: "assign", task: "T03", answered: false, sentAt } }),
+        worker("WA04", { sessionId: "s4", status: "working", task: "T04", lastRequest: { kind: "invite", task: "", answered: false } }),
+        worker("WA05", { sessionId: "s5", status: "working", task: "T05", lastRequest: { kind: "assign", task: "T05", answered: true, sentAt } }),
+      ],
+      tasks: [task("T02", { status: "assigned", worker: "WA02" }), task("T03", { status: "assigned", worker: "WA03" }), task("T04", { status: "assigned", worker: "WA04" }), task("T05", { status: "blocked", worker: "WA05" })],
+    },
+    { T02: taskMd("T02"), T03: taskMd("T03", { changed: ["`src/a.mjs`"] }), T04: taskMd("T04") },
+  );
+  const next = (id, sid) => join_(root, [id, `tab-${id}`, sid], []).json.next;
+  assert.deepEqual(next("WA01", "s1"), { action: "assign", task: "", kind: "" });
+  assert.deepEqual(next("WA02", "s2"), { action: "resend", task: "T02", kind: "answer" });
+  assert.deepEqual(next("WA03", "s3"), { action: "review", task: "T03", kind: "assign" });
+  assert.deepEqual(next("WA04", "s4"), { action: "resend", task: "T04", kind: "" });
+  assert.deepEqual(next("WA05", "s5"), { action: "review", task: "T05", kind: "assign" });
+  // 結果の節が依頼より前に書かれていれば、送り直す。
+  utimesSync(join(tasksDir(root), "T03.md"), new Date("2026-12-19"), new Date("2026-12-19"));
+  assert.equal(next("WA03", "s3").action, "resend");
+  clean(root);
+});
+
+// ---- sync の reusable ----
+
+test("sync：完了か中止のチームにいて、進行中のチームにいない、止まっているセッションを reusable に出す", () => {
+  const root = setup({ ...LEAD, workers: [worker("WA01", { ref: "a1", sessionId: "s1" })] });
+  const add = (id, status, workers, leader = ["x", "x1", ""]) => {
+    mkdirSync(join(root, "plan", ".dispatch", id));
+    writeFileSync(join(root, "plan", ".dispatch", id, "team.json"), JSON.stringify({ version: 1, teamId: id, status, leader: leader[0], leaderRef: leader[1], leaderSessionId: leader[2], workers, tasks: [] }));
+  };
+  add("done1", "done", [worker("WB01", { ref: "f1", sessionId: "s7" }), worker("WB02", { ref: "g1", sessionId: "s8" }), worker("WB03", { ref: "h1", sessionId: "s9" })], ["前のリーダー", "p1", "s6"]);
+  add("stop1", "stopped", [worker("WC01", { ref: "g1", sessionId: "s8" })]);
+  add("act1", "active", [worker("WD01", { ref: "g1", sessionId: "s8" })]);
+  const rows = [["WA01 [a1]"], ["WB01 [f1]"], ["WB02 [g1]"], ["WB03 [h1]", "busy"], ["前のリーダー [p1]"], ["tab [t1]"]];
+  const r = sync(root, agents("leader [l1]", rows), [["leader", "lead"], ["WA01", "s1"], ["WB01", "s7"], ["WB02", "s8"], ["WB03", "s9"], ["前のリーダー", "s6"], ["tab", "s5"]]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.json.candidates.map((c) => c.worker), ["WA02"]);
+  assert.deepEqual(r.json.reusable, [
+    { worker: "WA03", session: "WB01", ref: "f1", team: "done1" },
+    { worker: "WA04", session: "前のリーダー", ref: "p1", team: "done1" },
+  ]);
+  clean(root);
+});

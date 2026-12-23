@@ -16,11 +16,16 @@ import {
   copilotLegend,
   covers,
   editablePaths,
+  formatId,
+  freeWorkerIds,
   isActiveTask,
   isOpenAsk,
   listReports,
+  nextNumber,
   overlaps,
   pathsOfBullet,
+  prFiles,
+  prState,
   readPaths,
   readTeam,
   readTodo,
@@ -293,4 +298,50 @@ test("covers と overlaps：同じパスか、その下。大文字と小文字�
   assert.equal(overlaps("src/a.mjs", "src"), true);
   assert.equal(covers(".", "src/a.mjs"), true);
   assert.equal(covers("SRC", "src/a.mjs"), process.platform === "win32");
+});
+
+test("nextNumber と formatId：最大の番号の次を、2桁か3桁で書く", () => {
+  assert.equal(nextNumber(["T01", "T09", "TD03", "x"], "T"), 10);
+  assert.equal(nextNumber([], "WA"), 1);
+  assert.equal(formatId("T", 7, ["T01"]), "T07");
+  assert.equal(formatId("T", 100, ["T99"]), "T100");
+  assert.equal(formatId("T", 7, ["T001"]), "T007", "3桁のIDがあれば3桁にそろえる");
+});
+
+test("freeWorkerIds：gone のワーカーのIDを小さい順に使い直し、足りなければ最大の番号の次から振る。Copilot と except は使わない", () => {
+  const team = {
+    teamLetter: "B",
+    workers: [
+      { id: "WB01", status: "idle" },
+      { id: "WB04", status: "gone", session: "s4" },
+      { id: "WB02", status: "gone", session: "s2" },
+      { id: "WB05", status: "gone", session: "copilot" },
+    ],
+  };
+  assert.deepEqual(freeWorkerIds(team, 4), ["WB02", "WB04", "WB06", "WB07"]);
+  assert.deepEqual(freeWorkerIds(team, 3, ["WB02", "WB06"]), ["WB04", "WB07", "WB08"]);
+  assert.deepEqual(freeWorkerIds({ workers: [] }, 1), ["WA01"], "teamLetter が無ければ A");
+  assert.deepEqual(freeWorkerIds(team, 0), []);
+});
+
+test("prState と prFiles：gh pr view の結果を読み、読めなければ null", () => {
+  const dir = temp();
+  const gh = join(dir, "gh.mjs");
+  writeFileSync(gh, [
+    "const [, , , , n, , field] = process.argv;",
+    "if (n !== '7') process.exit(1);",
+    "console.log(JSON.stringify(field === 'state' ? { state: 'MERGED' } : { files: [{ path: 'a.md' }, { path: 'src/b.mjs' }, {}] }));",
+  ].join("\n"));
+  const before = process.env.PLAN_DISPATCH_GH;
+  process.env.PLAN_DISPATCH_GH = gh;
+  try {
+    assert.equal(prState(7), "MERGED");
+    assert.deepEqual(prFiles(7, dir), ["a.md", "src/b.mjs"]);
+    assert.equal(prState(8), null);
+    assert.equal(prFiles(8), null);
+  } finally {
+    if (before === undefined) delete process.env.PLAN_DISPATCH_GH;
+    else process.env.PLAN_DISPATCH_GH = before;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

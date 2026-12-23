@@ -72,12 +72,19 @@ import {
   changedPaths,
   dispatchDir,
   editablePaths,
+  formatId,
+  freeWorkerIds,
   isActiveTask,
+  isDispatchPath,
   isOpenAsk,
   isoNow,
   len,
   listReports,
+  covers,
+  nextNumber,
   overlaps,
+  prFiles,
+  prState,
   readPaths,
   readTaskFile,
   readTeam,
@@ -133,7 +140,9 @@ const OPTIONS = {
   new: { values: ["title", "problem", "approach", "body", "depends", "goal", "chain", "assign"], flags: ["overlap-ok"] },
   sync: { values: ["agents"] },
   check: { values: ["goal"] },
-  merged: { values: ["pr"] },
+  merged: { values: ["pr"], flags: ["gh"] },
+  commit: { flags: ["from-git"] },
+  pr: { flags: ["gh"] },
   unmerged: { flags: ["close"] },
   close: { values: ["hold", "asks", "summary"] },
   ask: { values: ["plan"] },
@@ -170,16 +179,6 @@ const rule = (cond, msg) => {
 };
 
 // ---- 読み書き ----
-
-const nextNumber = (ids, prefix) =>
-  ids.reduce((max, id) => {
-    const m = String(id).match(new RegExp(`^${prefix}(\\d+)$`, "u"));
-    return m ? Math.max(max, Number(m[1])) : max;
-  }, 0) + 1;
-const formatId = (prefix, n, existing) => {
-  const width = n >= 100 || existing.some((id) => new RegExp(`^${prefix}\\d{3,}$`, "u").test(id)) ? 3 : 2;
-  return `${prefix}${String(n).padStart(width, "0")}`;
-};
 
 function writeTeam(root, teamId, team) {
   team.updatedAt = isoNow();
@@ -460,9 +459,23 @@ ops.join = ({ root, teamId, pos, opts }) => {
   need(pos.length === 3, "join <ワーカーID> <セッション名> <セッションのID> [--ref <参照>] [--copilot-session <ID>]");
   const [id, session, sessionId] = pos;
   rule(opts["copilot-session"] === undefined || session === COPILOT, `--copilot-session は、Copilotのワーカー（セッション名が${COPILOT}）にだけ付ける`);
+  // 前のセッションが動いているかは、sync と同じく、セッションの記録の pid のプロセスで見分ける。記録はロックの外で読む。
+  const sessionNotices = [];
+  const sessions = session === COPILOT ? [] : readSessions(sessionNotices);
+  const notices = [];
   const out = updateTeam(root, teamId, (team) => {
     team.workers = workersOf(team);
     let w = team.workers.find((x) => x.id === id);
+    // 使用中：同じIDの、参加済みのワーカー（Copilot、invited、gone を除く）の、別のセッションが動いている。
+    if (w !== undefined && (w.status === "idle" || w.status === "working") && w.session !== COPILOT && session !== COPILOT && w.sessionId && w.sessionId !== sessionId) {
+      if (sessions === null) notices.push(`ワーカー${id}の前のセッションが動いているかを、セッションの記録を読めないので確かめていない。ListAgents で前のセッション（${w.session}）を確かめる`);
+      else rule(!sessions.some((x) => x.sessionId === w.sessionId), `ワーカー${id}は、動いているセッション（${w.session}）が使っている。空いているワーカーID: ${freeWorkerIds(team, 1)[0]}`);
+    }
+    // 二重の参加：同じセッションが、同じチームの別のワーカーとして記録されている。
+    if (session !== COPILOT && sessionId !== "") {
+      const other = team.workers.find((x) => x.id !== id && x.status !== "gone" && x.session !== COPILOT && x.sessionId === sessionId);
+      rule(other === undefined, `このセッション（${sessionId}）は、ワーカー${other?.id}として参加している。1つのセッションは1つのワーカーIDだけを使う`);
+    }
     if (w === undefined) {
       w = { id, task: "" };
       team.workers.push(w);
@@ -475,9 +488,16 @@ ops.join = ({ root, teamId, pos, opts }) => {
     const busy = activeTasksOf(team, id);
     w.status = busy.length > 0 ? "working" : "idle";
     if (busy.length === 0) w.task = "";
-    if (w.lastRequest?.kind === "invite") w.lastRequest.answered = true;
+    const last = w.lastRequest;
+    if (last?.kind === "invite") last.answered = true;
     if (opts["copilot-session"] !== undefined) w.copilotSession = opts["copilot-session"];
-    return { op: "join", worker: id, session, sessionId, status: w.status };
+    // 参加し直したワーカーの次の扱い。担当中のタスクが無ければ assign、あれば、依頼より後に結果の節が書かれていれば review、
+    // そうでなければ resend。blocked のタスクは、ワーカーの報告を受けているので review にする。
+    const t = busy[0];
+    const sameTask = t !== undefined && (last?.kind === "assign" || last?.kind === "answer") && last.task === t.id;
+    const action = t === undefined ? "assign" : t.status === "blocked" || hasResult(root, teamId, { task: t.id, sentAt: sameTask ? last.sentAt : undefined }) ? "review" : "resend";
+    const next = { action, task: t?.id ?? "", kind: sameTask ? last.kind : "" };
+    return { op: "join", worker: id, session, sessionId, status: w.status, next, ...noticeOf(notices) };
   });
   out.report = moveReport(root, teamId, id, "join");
   return out;
@@ -681,11 +701,13 @@ ops.sync = ({ root, teamId, pos, opts }) => {
     // 招待の候補。記録を読めなければ、別のセッションかどうかを決められないので出さない。
     if (sessions !== null) {
       const teams = [team, ...readTeams(root, notices).filter((t) => t.teamId !== teamId)];
-      const isMember = (row) => {
+      // row のセッションが記録されているチーム（リーダーかワーカーとして）。
+      const teamsOf = (row) => {
         const sid = recordOf(row)?.sessionId;
         const same = (session, ref, id) => (ref && ref === row.ref) || (sid !== undefined && id ? id === sid : session === row.session);
-        return teams.some((t) => same(t.leader, t.leaderRef, t.leaderSessionId) || workersOf(t).some((w) => same(w.session, w.ref, w.sessionId)));
+        return teams.filter((t) => same(t.leader, t.leaderRef, t.leaderSessionId) || workersOf(t).some((w) => same(w.session, w.ref, w.sessionId)));
       };
+      const isMember = (row) => teamsOf(row).length > 0;
       const atStart = Array.isArray(team.sessionsAtStart) ? team.sessionsAtStart : [];
       const free = rows.filter((r) => r.interactive && r.idle && !taken.has(r) && !atStart.includes(r.session) && !isMember(r));
       const ids = workersOf(team).map((w) => w.id);
@@ -703,6 +725,17 @@ ops.sync = ({ root, teamId, pos, opts }) => {
         const at = cwd ? readPaths(root, [`\`${resolve(cwd).replace(/\\/gu, "/")}/\``]).paths[0] : undefined;
         return { worker, session: r.session, ref: r.ref, named: named(r), ...(at !== undefined ? { otherFolder: isAbsolute(at) } : {}) };
       });
+      // 流用できるセッション：完了か中止のチームのリーダーかワーカーとして記録され、進行中のチームには記録されていない、
+      // 止まっているセッション。ワーカーIDは、candidates の続きの番号にする。招待するかは、利用者に尋ねてから決める。
+      out.reusable = rows
+        .filter((r) => r.interactive && r.idle && !taken.has(r))
+        .map((r) => ({ r, of: teamsOf(r) }))
+        .filter(({ of }) => of.length > 0 && of.every((t) => t.status === "done" || t.status === "stopped"))
+        .map(({ r, of }) => {
+          const worker = formatId(prefix, nextNumber(ids, prefix), ids);
+          ids.push(worker);
+          return { worker, session: r.session, ref: r.ref, team: of[of.length - 1].teamId };
+        });
     }
     return { ...out, ...noticeOf(notices) };
   });
@@ -1047,8 +1080,141 @@ ops.check = ({ root, teamId, pos, opts }) => {
   });
 };
 
-ops.commit = ({ root, teamId, pos }) => {
-  need(pos.length >= 1, "commit <タスクID>...");
+// ---- コミットとPRのファイルからのタスクの選定（commit --from-git、pr --gh） ----
+
+const TASK_ID = /^T\d+$/u;
+
+// git を root で実行し、標準出力を返す。失敗したら、git の誤りを添えて例外を投げる（終了コード1）。
+function git(root, args) {
+  const r = spawnSync("git", args, { cwd: root, encoding: "utf8", shell: false, maxBuffer: 1 << 28 });
+  if (r.error || r.status !== 0) throw new Error(`git ${args.join(" ")} が失敗した（${(r.stderr || r.error?.message || "").trim()}）`);
+  return r.stdout;
+}
+
+// コミットか範囲（<前>..<後>）が変えたファイル。名前を変えたファイルは、前と後の両方の名前を入れ、renamed に前と後の組を入れる。
+function commitFiles(root, spec) {
+  need(!spec.startsWith("-"), `コミットか範囲（${spec}）を - で始めない`);
+  const range = spec.includes("..");
+  const tokens = git(root, ["log", "--name-status", "-M", "-z", "--format=", ...(range ? [] : ["-1"]), spec, "--"]).split("\0").filter((x) => x !== "");
+  const files = [];
+  const renamed = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const status = tokens[i].replace(/^\n+/u, "");
+    if (!/^[ACDMRTUXB]\d*$/u.test(status)) continue;
+    const n = /^[RC]/u.test(status) ? 2 : 1;
+    const paths = tokens.slice(i + 1, i + 1 + n);
+    for (const p of paths) if (!files.includes(p)) files.push(p);
+    if (/^R/u.test(status) && paths.length === 2) renamed.push(paths);
+    i += n;
+  }
+  return { files, renamed };
+}
+
+// git status で、変更が残っているファイル（未追跡を含む。管理外は含まない）。
+function dirtyFiles(root) {
+  const tokens = git(root, ["status", "--porcelain", "-z", "--untracked-files=all"]).split("\0");
+  const files = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const e = tokens[i];
+    if (e.length < 4) continue;
+    files.push(e.slice(3));
+    if (/[RC]/u.test(e.slice(0, 2))) files.push(tokens[++i]);
+  }
+  return files;
+}
+
+// 選定の対象のタスクの、比べるファイル（変えたファイルのうち、ルートの中で、plan/.dispatch/ の下でなく、gitの管理外でないもの）。
+// 比べるファイルが無ければ、paths を空にし、reason に理由を書く。
+function comparablePaths(root, teamId, t) {
+  const md = readTaskMarkdown(root, teamId, t.id);
+  if (md === null) return { paths: [], reason: "タスクのファイルを読めない" };
+  const { paths, unparsed, none } = changedPaths(root, md);
+  const inside = paths.filter((p) => p !== "." && !isAbsolute(p) && !isDispatchPath(p) && isIgnored(root, p) !== true);
+  if (inside.length > 0) return { paths: inside };
+  const outside = paths.filter((p) => isAbsolute(p));
+  const reason =
+    unparsed.length > 0
+      ? `変えたファイルを読み取れない（${unparsed.join(" / ")}）`
+      : none
+        ? "変えたファイルが「なし」"
+        : outside.length > 0
+          ? `変えたファイルが、ルートの外（worktree など）のパスで書かれている（${outside[0]}）`
+          : paths.length > 0
+            ? "変えたファイルが、gitの管理外かチームのファイルだけ"
+            : "変えたファイルが書かれていない";
+  return { paths: [], reason };
+}
+
+// files（コミットかPRのファイル）と、対象のタスクの比べるファイルを比べる。
+// whole が true なら、比べるファイルがすべて files に入るタスクを選び、一部だけのタスクを partial に出す（PR）。
+// whole が false なら、files に1つ以上入り、dirty（git status に残る）に1つも重ならないタスクを選び、重なるタスクを partial に出す（コミット）。
+function selectTasks(root, teamId, candidates, files, { whole, dirty = [], renamed = [] }) {
+  const out = { tasks: [], partial: [], unparsed: [], unmatched: [] };
+  const used = [];
+  for (const t of candidates) {
+    const { paths, reason } = comparablePaths(root, teamId, t);
+    if (paths.length === 0) {
+      out.unparsed.push({ task: t.id, reason });
+      continue;
+    }
+    const inFiles = paths.filter((p) => files.some((f) => covers(p, f)));
+    if (inFiles.length === 0) continue;
+    used.push(...paths);
+    if (whole) {
+      const missing = paths.filter((p) => !inFiles.includes(p));
+      if (missing.length > 0) out.partial.push({ task: t.id, missing });
+      else out.tasks.push(t.id);
+    } else {
+      const remaining = paths.filter((p) => dirty.some((d) => overlaps(p, d)));
+      if (remaining.length > 0) out.partial.push({ task: t.id, remaining });
+      else out.tasks.push(t.id);
+    }
+  }
+  // 名前を変えたファイルは、前か後の名前がタスクのファイルに入れば、両方の名前を当てはまったものとする。
+  const matched = (f) => used.some((p) => covers(p, f));
+  const partner = (f) => renamed.filter((pair) => pair.includes(f)).flat().filter((x) => x !== f);
+  out.unmatched = files.filter((f) => !isDispatchPath(f) && !matched(f) && !partner(f).some(matched));
+  return out;
+}
+
+const isOpenTask = (t) => t.closed !== true && (t.goal ?? "merged") === "merged";
+
+// commit --from-git [<コミットか範囲>]：コミットに入った、作業を終えた実装済みのタスクを committed にする。
+function commitFromGit({ root, teamId, pos }) {
+  need(pos.length <= 1 && !pos.some((p) => TASK_ID.test(p)), "commit --from-git [<コミットか範囲>]（タスクIDと一緒には受け付けない）");
+  const spec = pos[0] ?? "HEAD";
+  const { files, renamed } = commitFiles(root, spec);
+  const dirty = dirtyFiles(root);
+  return updateTeam(root, teamId, (team) => {
+    const candidates = tasksOf(team).filter((t) => t.status === "done" && t.delivery === "implemented" && isOpenTask(t));
+    const out = selectTasks(root, teamId, candidates, files, { whole: false, dirty, renamed });
+    rule(out.tasks.length > 0, `${spec} に入ったタスクが無い。${JSON.stringify({ partial: out.partial, unparsed: out.unparsed, unmatched: out.unmatched })}`);
+    for (const id of out.tasks) findTask(team, id).delivery = "committed";
+    return { op: "commit", from: spec, ...out };
+  });
+}
+
+// pr <PRの番号> --gh：PRのファイルに、変えたファイルがすべて入る、コミット済みでPRの無いタスクに、PRの番号を足す。
+function prFromGh({ root, teamId, pos }) {
+  need(pos.length === 1 && /^\d+$/u.test(pos[0]) && Number(pos[0]) > 0, "pr <PRの番号> --gh（タスクIDと一緒には受け付けない）");
+  const n = Number(pos[0]);
+  const files = prFiles(n, root);
+  if (files === null) throw new Error(`PR #${n} のファイルを gh で読めない（gh が無い、ログインしていない、ネットワークにつながらない、PRが無いなど）。何も書いていない`);
+  return updateTeam(root, teamId, (team) => {
+    const candidates = tasksOf(team).filter((t) => t.delivery === "committed" && validPrs(t).length === 0 && isOpenTask(t));
+    const out = selectTasks(root, teamId, candidates, files, { whole: true });
+    rule(out.tasks.length > 0, `PR #${n} に入ったタスクが無い。${JSON.stringify({ partial: out.partial, unparsed: out.unparsed, unmatched: out.unmatched })}`);
+    for (const id of out.tasks) {
+      const t = findTask(team, id);
+      t.prs = [...validPrs(t), n];
+    }
+    return { op: "pr", pr: n, ...out };
+  });
+}
+
+ops.commit = ({ root, teamId, pos, opts }) => {
+  if (opts["from-git"]) return commitFromGit({ root, teamId, pos });
+  need(pos.length >= 1, "commit <タスクID>... か commit --from-git [<コミットか範囲>]");
   return updateTeam(root, teamId, (team) => {
     for (const id of pos) {
       const t = findTask(team, id);
@@ -1059,7 +1225,8 @@ ops.commit = ({ root, teamId, pos }) => {
   });
 };
 
-ops.pr = ({ root, teamId, pos }) => {
+ops.pr = ({ root, teamId, pos, opts }) => {
+  if (opts.gh) return prFromGh({ root, teamId, pos });
   need(pos.length >= 2 && /^\d+$/u.test(pos[0]) && Number(pos[0]) > 0, "pr <PRの番号> <タスクID>...");
   const n = Number(pos[0]);
   const ids = pos.slice(1);
@@ -1074,22 +1241,56 @@ ops.pr = ({ root, teamId, pos }) => {
   });
 };
 
+// マージを記録する（delivery を merged にし、doneAt を書き、一連のタスクを閉じる）。出力の doneAt と chains を返す。
+function recordMerged(team, ids) {
+  const at = isoNow();
+  for (const id of ids) Object.assign(findTask(team, id), { delivery: "merged", doneAt: at });
+  const chains = [...new Set(ids.map((id) => findTask(team, id).chain).filter((c) => typeof c === "string" && c !== ""))]
+    .map((c) => closeChain(team, c, at))
+    .filter((r) => r !== null);
+  return { doneAt: at, ...(chains.length > 0 ? { chains } : {}) };
+}
+
+const validPrs = (t) => (Array.isArray(t.prs) ? t.prs.filter((n) => Number.isInteger(n) && n > 0) : []);
+
 ops.merged = ({ root, teamId, pos, opts }) => {
-  need((pos.length >= 1) !== (opts.pr !== undefined), "merged <タスクID>... か merged --pr <PRの番号>");
+  if (opts.gh) return mergedFromGh({ root, teamId, pos, opts });
+  need((pos.length >= 1) !== (opts.pr !== undefined), "merged <タスクID>... か merged --pr <PRの番号> か merged --gh");
   need(opts.pr === undefined || (/^\d+$/u.test(opts.pr) && Number(opts.pr) > 0), "--pr はPRの番号");
   return updateTeam(root, teamId, (team) => {
     const ids = opts.pr !== undefined ? tasksOf(team).filter((t) => Array.isArray(t.prs) && t.prs.includes(Number(opts.pr))).map((t) => t.id) : pos;
     rule(ids.length > 0, `PR #${opts.pr} のタスクが無い`);
     for (const id of ids) findTask(team, id);
-    const at = isoNow();
-    for (const id of ids) Object.assign(findTask(team, id), { delivery: "merged", doneAt: at });
-    // マージしたタスクの一連のタスクを閉じる。
-    const chains = [...new Set(ids.map((id) => findTask(team, id).chain).filter((c) => typeof c === "string" && c !== ""))]
-      .map((c) => closeChain(team, c, at))
-      .filter((r) => r !== null);
-    return { op: "merged", tasks: ids, doneAt: at, ...(chains.length > 0 ? { chains } : {}) };
+    return { op: "merged", tasks: ids, ...recordMerged(team, ids) };
   });
 };
+
+// merged --gh：delivery が committed で prs のあるタスクの PR の状態を gh で読み、PR がすべて MERGED のタスクを記録する。
+// マージされずに閉じられた PR のあるタスクは closed に、開いている PR のあるタスクは open に出し、書かない。
+// どれかの PR の状態を読めなければ、何も書かずに終了コード1（一部だけを記録すると、残りを見落とすため）。
+function mergedFromGh({ root, teamId, pos, opts }) {
+  need(pos.length === 0 && opts.pr === undefined, "merged --gh は、タスクIDと --pr を一緒に受け付けない");
+  const targets = (team) => tasksOf(team).filter((t) => t.delivery === "committed" && validPrs(t).length > 0);
+  // gh はロックの外で読む（ネットワークを待つ間、team.json を書けなくしないため）。
+  const states = new Map();
+  for (const n of new Set(targets(readTeam(root, teamId)).flatMap(validPrs))) {
+    const s = prState(n, root);
+    if (s === null) throw new Error(`PR #${n} の状態を gh で読めない（gh が無い、ログインしていない、ネットワークにつながらないなど）。何も書いていない`);
+    states.set(n, s);
+  }
+  return updateTeam(root, teamId, (team) => {
+    const out = { op: "merged", tasks: [], closed: [], open: [] };
+    for (const t of targets(team)) {
+      const prs = validPrs(t);
+      // ロックの外で読んだあとに足された PR は、状態が分からないので、まだ開いているものとして扱う。
+      const closed = prs.filter((n) => states.get(n) === "CLOSED");
+      if (closed.length > 0) out.closed.push({ task: t.id, prs: closed });
+      else if (prs.every((n) => states.get(n) === "MERGED")) out.tasks.push(t.id);
+      else out.open.push({ task: t.id, prs: prs.filter((n) => states.get(n) !== "MERGED") });
+    }
+    return out.tasks.length > 0 ? { ...out, ...recordMerged(team, out.tasks) } : out;
+  });
+}
 
 // マージされずに閉じられたPRを、タスクの prs から closedPrs に移す。--close なら、そのタスクを閉じてDoneに移す。
 ops.unmerged = ({ root, teamId, pos, opts }) => {

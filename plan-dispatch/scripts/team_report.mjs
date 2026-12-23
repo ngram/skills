@@ -26,14 +26,28 @@
 // - 空いているワーカー：status が idle のワーカー
 // - ToDo：todo.json の ToDo。保留から入ったもの（from がある）には、「TD09（保留、T55、WA02）」の形で印と元を添える
 // どのタスクにも delivery が無いチーム（今までの team.json）では、結果の確認待ちと、コミットかマージが残っているの節を出さない。
+//
+// 新しいタブのコマンド: node team_report.mjs <ルート> <チームID> --tabs [<数>] [--except <ワーカーID,...>]
+// - タブごとに、/rename <ワーカーID> と、参加のコマンド（<呼ばれた名前> join <チームID> <ワーカーID> <リーダーの名前>）の2行を、
+//   1つのコードブロックにまとめて出す。前に、2回に分けて入力することの添え書きを出す。
+//   2回に分けるのは、2行を1回で送ると、2行目も /rename の引数になり、セッションの名前が2行分の文字列になるため。
+//   コマンドは入力の先頭でだけ認識され、後ろの文字列はすべて引数になる（Claude Code 2.1.332 の claude -p に2行の入力を送って確かめた）。
+//   /rename を先に入力してもらうのは、join を送る時点でセッション名がワーカーIDになっていれば、session も進捗のペインの名前も最初からワーカーIDになるため。
+// - ワーカーID：gone のワーカー（Copilot を除く）のIDを番号の小さい順に使い直し、足りなければ、workers[] のIDの最大の番号の次から振る
+//   （team_file.mjs の freeWorkerIds）。--except のIDは使わない（sync の reusable のIDを渡す）
+// - 数を省くと、すぐに始められるタスク（pending で閉じておらず、先に終わる必要があるタスクがすべて終わったもの）の数から、
+//   idle のワーカーの数を引いた数にする
+// - 上限：maxAgents（無ければ10）から、gone でないワーカーの数を引いた数。超えれば上限に切り詰め、標準エラー出力に知らせる
+// - 数が0なら何も出さない。リーダーの名前は team.json の leader を使う（sync のあとに実行する）
 
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { asksOf, copilotLegend, isActiveTask, isOpenAsk, readTeam, readTodo, taskRef, tasksOf, teamPath, workerLabel, workersOf } from "./team_file.mjs";
+import { asksOf, copilotLegend, freeWorkerIds, isActiveTask, isOpenAsk, readTeam, readTodo, taskRef, tasksOf, teamPath, workerLabel, workersOf } from "./team_file.mjs";
 
-const USAGE = "使い方: node team_report.mjs <ルート> <チームID> [--asks] [--todos]";
+const USAGE = "使い方: node team_report.mjs <ルート> <チームID> [--asks] [--todos] | --tabs [<数>] [--except <ワーカーID,...>]";
 const FLAGS = new Set(["--asks", "--todos"]);
+const DEFAULT_MAX_AGENTS = 10;
 
 // 実装状況の段階の順と、補足に書く語。
 const DELIVERY_ORDER = ["planned", "implemented", "committed", "merged"];
@@ -145,7 +159,67 @@ export function report(root, teamId, team, { asksOnly = false, todosOnly = false
   return out.join("\n");
 }
 
+// 新しいタブのコマンド。count を省くと（null）、すぐに始められるタスクの数から idle のワーカーの数を引いた数にする。
+// 返り値は、出力する文と、標準エラー出力に出す知らせ。
+export function tabs(teamId, team, { count = null, except = [] } = {}) {
+  const notes = [];
+  const tasks = tasksOf(team);
+  const workers = workersOf(team);
+  const ready = tasks.filter((t) => t.status === "pending" && t.closed !== true && (Array.isArray(t.dependsOn) ? t.dependsOn : []).every((id) => { const d = tasks.find((x) => x.id === id); return d !== undefined && isFinished(d); }));
+  let n = count ?? Math.max(0, ready.length - workers.filter((w) => w.status === "idle").length);
+  const max = Number.isInteger(team.maxAgents) && team.maxAgents >= 1 ? team.maxAgents : DEFAULT_MAX_AGENTS;
+  const limit = Math.max(0, max - workers.filter((w) => w.status !== "gone").length);
+  if (n > limit) {
+    notes.push(limit === 0 ? `ワーカーの数が上限（${max}）に達しているので、タブのコマンドを出さない` : `タブの数を、上限（${max}）までの${limit}に切り詰めた`);
+    n = limit;
+  }
+  if (n === 0) return { text: "", notes };
+  const invoked = typeof team.invokedAs === "string" && team.invokedAs !== "" ? team.invokedAs : "/plan-dispatch";
+  const name = invoked.startsWith("/") ? invoked : `/${invoked}`;
+  const out = [`新しいタブを${n}つ開き、各タブで、次の2行を1行ずつ、2回に分けて入力する。2行目（参加のコマンド）は、入力しなくてもよい（リーダーが招待する）。`, ""];
+  for (const id of freeWorkerIds(team, n, except)) out.push("```text", `/rename ${id}`, `${name} join ${teamId} ${id} ${team.leader ?? ""}`, "```", "");
+  return { text: out.join("\n"), notes };
+}
+
+function mainTabs(argv) {
+  const i = argv.indexOf("--tabs");
+  const rest = [...argv.slice(0, i), ...argv.slice(i + 1)];
+  let count = null;
+  let except = [];
+  const pos = [];
+  for (let k = 0; k < rest.length; k++) {
+    if (rest[k] === "--except") {
+      if (k + 1 >= rest.length) return usage();
+      except = rest[++k].split(/[,、]/u).map((x) => x.trim()).filter(Boolean);
+    } else if (rest[k].startsWith("--")) return usage();
+    else pos.push(rest[k]);
+  }
+  if (pos.length === 3) {
+    if (!/^\d+$/u.test(pos[2])) return usage();
+    count = Number(pos.pop());
+  }
+  if (pos.length !== 2 || pos.some((a) => a === "")) return usage();
+  const [root, teamId] = pos;
+  let team;
+  try {
+    team = readTeam(root, teamId);
+  } catch (err) {
+    console.error(`team.json を読めない: ${teamPath(root, teamId)}（${err?.message ?? err}）`);
+    return 1;
+  }
+  const { text, notes } = tabs(teamId, team, { count, except });
+  for (const n of notes) console.error(n);
+  if (text !== "") process.stdout.write(text);
+  return 0;
+}
+
+function usage() {
+  console.error(USAGE);
+  return 1;
+}
+
 function main(argv) {
+  if (argv.includes("--tabs")) return mainTabs(argv);
   const args = argv.filter((a) => !FLAGS.has(a));
   if (args.length !== 2 || args.some((a) => a === "" || a.startsWith("--"))) {
     console.error(USAGE);

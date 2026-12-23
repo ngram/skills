@@ -44,28 +44,11 @@
 // 結果の節の要約は、「## 結果」の節の中の「### 要約」の、空でない行で判定する。雛形の括弧の文（「（ワーカーが…）」）は数えない。
 // team.json の読み込み、担当中のタスクの判定、報告のファイルの読み取りは、team_file.mjs を使う（書き込みの関数は読み込まない）。
 
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { asksOf, editablePaths, isActiveTask, isOpenAsk, listReports, overlaps, readTaskFile, readTeam, tasksOf, teamDir, teamPath, workersOf } from "./team_file.mjs";
+import { asksOf, editablePaths, isActiveTask, isOpenAsk, listReports, overlaps, prState, readTaskFile, readTeam, tasksOf, teamDir, teamPath, workersOf } from "./team_file.mjs";
 
 const USAGE = "使い方: node team_check.mjs <ルート> <チームID> [--gh]";
-
-// PR の状態を読む。読めなければ null。
-function prState(number) {
-  const fake = process.env.PLAN_DISPATCH_GH;
-  const [cmd, args] = fake
-    ? [process.execPath, [fake, "pr", "view", String(number), "--json", "state"]]
-    : ["gh", ["pr", "view", String(number), "--json", "state"]];
-  try {
-    const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 30000, shell: false });
-    if (r.status !== 0) return null;
-    const state = JSON.parse(r.stdout).state;
-    return typeof state === "string" ? state : null;
-  } catch {
-    return null;
-  }
-}
 
 function main(argv) {
   const gh = argv.includes("--gh");

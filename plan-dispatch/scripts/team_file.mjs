@@ -10,6 +10,8 @@
 // - 書き込み：withLock、writeJsonAtomic（読むだけのスクリプトは、この2つを読み込まない）。Windows の一時的なエラーの取り直し：retryTransient
 // - 判定：isActiveTask、activeTasksOf、isOpenAsk
 // - 書き方：workerLabel、taskRef、copilotLegend（報告の書き方の決まり。mod の register.tsx にも同じ書き方がある）
+// - 番号付け：nextNumber、formatId、freeWorkerIds
+// - GitHub：prState、prFiles（gh pr view で読むだけ）
 //
 // team.json の値（進捗のペイン（mod）も読むので、キーの名前を変えない）：
 // - version：1
@@ -44,6 +46,7 @@
 //
 // todo.json の値の説明は、plan-dispatch/SKILL.md の「ToDoの管理」にある。
 
+import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
@@ -66,6 +69,42 @@ export const SUMMARY_MAX = 3;
 
 // 文字数（サロゲートペアを1文字と数える）。
 export const len = (s) => [...(s ?? "")].length;
+
+// ---- 番号付け ----
+
+// 接頭辞（T、TD、WA など）に続く番号の、最大の番号の次。
+export const nextNumber = (ids, prefix) =>
+  ids.reduce((max, id) => {
+    const m = String(id).match(new RegExp(`^${prefix}(\\d+)$`, "u"));
+    return m ? Math.max(max, Number(m[1])) : max;
+  }, 0) + 1;
+// IDの書き方。番号は2桁に0で埋め、番号が100以上か、既に3桁以上のIDがあれば3桁にする。
+export const formatId = (prefix, n, existing) => {
+  const width = n >= 100 || existing.some((id) => new RegExp(`^${prefix}\\d{3,}$`, "u").test(id)) ? 3 : 2;
+  return `${prefix}${String(n).padStart(width, "0")}`;
+};
+
+// 新しいタブに振るワーカーIDを、count 個まで返す。gone のワーカー（Copilot を除く）のIDを番号の小さい順に使い直し、
+// 足りなければ、workers[] のIDの最大の番号の次から振る。except のIDは使わない。
+export function freeWorkerIds(team, count, except = []) {
+  const prefix = `W${team.teamLetter ?? "A"}`;
+  const workers = workersOf(team);
+  const ids = workers.map((w) => w.id);
+  const skip = new Set(except);
+  const num = (id) => Number(id.slice(prefix.length));
+  const out = workers
+    .filter((w) => w.status === "gone" && w.session !== "copilot" && new RegExp(`^${prefix}\\d+$`, "u").test(w.id) && !skip.has(w.id))
+    .map((w) => w.id)
+    .sort((a, b) => num(a) - num(b))
+    .slice(0, count);
+  const known = [...ids, ...except];
+  while (out.length < count) {
+    const id = formatId(prefix, nextNumber(known, prefix), known);
+    known.push(id);
+    if (!skip.has(id)) out.push(id);
+  }
+  return out;
+}
 
 // ---- 読み込み ----
 
@@ -408,4 +447,36 @@ export function writeJsonAtomic(path, data) {
       throw err;
     }
   }
+}
+
+// ---- GitHub ----
+
+// gh pr view <番号> --json <フィールド> の結果のオブジェクト。読めなければ null。
+// 環境変数 PLAN_DISPATCH_GH にスクリプトのパスがあれば、gh の代わりに node <そのスクリプト> pr view … を実行する（テスト用）。
+// cwd を省くと、今の作業ディレクトリのリポジトリを読む。
+function prView(number, field, cwd) {
+  const fake = process.env.PLAN_DISPATCH_GH;
+  const args = ["pr", "view", String(number), "--json", field];
+  const [cmd, all] = fake ? [process.execPath, [fake, ...args]] : ["gh", args];
+  try {
+    const r = spawnSync(cmd, all, { encoding: "utf8", timeout: 30000, shell: false, ...(cwd !== undefined ? { cwd } : {}) });
+    if (r.status !== 0) return null;
+    const data = JSON.parse(r.stdout);
+    return typeof data === "object" && data !== null ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+// PR の状態（OPEN、MERGED、CLOSED）。読めなければ null。
+export function prState(number, cwd) {
+  const state = prView(number, "state", cwd)?.state;
+  return typeof state === "string" ? state : null;
+}
+
+// PR のファイルのパス（リポジトリのルートからの / 区切り）。読めなければ null。
+export function prFiles(number, cwd) {
+  const files = prView(number, "files", cwd)?.files;
+  if (!Array.isArray(files)) return null;
+  return files.map((f) => f?.path).filter((p) => typeof p === "string" && p !== "");
 }
