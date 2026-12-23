@@ -3,7 +3,7 @@
 
 > Codex、Claude、Copilotによる、plan/配下のPlanファイルのレビュー。レビューする側は引数か環境変数で選び、既定ではcodexにログイン済みならCodex、そうでなければClaude（claude -p）を使う。Codexが使えなければ、同じ回のままClaudeに切り替え、その日はClaudeを選ぶ。履歴をplan/.reviews/に残し、差分を表示する。Planの「外部との入出力」と「実現すること・しないこと」を前提に、レビューする側に指摘を重大度で分けさせ、「重大」の指摘が無くなった時点で終える。ユーザーが/plan-reviewと明示的に指示したときだけ使う。
 
-必要なもの：Claude Code（手元とクラウドセッション）向け（引数の置換とdisable-model-invocationを使う）。bashと、codex CLI、claude CLI、copilot CLIのどれかが必要。claude.aiのチャットは対象外
+必要なもの：Claude Code（手元とクラウドセッション）向け（引数の置換とdisable-model-invocationを使う）。bashと、codex CLI、claude CLI、copilot CLIのどれかが必要。Markdownの形の確認（scripts/check_markdown.mjs）にはNode.js 18以降を使い、無ければ確認を省略。claude.aiのチャットは対象外
 
 ## インストール
 

@@ -29,6 +29,11 @@ const COPIES = [
   },
 ];
 
+// ファイルごとのコピーの一覧。from は元のファイル、to はコピー先のファイル。中身がすべて同じであることを確かめる。
+const FILE_COPIES = [
+  { from: "plan-create/scripts/check_markdown.mjs", to: ["plan-review/scripts/check_markdown.mjs", "readme-writing/scripts/check_markdown.mjs"] },
+];
+
 const read = (file) => readFileSync(join(ROOT, file), "utf8").replace(/\r\n?/gu, "\n");
 
 // トップレベルの定義（1行の const、[ ] の表と { } のオブジェクトの const、function の本体）を名前で取り出す。無ければ null。
@@ -59,6 +64,13 @@ test("コピー先の定義は、元のスクリプトと同じ", () => {
   }
 });
 
+test("ファイルごとのコピーは、元のファイルと同じ", () => {
+  for (const { from, to } of FILE_COPIES) {
+    const original = read(from);
+    for (const file of to) assert.equal(read(file), original, `${file} が ${from} と違う。元を直したら、コピー先も同じに直す`);
+  }
+});
+
 test("元と同じ定義を持つスクリプトは、すべてコピーの一覧にある", () => {
   const listed = new Set(COPIES.flatMap(({ names: n, to }) => n.flatMap((name) => to.map((file) => `${file} ${name}`))));
   const base = read(ORIGINAL);
@@ -67,7 +79,9 @@ test("元と同じ定義を持つスクリプトは、すべてコピーの一�
     // 1行の const（リポジトリの名前やルートのパス）は、コピーでなくても同じになるので、check_message.mjs のほかでは関数だけを見る。
     const pattern = from === ORIGINAL ? /^(?:const|function) ([\w$]+)/gmu : /^function ([\w$]+)/gmu;
     const names = [...original.matchAll(pattern)].map((m) => m[1]);
-    for (const file of scripts().filter((f) => f !== from)) {
+    // ファイルごとのコピーは、上のテストで確かめるので除く。
+    const whole = new Set(FILE_COPIES.flatMap((c) => [c.from, ...c.to]));
+    for (const file of scripts().filter((f) => f !== from && !whole.has(f))) {
       const text = read(file);
       for (const name of names) {
         const def = definition(text, name);
