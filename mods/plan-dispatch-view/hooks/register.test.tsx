@@ -84,6 +84,12 @@ function engine(
     // ListAgents ツールの結果の列。呼び出しごとに次の値を返し、使い切ったら最後の値を返し続ける。
     // 'throw' なら呼び出しが失敗したことにする。無ければ、ListAgents が無いものとする。
     agents?: (Record<string, unknown> | 'throw')[]
+    // スラッシュコマンドの名前から、スキルの本文への対応。プロンプトがそのコマンドなら、エンジンと同じく、プロンプトの下で skill.prompt を発生させる。
+    skills?: Record<string, string>
+    // skills を使うときの、テストの $。プロンプトの下から skill.prompt を発生させるのに使う。
+    self?: Engine
+    // true なら、modが $.command.run で起動したコマンドを、エンジンが拒否したことにする。
+    commandFails?: boolean
   } = {},
 ) {
   // $.fs.write に渡したパス（「/work/repo」から）と本文。
@@ -213,14 +219,29 @@ function engine(
     writes.push({ path, text: e.text })
     return { value: { isSet: true, version: 1 } }
   })
-  on('prompt.submit', (_, e) => {
+  // skill.prompt のあとにモデルが読む本文。スキルごとに1つ。
+  const skillTexts: string[] = []
+  // modが $.command.run で起動したコマンド（「名前 引数」）。
+  const commands: string[] = []
+  on('prompt.submit', async (_, e) => {
     contexts.push([...(e.context ?? [])])
+    const body = e.command === undefined ? undefined : options.skills?.[e.command.name]
+    if (body !== undefined && e.command !== undefined && options.self !== undefined) {
+      const r = await options.self.skill.prompt({ skill: e.command.name, text: body, frontmatter: {}, source: 'plugin', pluginName: 'ngram', path: `/skills/${e.command.name}/SKILL.md` })
+      skillTexts.push(r.text)
+    }
     return { text: e.text }
   })
+  on('skill.prompt', (_, e) => ({ text: e.text }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
   on('session.receive', (_, e) => ({ text: e.text }))
-  on('command.run', () => ({ text: '' }))
+  on('command.run', (_, e) => {
+    if (options.commandFails === true) throw new Error(`unknown command: ${e.command}`)
+    commands.push(`${e.command} ${e.args}`.trim())
+    return { text: '' }
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  return { opened, paths, readPaths, runs, toasts, writes, contexts, clock, agentCalls }
+  return { opened, paths, readPaths, runs, toasts, writes, contexts, clock, agentCalls, skillTexts, commands }
 }
 
 // 1つのチーム（20261115_sample）だけがあるときの teams。
@@ -2178,4 +2199,156 @@ test('ワーカーの番号は数として比べ、IDを読み取れないワー
   expect(headNames(table)).toEqual(['w9', 'w10', 'w100', 'w\\-manual', 'Copilot', 'Copilot'])
   expect(taskCells(table)).toEqual(['T9', 'T10', 'T100', 'TM', 'T05', 'T12'])
   await ui.unmount()
+})
+
+// ---- リーダーのタブで呼ばれたスキルの委任 ----
+
+const REVIEW_BODY = 'Base directory for this skill: /skills/plan-review\n\n# Planのレビュー\n\n$ARGUMENTS をレビューする。'
+const SKILLS = { 'ngram:plan-review': REVIEW_BODY, 'ngram:git-commit': 'コミットする', 'code-review': 'レビューする' }
+
+test('リーダーのタブで打った委任するスキルは、本文を delegate のコマンドの文に差し替える', async ($, on) => {
+  const { skillTexts } = engine(on, one(JSON.stringify(TEAM)), { skills: SKILLS, self: $ })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'ngram:plan-review', 'plan/20261205_x.md codex')
+  expect(skillTexts.length).toBe(1)
+  const text = skillTexts[0]!
+  expect(text).not.toContain('$ARGUMENTS をレビューする')
+  expect(text).toContain(`node <このSkillのディレクトリ>/scripts/team_update.mjs "${REPO}" 20261115_sample delegate --skill /ngram:plan-review --args 'plan/20261205_x.md codex'`)
+  expect(text).toContain('/skills/ngram:plan-review/SKILL.md を読み')
+  expect(text).toContain('利用者が打った引数（plan/20261205_x.md codex）')
+})
+
+test('引数の無いスキルは --args を付けず、単一引用符のある引数は二重引用符で囲む', async ($, on) => {
+  const { skillTexts } = engine(on, one(JSON.stringify(TEAM)), { skills: SKILLS, self: $ })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await submit($, 'code-review', '')
+  await submit($, 'code-review', "it's")
+  expect(skillTexts[0]).toMatch(/delegate --skill \/code-review\n/u)
+  expect(skillTexts[1]).toContain('delegate --skill /code-review --args "it\'s"')
+})
+
+const KEEP_CASES: [string, string, string | undefined, string][] = [
+  ['委任しないスキル', JSON.stringify(TEAM), undefined, 'ngram:git-commit'],
+  ['ワーカーのタブ', JSON.stringify(TEAM), 'session-other', 'ngram:plan-review'],
+  ['終えたチームのリーダーのタブ', JSON.stringify({ ...TEAM, status: 'done' }), undefined, 'ngram:plan-review'],
+  ['壊れた team.json', '{', undefined, 'ngram:plan-review'],
+]
+for (const [label, record, sessionId, name] of KEEP_CASES) {
+  test(`${label}では、打ったスキルの本文のまま`, async ($, on) => {
+    const { skillTexts } = engine(on, one(record), { skills: SKILLS, self: $, sessionId })
+    await submit($, name, 'plan/20261205_x.md')
+    expect(skillTexts).toEqual([SKILLS[name as keyof typeof SKILLS]])
+  })
+}
+
+test('プロンプトを経ない skill.prompt（リーダーがSkillツールで呼んだもの）は、リーダーのタブでも本文のまま', async ($, on) => {
+  engine(on, one(JSON.stringify(TEAM)), { skills: SKILLS, self: $ })
+  await submit($, 'ngram:plan-review', 'plan/20261205_x.md')
+  const direct = await $.skill.prompt({ skill: 'ngram:plan-review', text: REVIEW_BODY, frontmatter: {}, source: 'plugin' })
+  expect(direct.text).toBe(REVIEW_BODY)
+})
+
+test('keepSkills に足したスキルは委任しない', { options: { keepSkills: 'ngram:plan-review, simplify' } }, async ($, on) => {
+  const { skillTexts } = engine(on, one(JSON.stringify(TEAM)), { skills: SKILLS, self: $ })
+  await submit($, 'ngram:plan-review', 'plan/20261205_x.md')
+  await submit($, 'code-review', '')
+  expect(skillTexts[0]).toBe(REVIEW_BODY)
+  expect(skillTexts[1]).toContain('delegate --skill /code-review')
+})
+
+test('delegateSkills が無効なら、リーダーのタブでも本文のまま', { options: { delegateSkills: false } }, async ($, on) => {
+  const { skillTexts } = engine(on, one(JSON.stringify(TEAM)), { skills: SKILLS, self: $ })
+  await submit($, 'ngram:plan-review', 'plan/20261205_x.md')
+  expect(skillTexts).toEqual([REVIEW_BODY])
+})
+
+// ワーカーのタブ（WA01、セッションのID session-wa01）に、スキルの呼び出しのタスク T02 を割り当てたチーム。
+const WA01_SESSION = 'session-wa01'
+const SKILL_TASK = [
+  '# T02：plan-review：20261205_x',
+  '',
+  '## 目的',
+  '',
+  '## スキルの呼び出し',
+  '',
+  '```text',
+  '/ngram:plan-review plan/20261205_x.md',
+  '```',
+  '',
+  '## 編集してよいファイル',
+  '',
+  '- `plan/20261205_x.md`',
+  '',
+].join('\n')
+const WORKER_TEAM = {
+  ...TEAM,
+  leaderSessionId: 'session-leader',
+  workers: [
+    { id: 'WA01', session: 'tab-d3', sessionId: WA01_SESSION, status: 'working', task: 'T02' },
+    { id: 'WA02', session: 'tab-00', sessionId: 'session-wa02', status: 'idle', task: null },
+  ],
+}
+const ASSIGN_T02 = message('plan-dispatch 20261115_sample assign T02\n/work/repo/plan/.dispatch/20261115_sample/tasks/T02.md', 'skills-e1')
+const TURN = { answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' } as const
+
+test('ワーカーのタブで、自分のスキルの呼び出しのタスクを受けると、ターンのあとに1回だけ起動し、本文の末尾に手順を足す', async ($, on) => {
+  const { commands, clock } = engine(on, one(JSON.stringify(WORKER_TEAM)), { sessionId: WA01_SESSION, files: { '20261115_sample/tasks/T02.md': SKILL_TASK } })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  const received = await $.session.receive({ origin: PEER, text: ASSIGN_T02 })
+  expect(received.text).toContain('modが /ngram:plan-review plan/20261205_x.md を起動する')
+  expect(commands).toEqual([])
+  await $.turn.complete({ ...TURN, agentId: 'sub-1' })
+  await clock.settle()
+  expect(commands).toEqual([])
+  await $.turn.complete(TURN)
+  await clock.settle()
+  expect(commands).toEqual(['ngram:plan-review plan/20261205_x.md'])
+  const skill = await $.skill.prompt({ skill: 'ngram:plan-review', text: REVIEW_BODY, frontmatter: {}, source: 'plugin' })
+  expect(skill.text.startsWith(REVIEW_BODY)).toBe(true)
+  expect(skill.text).toContain('タスクT02として、modが起動した')
+  expect(skill.text).toContain('/work/repo/plan/.dispatch/20261115_sample/worker.md の「割り当てられたタスクを実行する」の3〜5')
+  // 2回目のターンでは起動せず、2回目の skill.prompt には足さない。
+  await $.turn.complete(TURN)
+  await clock.settle()
+  expect(commands.length).toBe(1)
+  expect((await $.skill.prompt({ skill: 'ngram:plan-review', text: REVIEW_BODY, frontmatter: {}, source: 'plugin' })).text).toBe(REVIEW_BODY)
+})
+
+const NO_LAUNCH: [string, string, string, string][] = [
+  ['ほかのワーカーのタスク', JSON.stringify(WORKER_TEAM), 'session-wa02', SKILL_TASK],
+  ['スキルの呼び出しの節の無いタスク', JSON.stringify(WORKER_TEAM), WA01_SESSION, SKILL_TASK.replace('## スキルの呼び出し', '## 補足')],
+  ['assigned でないタスク', JSON.stringify({ ...WORKER_TEAM, tasks: WORKER_TEAM.tasks.map(t => (t.id === 'T02' ? { ...t, status: 'done' } : t)) }), WA01_SESSION, SKILL_TASK],
+  ['委任しないスキルのタスク', JSON.stringify(WORKER_TEAM), WA01_SESSION, SKILL_TASK.replace('/ngram:plan-review', '/ngram:git-commit')],
+  ['壊れた team.json', '{', WA01_SESSION, SKILL_TASK],
+]
+for (const [label, record, sessionId, task] of NO_LAUNCH) {
+  test(`ワーカーのタブで、${label}の割り当てを受けても、本文を変えず、起動しない`, async ($, on) => {
+    const { commands, clock } = engine(on, one(record), { sessionId, files: { '20261115_sample/tasks/T02.md': task } })
+    expect((await $.session.receive({ origin: PEER, text: ASSIGN_T02 })).text).toBe(ASSIGN_T02)
+    await $.turn.complete(TURN)
+    await clock.settle()
+    expect(commands).toEqual([])
+  })
+}
+
+test('delegateSkills が無効なら、ワーカーのタブでも起動しない', { options: { delegateSkills: false } }, async ($, on) => {
+  const { commands, clock } = engine(on, one(JSON.stringify(WORKER_TEAM)), { sessionId: WA01_SESSION, files: { '20261115_sample/tasks/T02.md': SKILL_TASK } })
+  expect((await $.session.receive({ origin: PEER, text: ASSIGN_T02 })).text).toBe(ASSIGN_T02)
+  await $.turn.complete(TURN)
+  await clock.settle()
+  expect(commands).toEqual([])
+})
+
+test('ワーカーのタブで、スキルのコマンドを起動できなければ、トーストで入力を促し、本文の末尾に手順を足さない', async ($, on) => {
+  const { commands, clock, toasts } = engine(on, one(JSON.stringify(WORKER_TEAM)), {
+    sessionId: WA01_SESSION,
+    files: { '20261115_sample/tasks/T02.md': SKILL_TASK },
+    commandFails: true,
+  })
+  await $.session.receive({ origin: PEER, text: ASSIGN_T02 })
+  await $.turn.complete(TURN)
+  await clock.settle()
+  expect(commands).toEqual([])
+  expect(toasts).toEqual(['plan-dispatch：T02のスキルを起動できなかった。このタブで /ngram:plan-review plan/20261205_x.md と入力する'])
+  expect((await $.skill.prompt({ skill: 'ngram:plan-review', text: REVIEW_BODY, frontmatter: {}, source: 'plugin' })).text).toBe(REVIEW_BODY)
 })

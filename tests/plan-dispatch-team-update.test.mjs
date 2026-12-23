@@ -1422,3 +1422,95 @@ test("new --assign auto：作ったタスクを、関係するタスクを終え
   assert.equal(team(root).tasks[1].sessionId, "s2");
   clean(root);
 });
+
+// ---- delegate ----
+
+const delegate = (root, extra = [], { cwd } = {}) => {
+  const r = spawnSync(process.execPath, [SCRIPT, root, TEAM_ID, "delegate", ...extra], { encoding: "utf8", cwd, env: { ...process.env, CLAUDE_CONFIG_DIR: NO_CONFIG } });
+  const lines = r.stdout.split("\n").filter(Boolean);
+  return { ...r, json: r.status === 0 ? JSON.parse(lines[0]) : null, message: lines.slice(1) };
+};
+
+test("delegate：同じ引数なら同じタスクを作り、plan-review は Plan と履歴のディレクトリを編集してよいファイルにする", () => {
+  const made = [];
+  for (let i = 0; i < 2; i++) {
+    const root = setup({ workers: [worker("WA01")] });
+    const r = delegate(root, ["--skill", "/ngram:plan-review", "--args", "plan/20261205_x.md codex", "--goal", "planned"]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual([r.json.op, r.json.task, r.json.worker, r.json.goal], ["delegate", "T01", "WA01", "planned"]);
+    assert.equal(r.message[0], `plan-dispatch ${TEAM_ID} assign T01`);
+    const t = T(root, "T01");
+    assert.deepEqual([t.title, t.problem, t.approach], ["plan-review：20261…", "リーダーのタブで/ngram:plan-reviewが呼ばれた", "ワーカーで/ngram:plan-reviewを実行する"]);
+    const md = readFileSync(r.json.file, "utf8");
+    assert.match(md, /## スキルの呼び出し\n\n```text\n\/ngram:plan-review plan\/20261205_x\.md codex\n```/u);
+    assert.match(md, /## 編集してよいファイル\n\n- `plan\/20261205_x\.md`\n- `plan\/\.reviews\/20261205_x\/`\n/u);
+    made.push(md);
+    clean(root);
+  }
+  assert.equal(made[0], made[1]);
+});
+
+test("delegate：表に無いスキルは編集してよいファイルを書かずに notice で知らせ、引数が無くても作る", () => {
+  const root = setup({ workers: [worker("WA01")] });
+  const r = delegate(root, ["--skill", "code-review"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.json.goal, "merged");
+  assert.match(r.json.notice, /code-reviewの編集してよいファイルは決めていない/u);
+  assert.equal(T(root, "T01").title, "code-review");
+  const md = readFileSync(r.json.file, "utf8");
+  assert.match(md, /```text\n\/code-review\n```/u);
+  assert.match(md, /## 編集してよいファイル\n\nこのスキルの編集するファイルは/u);
+  clean(root);
+});
+
+test("delegate：委任しないスキルは、呼び出し名の形によらず終了コード2で、何も作らない", () => {
+  for (const skill of ["/ngram:git-commit", "git-commit:git-commit", "git-commit", "plan-dispatch", "anthropic-skills:plan-dispatch", "/ship", "loop"]) {
+    const root = setup({ workers: [worker("WA01")] });
+    const r = delegate(root, ["--skill", skill]);
+    assert.equal(r.status, 2, skill);
+    assert.match(r.stderr, /委任しない/u);
+    assert.deepEqual(readdirSync(tasksDir(root)), []);
+    assert.deepEqual(team(root).tasks, []);
+    clean(root);
+  }
+});
+
+test("delegate：作業ディレクトリから見た相対パスの引数を、ルートからのパスに直す", () => {
+  const root = setup({ workers: [worker("WA01")] });
+  mkdirSync(join(root, "plan"), { recursive: true });
+  writeFileSync(join(root, "plan", "20261205_x.md"), "# x\n");
+  const r = delegate(root, ["--skill", "ngram:plan-review", "--args", "\"20261205_x.md\" --x", "--goal", "planned"], { cwd: join(root, "plan") });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.json.notice, /ルートからのパスに直した/u);
+  const md = readFileSync(r.json.file, "utf8");
+  assert.match(md, /\n\/ngram:plan-review "plan\/20261205_x\.md" --x\n/u);
+  assert.match(md, /- `plan\/20261205_x\.md`/u);
+  clean(root);
+});
+
+test("delegate：Copilotのワーカーには割り当てず、assign でも止める。選べるワーカーがいなければ未割り当てで作り、waiting に理由を出す", () => {
+  const root = setup({ workers: [worker("WA01", { session: "copilot" })] });
+  const no = delegate(root, ["--skill", "simplify", "--assign", "WA01"]);
+  assert.equal(no.status, 2);
+  assert.match(no.stderr, /Copilotのワーカー/u);
+  assert.deepEqual(readdirSync(tasksDir(root)), []);
+  const r = delegate(root, ["--skill", "simplify"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.json.worker, "");
+  assert.match(r.json.waiting, /Copilotのワーカーは自動では選ばない/u);
+  assert.deepEqual(r.message, []);
+  assert.equal(T(root, "T01").status, "pending");
+  const a = up(root, "assign", "T01", "WA01");
+  assert.equal(a.status, 2);
+  assert.match(a.stderr, /スキルの呼び出しのタスク/u);
+  clean(root);
+});
+
+test("delegate：--skill が無いか、--args が複数行なら終了コード1か2で止める", () => {
+  const root = setup({ workers: [worker("WA01")] });
+  assert.equal(delegate(root, []).status, 1);
+  assert.equal(delegate(root, ["--skill", "simplify", "--assign", "auto"]).status, 1);
+  assert.equal(delegate(root, ["--skill", "simplify", "--args", "a\nb"]).status, 2);
+  assert.deepEqual(team(root).tasks, []);
+  clean(root);
+});

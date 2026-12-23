@@ -752,3 +752,27 @@ test("進捗のペインの節が、報告の記録、リマインド、Askの�
   assert.match(pane, /プロンプトの文脈に添える/u);
   assert.match(section(skill, "チームのファイル"), /reports\/ +← 届いた報告/u);
 });
+
+test("リーダーのタブで呼ばれたスキルを delegate で委任し、委任しないスキルの一覧が SKILL.md、team_file.mjs、mod で一致する", async () => {
+  const body = section(skill, "リーダーのタブで呼ばれたスキル");
+  assert.match(body, /team_update\.mjs <ルート> <チームID> delegate --skill/u);
+  assert.match(body, /リーダーで実行して/u);
+  assert.match(body, /Copilotのワーカーに割り当てない/u);
+  assert.match(section(skill, "守る決まり"), /「リーダーのタブで呼ばれたスキル」/u);
+  assert.match(section(skill, "進捗のペイン（mod）"), /delegateSkills/u);
+  const { KEEP_SKILLS } = await import("../plan-dispatch/scripts/team_file.mjs");
+  const mod = read(ROOT, "mods", "plan-dispatch-view", "hooks", "register.tsx");
+  const modList = mod.match(/^const KEEP_SKILLS = \[(.*)\]$/mu)?.[1];
+  assert.ok(modList, "mod に KEEP_SKILLS が無い");
+  assert.deepEqual(modList.split(",").map((s) => s.trim().replace(/^'|'$/gu, "")), KEEP_SKILLS);
+  const listed = section(skill, "リーダーのタブで呼ばれたスキル").split("委任は、次の順に行う")[0];
+  for (const name of KEEP_SKILLS) assert.match(listed, new RegExp(`\`${name}\``, "u"), `SKILL.md の委任しないスキルに ${name} が無い`);
+});
+
+test("task.md にスキルの呼び出しの節の注記があり、worker.md にスキルの呼び出しのタスクの手順（modが無いときを含む）がある", () => {
+  assert.match(task, /「## スキルの呼び出し」の節は、記録のスクリプトの delegate だけが/u);
+  const body = section(worker, "スキルの呼び出しのタスク");
+  assert.match(body, /スキルを自分で呼ばずにターンを終える/u);
+  assert.match(body, /Skillツールで、その呼び出し名と引数のスキルを呼ぶ/u);
+  assert.match(body, /このタブで入力するよう利用者に頼んで/u);
+});

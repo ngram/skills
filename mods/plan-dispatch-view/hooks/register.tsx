@@ -991,9 +991,103 @@ async function openPane($: EngineInterface): Promise<boolean> {
   return placed.isPlaced
 }
 
+// ---- リーダーのタブで呼ばれたスキルの委任（plan-dispatch の SKILL.md の「リーダーのタブで呼ばれたスキル」） ----
+
+// 委任しないスキル（Skill の名前）。plan-dispatch/scripts/team_file.mjs の KEEP_SKILLS と同じにする（tests/plan-dispatch.test.mjs が一致を確かめる）。
+const KEEP_SKILLS = ['plan-dispatch', 'git-commit', 'ship', 'ship-local', 'steward', 'update-config', 'keybindings-help', 'fewer-permission-prompts', 'loop', 'schedule']
+// 呼び出し名（ngram:plan-review）から、Skill の名前（最後のコロンの後ろ）を取り出す。
+const skillNameOf = (invoked: string) => invoked.trim().replace(/^\//u, '').split(':').at(-1) ?? ''
+// 設定 keepSkills（空白か「,」で区切った呼び出し名か Skill の名前）を、Skill の名前の一覧にする。
+const keepListOf = (v: unknown): string[] =>
+  typeof v === 'string' ? v.split(/[\s,、]+/u).filter(s => s !== '').map(skillNameOf) : []
+
+// タスクのファイルの「## スキルの呼び出し」の節の、最初のコードブロックの「/名前 引数」の行。team_file.mjs の skillCallOf と同じ読み方。
+function skillCallOf(markdown: string): { command: string; args: string } | null {
+  const lines = markdown.replace(/\r\n/gu, '\n').split('\n')
+  const s = lines.findIndex(l => /^## スキルの呼び出し\s*$/u.test(l))
+  if (s === -1) return null
+  let fence = false
+  for (const line of lines.slice(s + 1)) {
+    if (/^## /u.test(line)) return null
+    if (/^\s*`{3,}/u.test(line)) {
+      if (fence) return null
+      fence = true
+      continue
+    }
+    const m = fence ? line.match(/^\/(\S+)(?:\s+(.*?))?\s*$/u) : null
+    if (m !== null) return { command: m[1]!, args: m[2] ?? '' }
+  }
+  return null
+}
+
+// 引数をコマンドの1語として渡す。単一引用符が無ければ単一引用符で囲み、あれば二重引用符で囲む。
+const quoteShell = (s: string) => (s.includes("'") ? quoteArg(s) : `'${s}'`)
+
+// 委任するスキルの呼び出し：呼び出し名（先頭の / を除く）、引数、チームID、ルート。
+type Delegation = { command: string; args: string; teamId: string; root: string }
+// ワーカーのタブで起動する、スキルの呼び出しのタスク。
+type Launch = Delegation & { taskId: string }
+
+// リーダーのタブで、利用者が打った委任するスキル。prompt.submit で覚え、その next の中で発生する skill.prompt で本文を差し替える。
+let delegating: Delegation | null = null
+
+// リーダーのタブで、委任するスキルの本文の代わりにリーダーのClaudeに渡す文。
+function delegateText(d: Delegation, path: string): string {
+  const args = d.args === '' ? '' : ` --args ${quoteShell(d.args)}`
+  return [
+    `plan-dispatch（チーム${d.teamId}）：利用者が、このリーダーのタブでスキル /${d.command} を呼んだ。plan-dispatchの決まりで、リーダーはこのスキルの手順を自分で実行せず、ワーカーに委任する。modが、スキルの本文をこの文に差し替えた。`,
+    '次のコマンドを実行する（<このSkillのディレクトリ>は、plan-dispatchのSkillのディレクトリ）。',
+    '',
+    `node <このSkillのディレクトリ>/scripts/team_update.mjs ${quoteArg(d.root)} ${d.teamId} delegate --skill /${d.command}${args}`,
+    '',
+    '- 終了コード0で、出力にメッセージ（2行目と3行目）があれば、SKILL.mdの「進行中のチームへのタスクの追加」と同じく、担当のワーカーにSendMessageで送る。利用者には、タスクIDと、どのワーカーのタブを見ればよいかを伝える',
+    '- 終了コード0で、出力の worker が空なら、waiting の理由を利用者に示し、今のタスクが終わるのを待つか、タブを足すかを尋ねる',
+    '- 終了コード2なら、理由を利用者に示し、判断を待つ',
+    '',
+    `利用者が「リーダーで実行して」と明示したときだけ、${path} を読み、その手順を実行してよい。そのときは、本文の $ARGUMENTS を、利用者が打った引数（${d.args === '' ? 'なし' : d.args}）に置き換える。`,
+  ].join('\n')
+}
+
+// ワーカーのタブで、割り当てを受けたスキルの呼び出しのタスク。session.receive で予約し、turn.complete で起動する。
+// $.command.run は、ターンを待つフック（session.receive、prompt.submit）の中で呼ぶとエンジンが拒否するため。
+let launch: Launch | null = null
+// 起動したスキル。続く skill.prompt で、本文の末尾に終えたあとの手順を足す。
+let launched: Launch | null = null
+
+const ASSIGN_LINE = /^plan-dispatch (\S+) assign (T\d+)\s*$/u
+
+// 届いたメッセージが、このタブのワーカーへのスキルの呼び出しのタスクの割り当てなら、そのタスクを返す。
+// 送り主はメッセージから確かめられないので、リーダーだけが書く team.json で確かめる。
+async function assignedSkill($: EngineInterface, body: string, keep: string[]): Promise<Launch | null> {
+  const line = body.split(/\r?\n/u).map(l => l.trim()).find(l => ASSIGN_LINE.test(l))
+  if (line === undefined) return null
+  const [, teamId, taskId] = ASSIGN_LINE.exec(line)!
+  if (!TEAM_ID.test(teamId!)) return null
+  const self = await $.session.id().catch(() => '')
+  if (self === '') return null
+  const base = await dispatchDir($)
+  const record = await readRecord($, `${base}/${teamId}/team.json`)
+  if (record === null || record.status !== 'active') return null
+  const workers = (Array.isArray(record.workers) ? record.workers : []) as Record<string, unknown>[]
+  const tasks = (Array.isArray(record.tasks) ? record.tasks : []) as Record<string, unknown>[]
+  const task = tasks.find(t => typeof t === 'object' && t !== null && t.id === taskId)
+  if (task === undefined || task.status !== 'assigned') return null
+  const worker = workers.find(w => typeof w === 'object' && w !== null && w.id === task.worker)
+  // join のときのセッションのIDか、割り当てたときに記録した今のセッションのID（/clear のあとは変わる）で、このタブを見分ける。
+  if (worker === undefined || worker.session === COPILOT_SESSION || (worker.sessionId !== self && task.sessionId !== self)) return null
+  const markdown = await $.fs.read(`${base}/${teamId}/tasks/${taskId}.md`).catch(() => null)
+  const call = markdown === null ? null : skillCallOf(markdown)
+  if (call === null) return null
+  const name = skillNameOf(call.command)
+  if (KEEP_SKILLS.includes(name) || keep.includes(name)) return null
+  return { ...call, teamId: teamId!, taskId: taskId!, root: rootOf(base) }
+}
+
 export const register: Register = (on, options) => {
   const autoOpen = options.autoOpen !== false
   const doneLimit = limitOf(options.doneLimit)
+  const delegateSkills = options.delegateSkills !== false
+  const keepSkills = keepListOf(options.keepSkills)
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -1028,19 +1122,90 @@ export const register: Register = (on, options) => {
       }
     }
 
+    // リーダーのタブで、利用者が委任するスキルを打ったら覚える。スキルの本文は、この next の中の skill.prompt で差し替える。
+    // next が終わったら消す。リーダーがあとでSkillツールで同じスキルを呼んでも、差し替えないようにするため。
+    delegating = null
+    if (delegateSkills && name !== undefined && e.origin?.kind !== 'plugin') {
+      const skill = skillNameOf(name)
+      if (!SKILL_NAME.test(name) && !KEEP_SKILLS.includes(skill) && !keepSkills.includes(skill)) {
+        try {
+          const base = await dispatchDir($)
+          const found = await leaderTeam($, base, await $.session.id().catch(() => ''))
+          if (found !== null) delegating = { command: name.replace(/^\//u, ''), args: (e.command?.args ?? '').trim(), teamId: found.id, root: rootOf(base) }
+        } catch {
+          // 読めなければ委任せず、SKILL.md の決まりに任せる。
+        }
+      }
+    }
+
     // リーダーのタブでは、どのプロンプト（利用者の入力、ワーカーのメッセージ、通知）にも、記録の状況と決まりの念押しを足す。
     // 読めなくても、プロンプトは止めない。
     const context = await leaderContext($).catch(() => null)
-    return next(context === null ? e : { ...e, context: [...(e.context ?? []), context] })
+    try {
+      return await next(context === null ? e : { ...e, context: [...(e.context ?? []), context] })
+    } finally {
+      delegating = null
+    }
+  })
+
+  // リーダーのタブ：覚えたスキルの本文を、委任の指示の文に差し替える。
+  // ワーカーのタブ：modが起動したスキルの本文の末尾に、終えたあとの手順を足す。
+  on('skill.prompt', async ($, e, next) => {
+    if (delegating !== null && e.skill === delegating.command) {
+      const d = delegating
+      delegating = null
+      return next({ ...e, text: delegateText(d, e.path ?? `/${d.command} のスキルの SKILL.md`) })
+    }
+    if (launched !== null && e.skill === launched.command) {
+      const l = launched
+      launched = null
+      const footer = [
+        '',
+        '---',
+        '',
+        `plan-dispatch（チーム${l.teamId}）：このスキルは、タスク${l.taskId}として、modが起動した。`,
+        `スキルの手順を終えたら、${l.root}/${DIR}/${l.teamId}/worker.md の「割り当てられたタスクを実行する」の3〜5（確認の方法、結果の節、報告）を行う。`,
+        'スキルが利用者に確かめを求めたら、このタブで利用者に尋ねる。リーダーには送らない。',
+      ].join('\n')
+      return next({ ...e, text: `${e.text}${footer}` })
+    }
+    return next(e)
   })
 
   // リーダーのタブに届いた報告を、Claudeが処理する前に reports/ に残す。書けなくても、配達はそのまま進める。
+  // ワーカーのタブに届いた、スキルの呼び出しのタスクの割り当ては、スキルの起動を予約し、本文に一言を足す。
   on('session.receive', async ($, e, next) => {
     if (REPORT_ORIGINS.has(e.origin.kind) && typeof e.text === 'string') {
       await recordReport($, e.text).catch(() => null)
+      if (delegateSkills) {
+        const found = await assignedSkill($, e.text, keepSkills).catch(() => null)
+        if (found !== null) {
+          launch = found
+          const line = found.args === '' ? `/${found.command}` : `/${found.command} ${found.args}`
+          const note = `\n\n（plan-dispatch-view の mod：このターンが終わったあとに、modが ${line} を起動する。このターンでは、タスクのファイルを読むだけにし、スキルを自分で呼ばずにターンを終える。）`
+          return next({ ...e, text: `${e.text}${note}` })
+        }
+      }
     }
 
     return next(e)
+  })
+
+  // ワーカーのタブ：予約したスキルを、ターンが終わってから起動する。起動できなければ、利用者にコマンドを打つよう知らせる。
+  // サブエージェントのターン（agentId がある）では起動しない。
+  on('turn.complete', async ($, e, next) => {
+    const result = await next(e)
+    if (launch !== null && e.agentId === undefined) {
+      const l = launch
+      launch = null
+      launched = l
+      const line = l.args === '' ? `/${l.command}` : `/${l.command} ${l.args}`
+      void $.command.run({ command: l.command, args: l.args }).catch(() => {
+        launched = null
+        void $.ui.toast(`plan-dispatch：${l.taskId}のスキルを起動できなかった。このタブで ${line} と入力する`)
+      })
+    }
+    return result
   })
 
   on('ui.close', async ($, e, next) => {

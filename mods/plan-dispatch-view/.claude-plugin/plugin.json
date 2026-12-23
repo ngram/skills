@@ -1,7 +1,7 @@
 {
   "name": "plan-dispatch-view",
-  "version": "0.5.12",
-  "description": "plan-dispatchのチームの進捗（ワーカーとタスクの状態、タスクの問題・対応方針・実装状況、全体の進み具合）と、利用者の判断待ちと、ToDoと、終わったタスク（Done）を表示するペイン。plan/.dispatch/のteam.jsonとtodo.jsonを数秒ごとに読んで表示し、リーダーのタブでは、届いた報告をreports/に記録し、未記録の報告と判断待ちをプロンプトごとにリマインドする。",
+  "version": "0.5.13",
+  "description": "plan-dispatchのチームの進捗（ワーカーとタスクの状態、タスクの問題・対応方針・実装状況、全体の進み具合）と、利用者の判断待ちと、ToDoと、終わったタスク（Done）を表示するペイン。plan/.dispatch/のteam.jsonとtodo.jsonを数秒ごとに読んで表示し、リーダーのタブでは、届いた報告をreports/に記録し、未記録の報告と判断待ちをプロンプトごとにリマインドする。チームが進行中のリーダーのタブで呼んだスキルは、本文を委任の指示に差し替えてワーカーに任せ、ワーカーのタブで起動する（設定delegateSkillsで止められる）。",
   "author": { "name": "ngram" },
   "license": "MIT",
   "types": "./types/index.d.ts",
@@ -11,6 +11,18 @@
       "title": "Open automatically",
       "description": "/plan-dispatch を呼んだときに、進捗のペインを開く",
       "default": true
+    },
+    "delegateSkills": {
+      "type": "boolean",
+      "title": "Delegate skills",
+      "description": "チームが進行中のリーダーのタブで利用者がスラッシュコマンドで呼んだスキルを、ワーカーに委任する。リーダーのタブではスキルの本文を委任の指示に差し替え、ワーカーのタブでは割り当てられたスキルを起動する",
+      "default": true
+    },
+    "keepSkills": {
+      "type": "string",
+      "title": "Skills kept in the leader",
+      "description": "委任せずにリーダーのタブで実行するスキルの名前（空白か「,」で区切る）。git-commitやplan-dispatchなど、決まった一覧に足す",
+      "default": ""
     },
     "doneLimit": {
       "type": "number",
