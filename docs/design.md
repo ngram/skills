@@ -6,7 +6,7 @@ zipを展開した3つのSkillを、1つのGitHubリポジトリ（`ngram/skills
 ## 収録したSkill
 
 | Skill | ファイル | 作者・ライセンス | 実行に必要なもの |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `git-commit` | `SKILL.md`、`scripts/check_message.mjs`、`scripts/check_draft.mjs`、`scripts/check_staged.mjs`、`scripts/pr_draft.mjs`、`scripts/skill_paths.mjs`、`assets/gitmessage` | ngram・MIT | git、Node.js 18以降。スペルの確認には`spell-check`、秘密情報の検査には`repo-privacy-audit` |
 | `spell-check` | `SKILL.md`、`scripts/check_spelling.mjs` | ngram・MIT | Node.js 18以降、typos。ステージした内容の確認にはgit |
 | `japanese-tech-writing` | `SKILL.md`、`scripts/fix_spacing.mjs`、`LICENSE.txt`、`LICENSE-MIT.txt` | keiichiro shikano・Unlicense（ngram/skillsで足した部分はngram・MIT） | なし（スクリプトにはNode.js 18以降） |
@@ -19,7 +19,7 @@ zipを展開した3つのSkillを、1つのGitHubリポジトリ（`ngram/skills
 Skillのほかに、mod（Claude Codeの画面に表示を足すフックモジュールのプラグイン）を1つ収録している。
 
 | mod | ファイル | 作者・ライセンス | 実行に必要なもの |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `plan-dispatch-view` | `mods/plan-dispatch-view/`の`.claude-plugin/plugin.json`、`hooks/hooks.json`、`hooks/register.tsx`、`types/index.d.ts` | ngram・MIT | Claude Code。VS Code拡張で表示するときは2.1.299以降 |
 
 `japanese-tech-writing`は、gist（`fd287c3133457c4fd8f5601d34aa817d`）のコミット`8f2d576`の内容に、日本語と英数字の間の空白の節とスクリプトを足したものである（「各Skillに加えた変更」の節）。
@@ -40,7 +40,7 @@ zipに入っていたこのgistのクローン（`.git`）は収録していな�
 どの経路も、リポジトリ直下の`<name>/SKILL.md`を1つのSkillとして扱う。
 
 | 経路 | 利用者の操作 | リポジトリ側に要るもの |
-|---|---|---|
+| --- | --- | --- |
 | Claude Code（プラグイン） | `/plugin marketplace add ngram/skills`のあと`/plugin install <name>@ngram-skills` | `.claude-plugin/marketplace.json` |
 | claude.ai（Cowork・クラウドセッション） | リリースに添付した`<name>.skill`を、セッションのファイルのカードの「Save skill」か、claude.aiのCustomize > Skillsのアップロードで入れる | リリースへの`.skill`の添付（`release.yml`、`release-assets.yml`） |
 | GitHub CLI（gh 2.90以降） | `gh skill install ngram/skills <name> --agent claude-code --scope user` | `<name>/SKILL.md`。検索には`agent-skills`トピック、版の固定にはGitHub Release |
@@ -66,7 +66,7 @@ ZIPは添付しない。理由は次のとおり。
 
 ## リポジトリの構成
 
-```
+```text
 .
 ├── .claude-plugin/
 │   └── marketplace.json        生成する。Claude Code・Claude Desktop向けのカタログ
@@ -254,6 +254,21 @@ ZIPは添付しない。理由は次のとおり。
   - Codexでレビューするときに、今のフォルダがgitのリポジトリでなければ、レビューする側を選ぶときに`git init -b main`を実行するようにした。Codexは、gitのリポジトリの外では「Not inside a trusted directory」と示して止まり、作ったばかりでまだ`git init`していないフォルダのPlanをレビューできなかったため。Codexの`--skip-git-repo-check`で確かめを外す方法は採らず、`git-commit`と同じく`git init -b main`で作る。Claudeでレビューするときは、リポジトリが無くても動くので作らない
 - 前の版ではclaude.aiのサポート外（`metadata`の`claude-ai: unsupported`）だったが、その印を外した。claude.aiに入れると、クラウドセッションに同期され、`/plan-review:plan-review`（2026-12-16より前の同期では`/anthropic-skills:plan-review`）で呼べる。claude.aiのチャットでは、Bashと`codex`・`claude`のコマンドが無いので動かない（`compatibility`に書いた）
 
+### Markdownの形の確認（plan-create、plan-review、readme-writing）
+
+3つのSkillは、書いたMarkdown（Plan、`rNN_triage.md`、READMEと移した先の文書）に`scripts/check_markdown.mjs --fix`を実行する。markdownlintをCIやエディターで使う利用者のリポジトリで、Skillが書いたファイルに毎回指摘が出て、利用者が手で直すことになっていたためである。指摘の多くは、plan-createのPlanの雛形の見出しの直後に空行が無いことと、plan-reviewの仕分けの雛形の表の区切りの行が`|---|`であることから来ていたので、雛形もあわせて直した。
+
+- スクリプトが直すのは、markdownlintの規則のうち、文の意味によらず決まるもの（MD012、MD022、MD031、MD032、MD047、MD058と、MD060のうち表の区切りの行）に限る。コードブロックの言語（MD040）と裸のURL（MD034）は、中身や文の中での役割を読んで決める必要があるので、スクリプトは示すだけにし、モデルが直す
+- 行の長さ（MD013）は扱わない。段落の途中で改行すると、GitHubの`.md`の表示で、改行の位置に空白が入る（GitHubの変換結果とEdge 159で確かめた）。日本語の文は単語の間に空白が無いので、折り返すと文の途中に空白が入る
+- 番号付きの箇条書きの番号（MD029）と、インラインコードの中の空白（MD038）は扱わない。`markdownlint-cli2 --fix`で試したところ、MD029は途中に別の箇条書きを挟んだ番号を1から振り直し、本文の番号の参照がずれた。MD038は`` `feat: ` ``の、書式に必要な空白を消した
+- 1行目が最上位の見出しであること（MD041）は扱わない。PRの本文や報告のように、見出しの途中から始まる断片を書くことがある
+- レビューする側の応答（`rNN_review.md`）には実行しない。次の回のプロンプトにそのまま添付する記録で、形を直すと添付の内容が変わる
+- 利用者のリポジトリの直下にmarkdownlint-cli2の設定があり、直下の`node_modules`に本体が入っていれば、同梱の規則の代わりにそれで検査する。`git-commit`の`check_draft.mjs`がtextlintを扱うのと同じく、自分では入れない。`package.json`の`markdownlint-cli2`のキーは、markdownlint-cli2が自分では読まないので、`--config package.json --configPointer /markdownlint-cli2`で渡す
+- markdownlint-cli（`.markdownlintrc`）の設定は読まない。markdownlint-cli2は`.markdownlintrc`を読まず、対応する本体を2つにすると、設定の探し方も2通りになる
+- markdownlintの自動修正は、上のMD029とMD038で文の意味を変えることがある。リポジトリのmarkdownlint-cli2で直したときは、スクリプトが変わった行を示し、モデルがその2つを元に戻す
+- 依存パッケージ無しで動かすため、CommonMarkの完全な解析器は書かず、行ごとに読む見分け方にした。見分け方が本物のmarkdownlintと食い違わないかは、CIで、修正後の見本（`tests/fixtures/markdown/fixed/`）をmarkdownlint-cli2 0.25.0にかけて確かめる。設定は、リポジトリの直下の`.markdownlint.json`（MD013、MD029、MD038、MD041を無効にしたもの）を使う
+- Skillは1つずつ別にインストールされるので、スクリプトはplan-createのものを元にして、plan-reviewとreadme-writingにファイルごとコピーした。一致は`tests/copies.test.mjs`の`FILE_COPIES`で確かめる
+
 ### japanese-tech-writing
 
 - 取り込み元の行は、frontmatterの`license`を除いて変えていない（「ライセンス」の節）。出典は`japanese-tech-writing/README.md`の手書きの部分に書いた
@@ -384,7 +399,8 @@ GitHubのリリースをclaude.aiに知らせる仕組みも、自動で入れ�
 pushとプルリクエストで`.github/workflows/skills.yml`が次を実行する。
 
 - `node scripts/sync-skills.mjs --check`
-- `node --test tests/*.test.mjs`（`check_message.mjs`、`check_draft.mjs`、`check_staged.mjs`、`pr_draft.mjs`、`check_spelling.mjs`、`fix_spacing.mjs`、`scan.mjs`、`package-skills.mjs`、`check-skill-updates.mjs`の動作確認と、`check_message.mjs`のコピーの一致の確認）。`check_spelling.mjs`のテストのために、typos 1.51.1を`pip`で入れ、`REQUIRE_TYPOS=1`を設定する
+- `node --test tests/*.test.mjs`（`check_message.mjs`、`check_draft.mjs`、`check_staged.mjs`、`pr_draft.mjs`、`check_spelling.mjs`、`fix_spacing.mjs`、`scan.mjs`、`package-skills.mjs`、`check-skill-updates.mjs`、`check_markdown.mjs`の動作確認と、コピーの一致の確認）。`check_spelling.mjs`のテストのために、typos 1.51.1を`pip`で入れ、`REQUIRE_TYPOS=1`を設定する
+- `npx --yes markdownlint-cli2@0.25.0 "tests/fixtures/markdown/fixed/*.md"`（「Markdownの形の確認」）
 - `claude plugin validate .`
 - `claude plugin validate mods/<name>`と`claude plugin test mods/<name>`（modごと）
 - `gh skill publish --dry-run`

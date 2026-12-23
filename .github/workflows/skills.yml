@@ -32,6 +32,9 @@ jobs:
         env:
           REQUIRE_TYPOS: "1"
         run: node --test tests/*.test.mjs
+      # Skill に同梱の check_markdown.mjs が直した見本を、本物の markdownlint で確かめる。設定はリポジトリの直下の .markdownlint.json を使う。
+      - name: Lint fixed Markdown samples with markdownlint-cli2
+        run: npx --yes markdownlint-cli2@0.25.0 "tests/fixtures/markdown/fixed/*.md"
       # mod の型とテストの道具（claude plugin test）を確かめたバージョンに固定する。release.yml も同じバージョンにそろえる。
       - name: Validate the Claude Code marketplace
         run: npx --yes @anthropic-ai/claude-code@2.1.325 plugin validate .

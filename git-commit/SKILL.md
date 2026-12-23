@@ -74,7 +74,7 @@ license: MIT
 
 ## 書式
 
-```
+```text
 <型>: <内容を体言止めで>
 
 ## 問題
@@ -108,7 +108,7 @@ license: MIT
 - 表示幅72桁以内にし、折り返さない
 
 | 変更の種類 | 終える語 | 英語の動詞 | 例 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 新しいもの（機能、オプション、ファイル、テスト、文書）を足した | 追加 | Add | `feat: git-commitの箇条書きの項目の間の空行の検査ルールの追加` |
 | 正しく動かなかったもの（バグ、誤字、警告）を直した | 修正 | Fix | `fix: plan-reviewのWindowsでCodexがリポジトリを読めない問題の修正` |
 | 本体の変更に合わせて、テスト、コメント、文書を直した | 更新、追記 | Update | `docs: plan-reviewのREADMEのunelevatedの隔離の弱さの追記` |
@@ -127,7 +127,7 @@ license: MIT
 直す前と直したあとの例を示す。
 
 | 直す前 | 直したあと |
-|---|---|
+| --- | --- |
 | `feat: git-commitの、箇条書きの項目の間の空行の検査` | `feat: git-commitの箇条書きの項目の間の空行の検査ルールの追加` |
 | `feat: spell-checkのSkillの追加と、4つのSkillからの綴りの確認` | `feat: spell-check Skillの追加、4Skillでのspell-checkの利用` |
 | `feat: plan-reviewのレビューする側の、CodexとClaudeの切り替え` | `feat: plan-reviewのreviewerでのCodexとClaudeの切り替えサポート` |

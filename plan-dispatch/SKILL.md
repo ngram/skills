@@ -42,7 +42,7 @@ license: MIT
 
 チームごとに、次のファイルを置く。
 
-```
+```text
 <ルート>/plan/.dispatch/<チームID>/
 ├── team.json        ← チームの状態（リーダーだけが、記録のスクリプトで書く）
 ├── worker.md        ← ワーカーの手順（このSkillのassets/worker.mdのコピー）
@@ -553,7 +553,7 @@ Copilotのワーカーがいるときは、`leader`のメッセージを送ら�
 
 `--copilot`で呼ばれたら、VS CodeのChat欄のGitHub Copilot（エージェントのセッション）を、ワーカーに1つ加える。CopilotにはClaude Codeのセッション間のメッセージが無いので、ルートの`plan/.dispatch/copilot/`の受信箱と送信箱のファイルでやり取りする。Copilotの手順は、同じディレクトリの`worker.md`（このSkillの`assets/copilot-worker.md`のコピー）に書いてある。
 
-```
+```text
 <ルート>/plan/.dispatch/copilot/
 ├── worker.md          ← Copilotの手順（assets/copilot-worker.mdのコピー）
 ├── wait_message.mjs   ← 待機のスクリプト（scripts/wait_message.mjsのコピー）
@@ -578,9 +578,11 @@ Copilotのワーカーがいるときは、`leader`のメッセージを送ら�
 
 1. 準備：`plan/.dispatch/copilot/team.json`があれば、チームID`copilot`のチームが、この決まりより前に作られている。そのチームの状態によらず、何も書かずに`--copilot`をやめ、そのチームを終えてからディレクトリを別の名前に移すよう利用者に頼む。上書きすると、そのチームの`worker.md`とタスクのファイルが壊れるため。ほかの進行中のチームが、`session`が`copilot`のワーカーを使っていれば、`--copilot`を断る。どちらでもなければ、`inbox/`、`outbox/`と、それぞれの`done/`を作り、点検のスクリプトを`--prepare --fix --remote`で実行して、`worker.md`、`wait_message.mjs`、`stop_hook.mjs`、`copilot_status.mjs`のコピーを置く。出力の`action`が`user`の項目は、利用者に示す（「セットアップの点検」）。`inbox/`と`outbox/`に残っている前のチームのメッセージは、それぞれの`done/`に移す
 2. 招待：`invite <ワーカーID> copilot`で、`team.json`にCopilotのワーカー（`status`は`invited`、`lastRequest`は`invite`で`answered`は`false`）を書き、受信箱に`invite`（対象はワーカーID、2行目は`worker.md`の絶対パス）を書く。利用者に、Chat欄でCopilotのエージェントのセッションを開き、次の1行の指示を送るよう案内する。送ったあとは、利用者が何も送らなくても、Copilotが参加の報告を書き、割り当てを待つ
+
    ```text
    <ルート>/plan/.dispatch/copilot/worker.md を読み、その手順に従って、plan-dispatchのチーム<チームID>のワーカー<ワーカーID>として受信箱を処理してください。
    ```
+
 3. 待機：送信箱の待機（`wait_message.mjs`で`outbox/`を、上限900秒（15分）で、`--mark`を付けて待つ）を、バックグラウンドのコマンドとして実行する。バックグラウンドのコマンドが終わると、リーダーのセッションが呼び出される。待機は、いつも1つだけ動かす。受信箱に書いたあとと、`lastRequest.answered`が`false`のまま報告を処理し終えたあとに、動いている待機が無ければ始める
 4. 報告の処理：待機が終了コード0で終わったら、出力されたファイルを`outbox/done/`に移してから読む。1行目のチームIDが自分のチームでない報告と、終わったタスク（`done`）への報告の重複と、招待し直したあとの前のセッションの報告（「Copilotのセッションが切れたとき」）は、処理せずに3に戻る。Copilotの担当中のタスクへの`done`か`blocked`は、`lastRequest`に対応しなくても処理する（「割り当てと報告の決まり」の報告の受け付け方）。担当中でないタスクへの報告は、`team.json`を書き換えずに、届いたことを利用者に示す。処理する報告は、Claude Codeのワーカーのメッセージと同じく、リーダーの手順の10〜12で処理する。ただし、`assign`と`answer`は、記録の操作の前にコピーを点検し（「セットアップの点検」）、記録の操作の出力の2行を、`SendMessage`の代わりに受信箱に書き、`notify_when_idle`は使わない。Copilotの報告は`reports/`に入らないので、記録の操作は報告のファイルを移さない。`join`を処理するときは、先に状態のスクリプトを`--session`無しで実行し、見つかった`copilotSession`を`join`の`--copilot-session`に付けて記録する
 5. 2つ目以降の割り当てと`answer`：Copilotは、`done`か`blocked`を書くとターンを終える。そのため、`assign`か`answer`を受信箱に書いたら、Copilotのタブで「続けて」と送るよう利用者に頼む。案内には、Copilotが既に動き出していれば（任意のフックを設定しているとき）、送らなくてよいことを添える

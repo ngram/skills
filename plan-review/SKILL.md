@@ -3,7 +3,7 @@ name: plan-review
 description: Codex、Claude、Copilotによる、plan/配下のPlanファイルのレビュー。レビューする側は引数か環境変数で選び、既定ではcodexにログイン済みならCodex、そうでなければClaude（claude -p）を使う。Codexが使えなければ、同じ回のままClaudeに切り替え、その日はClaudeを選ぶ。履歴をplan/.reviews/に残し、差分を表示する。Planの「外部との入出力」と「実現すること・しないこと」を前提に、レビューする側に指摘を重大度で分けさせ、「重大」の指摘が無くなった時点で終える。ユーザーが/plan-reviewと明示的に指示したときだけ使う。
 argument-hint: "[--reviewer codex|claude|copilot|auto] [--recheck] [plan-file-name]"
 disable-model-invocation: true
-compatibility: Claude Code（手元とクラウドセッション）向け（引数の置換とdisable-model-invocationを使う）。bashと、codex CLI、claude CLI、copilot CLIのどれかが必要。claude.aiのチャットは対象外
+compatibility: Claude Code（手元とクラウドセッション）向け（引数の置換とdisable-model-invocationを使う）。bashと、codex CLI、claude CLI、copilot CLIのどれかが必要。Markdownの形の確認（scripts/check_markdown.mjs）にはNode.js 18以降を使い、無ければ確認を省略。claude.aiのチャットは対象外
 license: MIT
 ---
 
@@ -60,7 +60,7 @@ Planに「目次」の節があれば、ステップ2とステップ4aで節を�
 
 ## ディレクトリ構造
 
-```
+```text
 plan/
 ├── 20250621_my-feature.md          ← 今のPlan（Claudeが編集する）
 └── .reviews/
@@ -106,6 +106,7 @@ bash "${CLAUDE_SKILL_DIR}/scripts/plan_review.sh" prepare "$ARGUMENTS"
 2. 「同時に使う人・LLM」は、Planから同時に使うことが読み取れるときだけ書く
 3. 下書きをユーザーに見せ、確認を得る。直すよう頼まれたら、直してもう一度見せる
 4. 確認を得たら、Planに加える。「外部との入出力」「実現すること・しないこと」の順に、「実装範囲」の節（前の版のPlanでは「スコープ」）の後に置く。その節が無ければ「問題と対応方針」（前の版のPlanでは「目的・背景」）の後、それも無ければ先頭の見出しの後に置く。片方だけを加えるときは、もう片方の隣に置く。目次があれば、目次にも足す
+5. 加えたPlanの形を、同梱のスクリプトで整える（「Markdownの形の確認」）
 
 ユーザーが下書きを却下したら、レビューを始めずに中断する。2つの節が無いままでは、レビューする側に前提を渡せない。
 
@@ -126,7 +127,7 @@ bash "${CLAUDE_SKILL_DIR}/scripts/plan_review.sh" run '<Planのパス>' --review
 `run`の最後の「次の行動」に従う。表示が途中で切れて読めないときは、`run`をやり直さずに、`bash "${CLAUDE_SKILL_DIR}/scripts/plan_review.sh" verdict '<Planのパス>'`で示し直す（`run`に`--reviewer`を付けたときは、同じ値を付ける）。
 
 | 次の行動 | 意味 | 行うこと |
-|---|---|---|
+| --- | --- | --- |
 | `finish` | 「重大」の指摘が無い | ステップ5。「中」や「軽微」の指摘が残っていても、レビューは終える |
 | `ask-unverified` | レビューする側が、リポジトリのファイルを読めなかった | 読めなかった理由の説明と、やり直すかの確認。指摘はPlanの記述だけに基づくので、Planは直さない |
 | `ask-unknown` | 応答が無いか、判定の行が無い | 表示されたログの末尾をもとにした原因の説明と、どうするかの確認 |
@@ -169,7 +170,7 @@ Planは、Claudeが直接編集して直す。`.reviews/`にある既存のフ�
 ## 指摘ごとの対処
 
 | 指摘 | 重大度 | 種類 | 対処（1〜7） | 理由（1か6を選んだときは必須） |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | 1. … | 重大 | 欠落 | 7 | … |
 
 ## 足した仕組み
@@ -187,7 +188,7 @@ Planは、Claudeが直接編集して直す。`.reviews/`にある既存のフ�
 - 「重大」の指摘が、どれも直前の修正で足した仕組みの細部か：<はい／いいえ>（1回目は「いいえ」）
 ```
 
-書いたら、指摘ごとの対処と、足した仕組みの数・削った仕組みの数をユーザーに見せる。
+書いたら、直したPlanと`rNN_triage.md`の形を、同梱のスクリプトで整える（「Markdownの形の確認」）。そのあとで、指摘ごとの対処と、足した仕組みの数・削った仕組みの数をユーザーに見せる。
 
 今回と前回の`rNN_triage.md`の両方で、足した仕組みの数が削った仕組みの数より多いときは、次の回に進む前に、「実現すること・しないこと」を見直すかどうかをユーザーに確かめる。前回の`rNN_triage.md`が無ければ、この確認はしない。
 
@@ -201,11 +202,36 @@ bash "${CLAUDE_SKILL_DIR}/scripts/plan_review.sh" finish '<Planのパス>'
 
 最後の回のスナップショットと今のPlanの差分、各ファイルのパスを示し、`code`コマンドがあればエディタで開く。レビューの間にPlanを一度も変えなかった場合は、その旨を伝える。
 
+## Markdownの形の確認
+
+ステップ2で節を加えたPlanと、ステップ4aで直したPlanと書いた`rNN_triage.md`に、次のコマンドを実行する。
+
+```bash
+node "${CLAUDE_SKILL_DIR}/scripts/check_markdown.mjs" --fix '<Planのパス>' '<rNN_triage.mdのパス>'
+```
+
+スクリプトは、markdownlintの規則のうち、文の意味によらず決まるもの（見出し、箇条書き、コードブロック、表の前後の空行、連続する空行、末尾の改行、表の区切りの行）を直す。リポジトリの直下にmarkdownlint-cli2の設定があり、直下の`node_modules`に本体が入っていれば、同梱の規則の代わりに、その設定で検査する。
+
+- `rNN_review.md`には実行しない。レビューする側の応答の記録で、次の回のプロンプトにそのまま添付し、最後の`VERDICT:`の行をスクリプトが読むため
+- 雛形を直す前に書いたPlanを初めて直したときは、Plan全体に空行が入る。ステップ5の差分に、内容の修正と空行の修正が混ざることを、ユーザーに伝える
+
+終了コードごとに、次のように扱う。
+
+- 0：先に進む
+- 1：残った指摘のうち、コードブロックの言語（MD040）と裸のURL（MD034）を直し、もう一度実行する。言語は中身に合わせて`text`、`bash`などを書く。URLは、文の中ではリンクにし、URLそのものを見せたいときは山括弧で囲む。2回目も指摘が残れば、残った指摘をユーザーに示して先に進む
+- 2：出力をユーザーに示し、確認を省いて先に進む。スクリプトの代わりのコードを書いて実行することはしない
+
+次の場合も、先に進む。
+
+- Node.jsが無い環境では、確認を省いたことをユーザーに伝える
+- リポジトリのmarkdownlint-cli2で直したときは、スクリプトが変わった行を示す。インラインコードの中身か、番号付きの箇条書きの番号が変わっていれば、その行を元に戻し、戻したことをユーザーに伝える。markdownlintの自動修正は、この2つで文の意味を変えることがある
+- 設定があるのに本体が無いと示されたときは、依存パッケージを入れればリポジトリの規則で確認できることをユーザーに伝える。入れるかは尋ねず、自分では入れない
+
 ## 使用例
 
 ファイル名は、先頭の`plan/`と末尾の`.md`を省略できる。
 
-```
+```text
 # 最も新しいPlanを選んでレビューする
 /plan-review
 
@@ -236,7 +262,7 @@ Copilot（GitHub Copilot CLI）は、明示したときだけ使う。Copilotの
 モデルと推論の強さは、レビューする側ごとの環境変数で指定する。空の値は、設定しないのと同じに扱う。
 
 | 環境変数 | 渡し方 | 設定しないとき |
-|---|---|---|
+| --- | --- | --- |
 | `PLAN_REVIEW_REVIEWER` | `codex`、`claude`、`copilot`、`auto`のどれか | `auto` |
 | `PLAN_REVIEW_CACHE_DIR` | Codexが使えなかった記録を置くディレクトリ | `${XDG_CACHE_HOME:-~/.cache}/plan-review` |
 | `PLAN_REVIEW_COPILOT_MODEL` | `copilot -p --model <値>` | 渡さない（Copilotの自動の選択） |
