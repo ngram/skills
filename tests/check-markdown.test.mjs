@@ -272,6 +272,8 @@ test("plan-create の Plan の雛形、plan-review の仕分けの雛形、readm
   const readme = blocks("readme-writing/references/templates.md", "````");
   assert.equal(plan.length, 1);
   assert.equal(triage.length, 1);
+  // 置き換える箇所を <N> のように英字で書くと、markdownlint の MD033 が HTML のタグとして指摘する。同梱の規則は MD033 を見ないので、ここで確かめる。
+  for (const text of [...plan, ...triage]) assert.doesNotMatch(text, /<[A-Za-z][^>]*>/u, "置き換える箇所は、<足した数> のように日本語で書く");
   assert.equal(readme.length, 5);
   for (const [i, text] of [...plan, ...triage, ...readme].entries()) {
     const file = write(text, `template-${i}.md`);
