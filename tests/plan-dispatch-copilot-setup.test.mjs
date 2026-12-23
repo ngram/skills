@@ -476,3 +476,40 @@ test("コピーの置き換えは、名前を変えるのが一時的な EACCES�
     assert.equal(n, 3, code);
   }
 });
+
+test("setup.json は、無ければ記録が無いものとして書き、読めなければ点検を続けて書かず、壊れていれば警告して書き直す", async (t) => {
+  const P = PLACES.synced();
+  const env = setup(t, P);
+  const path = join(env.dir, "setup.json");
+  // 無い：記録が無いものとして点検し、--fix で作る。
+  const absent = await run(env, P, "--fix");
+  assert.equal(absent.status, 0, absent.stderr);
+  assert.equal(absent.stderr, "");
+  assert.deepEqual(Object.keys(env.record().files).sort(), Object.keys(COPIES).sort());
+
+  // 読めない：setup.json の場所にディレクトリを置く（権限の変更は Windows で効かないことがあるため）。
+  rmSync(path);
+  mkdirSync(path);
+  writeFileSync(join(path, "keep.txt"), "残す");
+  rmSync(join(env.dir, "worker.md"));
+  writeFileSync(join(env.dir, "stop_hook.mjs"), "// 手で変えた\n");
+  const unreadable = await run(env, P, "--fix");
+  assert.equal(unreadable.status, 0, unreadable.stderr);
+  assert.match(unreadable.stderr, /setup\.json を読めない（EISDIR: .*）。記録が無いものとして点検し、setup\.json には書かない/u);
+  assert.doesNotMatch(unreadable.stderr, /記録できない/u, "書こうとしない");
+  // 記録を使わない項目と、記録が無くても決まる項目は、点検を続ける。
+  assert.equal(unreadable.get("copy:worker.md").fixed, true);
+  assert.deepEqual(pair(unreadable.get("copy:stop_hook.mjs")), ["differs", "user"]);
+  assert.ok(unreadable.get("hook:config"));
+  assert.deepEqual(readdirSync(path), ["keep.txt"]);
+  assert.equal(readFileSync(join(path, "keep.txt"), "utf8"), "残す");
+  assert.equal(existsSync(`${path}.lock`), false);
+
+  // 壊れている：記録が無いものとして点検し、警告して、--fix で書き直す。
+  rmSync(path, { recursive: true });
+  writeFileSync(path, "[1, 2]");
+  const broken = await run(env, P, "--fix");
+  assert.equal(broken.status, 0, broken.stderr);
+  assert.match(broken.stderr, /setup\.json が壊れている（JSON のオブジェクトでない）。記録が無いものとして点検し、--fix のときは新しい記録に書き直す/u);
+  assert.equal(env.record().version, 1);
+});

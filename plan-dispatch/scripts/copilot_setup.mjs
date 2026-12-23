@@ -479,15 +479,29 @@ function parseArgs(argv) {
   return { root: pos[0], teamId: pos[1], ...opts };
 }
 
-// 一時的なエラーは取り直す。ロックの中で読み違えて {} にすると、書き戻すときにほかの記録を消すため。
+// setup.json を読む。戻り値は { data, error, broken }。
+// - 無ければ、記録が無いもの（data は {}）として扱う
+// - 読めなければ（権限が無い、ディレクトリがある、取り直しても一時的なエラーが続くなど）、error にパスとエラーを入れる。
+//   書き戻さない。読めない中身を {} として書き戻すと、ほかの記録が消えるため
+// - 読めたが壊れていれば（JSON でない、オブジェクトでない）、記録が無いものとして扱い、broken に理由を入れる。
+//   壊れた中身からは記録を取り出せないので、--fix で新しい記録に書き直して直す
+// 一時的なエラーは取り直す。
 function readSetup(path) {
+  let text;
   try {
-    const data = JSON.parse(retryTransient(() => readFileSync(path, "utf8")));
-    if (typeof data === "object" && data !== null && !Array.isArray(data)) return data;
-  } catch {
-    // 無いか壊れていれば、記録が無いものとして扱う。
+    text = retryTransient(() => readFileSync(path, "utf8"));
+  } catch (err) {
+    if (err?.code === "ENOENT") return { data: {}, error: null, broken: null };
+    return { data: {}, error: `${path} を読めない（${err?.code ? `${err.code}: ` : ""}${err?.message ?? err}）`, broken: null };
   }
-  return {};
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (err) {
+    return { data: {}, error: null, broken: `JSON でない（${err?.message ?? err}）` };
+  }
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return { data: {}, error: null, broken: "JSON のオブジェクトでない" };
+  return { data, error: null, broken: null };
 }
 
 async function main(argv) {
@@ -506,7 +520,11 @@ async function main(argv) {
     return 1;
   }
   const setupPath = join(dir, "setup.json");
-  const setup = readSetup(setupPath);
+  const read = readSetup(setupPath);
+  // 読めなくても、記録が無いものとして点検は続ける。記録が無いと、手で変えたかもしれないコピーは利用者に尋ねる項目になり、上書きされない。
+  if (read.error) console.error(`${read.error}。記録が無いものとして点検し、setup.json には書かない`);
+  if (read.broken) console.error(`${setupPath} が壊れている（${read.broken}）。記録が無いものとして点検し、--fix のときは新しい記録に書き直す`);
+  const setup = read.data;
   const install = installOf(SKILL_DIR);
   const { out, records } = checkCopies(dir, setup, install, args);
   const remote = typeof setup.remote === "object" && setup.remote !== null ? { ...setup.remote } : {};
@@ -516,10 +534,13 @@ async function main(argv) {
     if (args.remote) out.push(...(await checkRemote(remote, install)));
   }
   const remoteChanged = JSON.stringify(remote) !== before;
-  if (Object.keys(records).length > 0 || remoteChanged) {
+  if (!read.error && (Object.keys(records).length > 0 || remoteChanged)) {
     try {
       withLock(setupPath, () => {
-        const now = readSetup(setupPath);
+        // ロックを取るまでに、ほかのリーダーが書いた記録を残すため、読み直す。読めなければ書かない。
+        const again = readSetup(setupPath);
+        if (again.error) throw new Error(again.error);
+        const now = again.data;
         writeJsonAtomic(setupPath, { ...now, version: 1, files: { ...now.files, ...records }, ...(remoteChanged ? { remote } : {}) });
       });
     } catch (err) {
