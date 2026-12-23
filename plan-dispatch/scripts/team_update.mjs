@@ -23,6 +23,7 @@
 //   sync --agents <ファイルか->
 //   add <タスクID> --title <題名> --problem <問題> --approach <対応方針> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>]
 //   new --title <題名> --problem <問題> --approach <対応方針> --body <ファイルか-> [--depends T01,T02] [--goal planned|implemented|merged] [--chain <タスクID>] [--assign <ワーカーIDかauto>] [--overlap-ok]
+//   delegate --skill <呼び出し名> [--args <引数>] [--assign <ワーカーID>] [--depends T01,T02] [--goal planned|implemented|merged] [--overlap-ok]
 //   chain <最初のタスクID> [<タスクID>...]
 //   depends <タスクID> <先のタスクID>...
 //   assign <タスクID> [<ワーカーID>]（ワーカーを省くと、rankWorkers の点数で選ぶ。出力の chosen に理由）
@@ -52,7 +53,11 @@
 // new の --body と sync の --agents は、- なら標準入力から読む。new はタスクのファイルも書く。sync は ListAgents の出力を受け取り、
 // Claude Code のセッションの記録（~/.claude/sessions/*.json。CLAUDE_CONFIG_DIR があればその下）を読むだけで書かない。
 //
-// 出力：変えた値を1行のJSONで出す。assign、answer、new --assign は、続けて、送るメッセージの本文（1行目と2行目）をそのまま出す。
+// delegate は、リーダーのタブで利用者が呼んだスキルを、ワーカーが実行するタスクにする（SKILL.md の「リーダーのタブで呼ばれたスキル」）。
+// 題名、問題、対応方針、本文、編集してよいファイルは、引数だけで決める。--assign を省くと new --assign auto と同じ選び方で割り当て、
+// 割り当てられるワーカーがいなければ、未割り当てでタスクを作り、出力の waiting に理由を出す。
+//
+// 出力：変えた値を1行のJSONで出す。assign、answer、new --assign、割り当てた delegate は、続けて、送るメッセージの本文（1行目と2行目）をそのまま出す。
 // 終了コード：0は記録した、1は引数の誤りかファイルを読み書きできない、2は決まりに反するので記録しなかった（理由を標準エラーに出す）。
 //
 // 日時（sentAt、doneAt、askedAt など）は、このスクリプトが UTC のミリ秒まで書く。
@@ -66,7 +71,10 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  KEEP_SKILLS,
   NOTE_MAX,
+  skillCallOf,
+  skillNameOf,
   activeTasksOf,
   asksOf,
   changedPaths,
@@ -144,6 +152,7 @@ const OPTIONS = {
   gone: { flags: ["keep"] },
   add: { values: ["title", "problem", "approach", "depends", "goal", "chain"] },
   new: { values: ["title", "problem", "approach", "body", "depends", "goal", "chain", "assign"], flags: ["overlap-ok"] },
+  delegate: { values: ["skill", "args", "assign", "depends", "goal"], flags: ["overlap-ok"] },
   sync: { values: ["agents"] },
   check: { values: ["goal"] },
   merged: { values: ["pr"], flags: ["gh"] },
@@ -785,8 +794,13 @@ ops.add = ({ root, teamId, pos, opts }) => {
 };
 
 // 割り当ての前の確認（SKILL.md の「割り当てと報告の決まり」の1〜3）。当たれば終了コード2。割り当てるワーカーを返す。
-function checkAssignable(team, t, workerId) {
+// markdown（タスクのファイルの中身）を渡すと、スキルの呼び出しのタスクを Copilot のワーカーに割り当てないことも確かめる。
+function checkAssignable(team, t, workerId, markdown = null) {
   const w = findWorker(team, workerId);
+  rule(
+    w.session !== COPILOT || markdown === null || skillCallOf(markdown) === null,
+    `タスク${t.id}はスキルの呼び出しのタスクなので、Copilotのワーカー${workerId}には割り当てられない（CopilotはClaude Codeのスキルを呼べない）`,
+  );
   rule(t.status === "pending" && t.closed !== true, `タスク${t.id}は pending でない（${t.status}${t.closed ? "、closed" : ""}）。既に割り当てているか、終わっている`);
   rule(w.status !== "gone" && w.status !== "invited", `ワーカー${workerId}に割り当てられない（${w.status}）`);
   rule(
@@ -854,7 +868,7 @@ ops.assign = ({ root, teamId, pos }) => {
   const out = updateTeam(root, teamId, (team) => {
     const t = findTask(team, taskId);
     if (workerId !== undefined) {
-      const sentAt = writeAssign(t, checkAssignable(team, t, workerId));
+      const sentAt = writeAssign(t, checkAssignable(team, t, workerId, readTaskMarkdown(root, teamId, taskId)));
       return { op: "assign", task: taskId, worker: workerId, sentAt };
     }
     const { worker, ...why } = chooseWorker(root, teamId, team, t);
@@ -977,6 +991,12 @@ ops.new = ({ root, teamId, pos, opts }) => {
   const { paths, unparsed } = editablePaths(root, `## 編集してよいファイル\n${body.sections.find((x) => x.name === "編集してよいファイル").text}`);
   if (unparsed.length > 0) notices.push(`編集してよいファイルに、パスを読み取れない行がある（${unparsed.join(" / ")}）`);
   const goal = opts.goal ?? goalOfEditable(root, paths);
+  return createTask(root, teamId, opts, body, { paths, goal, notices, op: "new" });
+};
+
+// new と delegate の共通部分：タスクのファイルを書き、tasks[] に足し、割り当てる。
+// wait が true なら、--assign auto で割り当てられるワーカーがいないときに、止めずに未割り当てで作り、理由を waiting に出す。
+function createTask(root, teamId, opts, body, { paths, goal, notices, op, wait = false }) {
   let file = null;
   const undo = () => {
     if (file !== null) rmSync(file, { force: true });
@@ -1000,8 +1020,17 @@ ops.new = ({ root, teamId, pos, opts }) => {
         }
       }
       const markdown = taskMarkdown(team, t, body);
-      const auto = opts.assign === "auto" ? chooseWorker(root, teamId, team, t, markdown) : null;
-      const w = auto !== null ? auto.worker : opts.assign !== undefined ? checkAssignable(team, t, opts.assign) : null;
+      let auto = null;
+      let waiting = null;
+      if (opts.assign === "auto") {
+        try {
+          auto = chooseWorker(root, teamId, team, t, markdown);
+        } catch (err) {
+          if (!wait || !(err instanceof RuleError)) throw err;
+          waiting = err.message;
+        }
+      }
+      const w = auto !== null ? auto.worker : opts.assign !== undefined && opts.assign !== "auto" ? checkAssignable(team, t, opts.assign, markdown) : null;
       const path = taskFilePath(root, teamId, id);
       mkdirSync(dirname(path), { recursive: true });
       try {
@@ -1013,12 +1042,90 @@ ops.new = ({ root, teamId, pos, opts }) => {
       file = path;
       // 依頼した日時は、タスクのファイルを書いたあとにする（突き合わせのスクリプトが、ファイルの更新日時と比べるため）。
       if (w !== null) writeAssign(t, w);
-      return { op: "new", task: id, file: path.replace(/\\/gu, "/"), goal, dependsOn: t.dependsOn, worker: t.worker, ...(auto !== null ? { chosen: auto.chosen, ...(auto.busyBetter ? { busyBetter: auto.busyBetter } : {}) } : {}), ...(t.chain !== undefined ? { chain: t.chain } : {}), ...noticeOf(notices) };
+      return { op, task: id, file: path.replace(/\\/gu, "/"), goal, dependsOn: t.dependsOn, worker: t.worker, ...(auto !== null ? { chosen: auto.chosen, ...(auto.busyBetter ? { busyBetter: auto.busyBetter } : {}) } : {}), ...(waiting !== null ? { waiting } : {}), ...(t.chain !== undefined ? { chain: t.chain } : {}), ...noticeOf(notices) };
     },
     undo,
   );
-  if (opts.assign !== undefined) out.message = assignMessage(root, teamId, id);
+  if (out.worker !== "") out.message = assignMessage(root, teamId, id);
   return out;
+}
+
+// ---- delegate：リーダーのタブで呼ばれたスキルの委任 ----
+
+// スキルごとの、編集してよいファイル。plan は引数の中の Plan のファイル（plan/ の直下の .md）。決められなければ null。
+// 表に無いスキルは、編集してよいファイルを書かない（範囲の外の変更は、完了の確認で見つける）。
+const SKILL_FILES = {
+  "plan-review": (plan) => (plan === null ? null : [plan, `plan/.reviews/${basename(plan, ".md")}/`]),
+  "plan-create": () => ["plan/"],
+  "readme-writing": () => ["README.md", "docs/"],
+};
+
+// 引数の語のうち、作業ディレクトリから見て存在する相対パスを、ルートからのパスに直す。ワーカーの作業ディレクトリでも同じファイルを指すようにするため。
+// 語の区切り（空白）と、ほかの語は変えない。引用符で囲んだ語は、引用符の中を見る。
+function rootArgs(root, args) {
+  return args.replace(/(["']?)([^\s"']+)\1/gu, (whole, q, word) => {
+    if (isAbsolute(word) || word.startsWith("-") || !existsSync(resolve(word))) return whole;
+    const rel = toRelative(root, resolve(word));
+    return rel === null ? whole : `${q}${rel}${q}`;
+  });
+}
+
+// スキルの呼び出しのタスクの goal。Plan だけを書くスキルは、書くパスがすべて gitの管理外なら planned、ほかは merged。
+// ほかは、編集してよいファイルから goalOfPaths で決め、決められなければ merged。--goal があればそれを使う。
+function skillGoal(root, name, paths, opts) {
+  if (opts.goal !== undefined) return opts.goal;
+  if (paths.length === 0) return "merged";
+  if (name === "plan-review" || name === "plan-create") {
+    const ignored = paths.map((p) => isIgnored(root, p));
+    rule(!ignored.includes(null), "git check-ignore を実行できないので、goal を決められない。--goal を付ける");
+    return ignored.every(Boolean) ? "planned" : "merged";
+  }
+  return goalOfPaths(root, paths) ?? "merged";
+}
+
+ops.delegate = ({ root, teamId, pos, opts }) => {
+  need(pos.length === 0, "delegate --skill <呼び出し名> [--args <引数>] [--assign <ワーカーID>] [--depends T01,T02] [--goal planned|implemented|merged] [--overlap-ok]");
+  need(typeof opts.skill === "string" && /^\/?[^\s/]\S*$/u.test(opts.skill), "--skill に、利用者が打った呼び出し名（/ngram:plan-review など）を渡す");
+  need(opts.assign !== "" && opts.assign !== "auto", "--assign には、ワーカーIDを渡す（省くと自動で選ぶ）");
+  need(opts.goal === undefined || GOALS.includes(opts.goal), `--goal は ${GOALS.join("、")} のどれか`);
+  const command = opts.skill.replace(/^\//u, "");
+  const name = skillNameOf(command);
+  rule(!KEEP_SKILLS.includes(name), `スキル${name}は委任しない（plan-dispatch の SKILL.md の「リーダーのタブで呼ばれたスキル」）。リーダーのタブで、そのスキルの手順に従う`);
+  const raw = (opts.args ?? "").trim();
+  rule(!/[\r\n]/u.test(raw), "--args は1行で渡す");
+  rule(!raw.includes("```"), "--args に ``` があると、タスクのファイルのコードブロックが壊れる。利用者に、リーダーのタブで実行するかを確かめる");
+  const args = rootArgs(root, raw);
+  const notices = [];
+  if (args !== raw) notices.push(`引数のパスを、ルートからのパスに直した（${args}）`);
+  const words = args.split(/\s+/u).filter(Boolean).map((w) => w.replace(/^["']|["']$/gu, ""));
+  const plan = words.find((w) => PLAN_FILE.test(w)) ?? null;
+  const files = SKILL_FILES[name]?.(plan) ?? null;
+  if (files === null) notices.push(`スキル${name}の編集してよいファイルは決めていない。範囲の外の変更は、完了の確認で見つける`);
+  const line = args === "" ? `/${command}` : `/${command} ${args}`;
+  const first = words[0] === undefined ? "" : basename(words[0]).replace(/\.md$/u, "");
+  const body = {
+    intro: "利用者がリーダーのタブで呼んだスキルを、ワーカーのタブで実行する。modが入っていれば、modが次の行のコマンドを起動する。modが無ければ、`worker.md`の「スキルの呼び出しのタスク」に従う。",
+    sections: [
+      { name: "スキルの呼び出し", text: ["```text", line, "```"].join("\n") },
+      {
+        name: "編集してよいファイル",
+        text: files === null ? "このスキルの編集するファイルは、スクリプトの表に無いので決めていない。スキルの手順に従い、変えたファイルを結果の節にすべて書く。" : files.map((p) => `- \`${p}\``).join("\n"),
+      },
+      { name: "完了の条件", text: "- スキルの手順を終えている" },
+      { name: "確認の方法", text: "- スキルの手順の中の確認" },
+    ],
+  };
+  const paths = files === null ? [] : editablePaths(root, `## 編集してよいファイル\n${body.sections[1].text}`).paths;
+  const goal = skillGoal(root, name, paths, opts);
+  const task = {
+    title: cut(first === "" ? name : `${name}：${first}`, TITLE_MAX),
+    problem: cut(`リーダーのタブで/${command}が呼ばれた`, PROBLEM_MAX),
+    approach: cut(`ワーカーで/${command}を実行する`, APPROACH_MAX),
+    depends: opts.depends,
+    "overlap-ok": opts["overlap-ok"],
+    assign: opts.assign ?? "auto",
+  };
+  return createTask(root, teamId, task, body, { paths, goal, notices, op: "delegate", wait: opts.assign === undefined });
 };
 
 function report(kind) {

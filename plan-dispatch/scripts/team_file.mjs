@@ -279,6 +279,37 @@ export function readPaths(root, lines) {
 export const editablePaths = (root, markdown) => readPaths(root, bulletsOf(markdown, /^## 編集してよいファイル\s*$/u));
 export const changedPaths = (root, markdown) => readPaths(root, bulletsOf(markdown, /^### 変えたファイル\s*$/u, /^## 結果\s*$/u));
 
+// ---- スキルの呼び出しのタスク ----
+
+// リーダーのタブで呼ばれても、ワーカーに委任しないスキル（Skill の名前）。
+// mod（mods/plan-dispatch-view/hooks/register.tsx）の KEEP_SKILLS と同じにする（tests/plan-dispatch.test.mjs が一致を確かめる）。
+// - plan-dispatch：チームの操作で、リーダーが実行する
+// - git-commit、ship（ship-local）、steward：git の操作は、リーダーが利用者に頼まれたときに行う
+// - update-config ほか：リーダーのタブ自身の設定や進め方を変える
+export const KEEP_SKILLS = ["plan-dispatch", "git-commit", "ship", "ship-local", "steward", "update-config", "keybindings-help", "fewer-permission-prompts", "loop", "schedule"];
+
+// 呼び出し名（/ngram:plan-review、plan-review:plan-review、plan-review）から、Skill の名前（最後のコロンの後ろ）を取り出す。
+export const skillNameOf = (invoked) => String(invoked).trim().replace(/^\//u, "").split(":").at(-1);
+
+// タスクのファイルの「## スキルの呼び出し」の節の、最初のコードブロックの「/名前 引数」の行を読む。節か行が無ければ null。
+export function skillCallOf(markdown) {
+  const lines = String(markdown).replace(/\r\n/gu, "\n").split("\n");
+  const s = lines.findIndex((l) => /^## スキルの呼び出し\s*$/u.test(l));
+  if (s === -1) return null;
+  let fence = false;
+  for (const line of lines.slice(s + 1)) {
+    if (/^## /u.test(line)) return null;
+    if (/^\s*`{3,}/u.test(line)) {
+      if (fence) return null;
+      fence = true;
+      continue;
+    }
+    const m = fence ? line.match(/^\/(\S+)(?:\s+(.*?))?\s*$/u) : null;
+    if (m !== null) return { command: m[1], args: m[2] ?? "" };
+  }
+  return null;
+}
+
 // 比べるためのパス。Windows では大文字と小文字を区別しない。
 const comparable = (p) => (process.platform === "win32" ? p.toLowerCase() : p).replace(/\/+$/u, "");
 
