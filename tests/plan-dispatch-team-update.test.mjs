@@ -1059,7 +1059,7 @@ const writeAt = (root, path, text = "x\n") => {
 // 偽の gh。prs は PR の番号から { state, files } への対応。無い番号は、読めない（終了コード1）。
 function fakeGh(root, prs) {
   const path = join(root, "gh.mjs");
-  writeFileSync(path, `const prs = ${JSON.stringify(prs)};\nconst [, , , , n, , field] = process.argv;\nconst pr = prs[n];\nif (pr === undefined) process.exit(1);\nconsole.log(JSON.stringify(field === "state" ? { state: pr.state } : { files: (pr.files ?? []).map((path) => ({ path })) }));\n`);
+  writeFileSync(path, `const prs = ${JSON.stringify(prs)};\nconst [, , , , n, , field] = process.argv;\nconst pr = prs[n];\nif (pr === undefined) process.exit(1);\nconsole.log(JSON.stringify(field === "state" ? { state: pr.state } : field === "commits" ? { commits: (pr.commits ?? []).map((c) => ({ oid: c.sha, messageHeadline: c.subject })) } : { files: (pr.files ?? []).map((path) => ({ path })) }));\n`);
   return path;
 }
 const upGh = (root, gh, ...args) => {
@@ -1111,6 +1111,9 @@ test("commit --from-git：同じファイルを変えたタスクをまとめて
   assert.match(r.json.unparsed[2].reason, /ルートの外/u);
   assert.deepEqual(r.json.unmatched, ["src/e.mjs"]);
   assert.deepEqual(team(root).tasks.map((x) => x.delivery), ["committed", "committed", "implemented", "implemented", "implemented", "implemented", "implemented", "implemented", "committed"]);
+  // 選んだタスクに、タスクのファイルを変えたコミットを記録する（pr --gh が比べる）。T02 は、名前を変えた src/new.mjs で当てはまる。
+  const head = { sha: git(root, "rev-parse", "HEAD").trim(), subject: "変更" };
+  assert.deepEqual(team(root).tasks.slice(0, 3).map((x) => x.commits), [[head], [head], undefined]);
   // タスクのファイルの無いコミットでは、選ばれるタスクが無いので終了コード2で、何も書かない。
   writeAt(root, "docs/z.md");
   git(root, "add", "docs/z.md");
@@ -1126,6 +1129,7 @@ test("commit --from-git：同じファイルを変えたタスクをまとめて
   const range = up(root, "commit", "--from-git", "HEAD~2..HEAD");
   assert.equal(range.status, 0, range.stderr);
   assert.deepEqual(range.json.tasks, ["T03"], "残りが無くなれば選ぶ");
+  assert.deepEqual(team(root).tasks[2].commits.map((c) => c.subject), ["残り"]);
   // タスクIDと一緒には受け付けない。範囲に無いコミットは終了コード1。
   assert.equal(up(root, "commit", "--from-git", "T04").status, 1);
   assert.equal(up(root, "commit", "--from-git", "no-such-commit").status, 1);
@@ -1143,7 +1147,7 @@ test("commit --from-git：gitのリポジトリでなければ終了コード1�
 test("pr --gh：PRにすべて入るタスクに番号を足し、一部だけのタスク、PRのあるタスクを分ける。gh を読めなければ終了コード1", () => {
   const committed = (id, extra = {}) => task(id, { status: "done", delivery: "committed", ...extra });
   const root = setup(
-    { tasks: [committed("T01"), committed("T02"), committed("T03", { prs: [50] }), committed("T04"), task("T05", { status: "done", delivery: "implemented" })] },
+    { tasks: [committed("T01", { commits: [{ sha: "a1", subject: "T01の変更" }] }), committed("T02", { commits: [{ sha: "b2", subject: "T02の変更" }] }), committed("T03", { prs: [50] }), committed("T04"), task("T05", { status: "done", delivery: "implemented" })] },
     {
       T01: taskMd("T01", { changed: ["`src/a.mjs`", "`src/b.mjs`"] }),
       T02: taskMd("T02", { changed: ["`src/a.mjs`", "`src/c.mjs`"] }),
@@ -1152,16 +1156,59 @@ test("pr --gh：PRにすべて入るタスクに番号を足し、一部だけ�
       T05: taskMd("T05", { changed: ["`src/a.mjs`"] }),
     },
   );
-  const gh = fakeGh(root, { 51: { files: ["src/a.mjs", "src/b.mjs", "docs/x.md"] }, 52: { files: ["docs/y.md"] } });
+  const gh = fakeGh(root, { 51: { files: ["src/a.mjs", "src/b.mjs", "docs/x.md"], commits: [{ sha: "a1", subject: "T01の変更" }] }, 52: { files: ["docs/y.md"] } });
   const r = upGh(root, gh, "pr", "51", "--gh");
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual([r.json.pr, r.json.tasks, r.json.partial, r.json.unmatched], [51, ["T01"], [{ task: "T02", missing: ["src/c.mjs"] }], ["docs/x.md"]]);
+  assert.deepEqual([r.json.undecided, r.json.excluded], [[], []]);
   assert.deepEqual(team(root).tasks.map((x) => x.prs), [[51], [], [50], [], []]);
   const before = teamText(root);
   assert.equal(upGh(root, gh, "pr", "52", "--gh").status, 2, "入ったタスクが無い");
   assert.equal(upGh(root, gh, "pr", "53", "--gh").status, 1, "gh で読めない");
   assert.equal(upGh(root, gh, "pr", "51", "T02", "--gh").status, 1, "タスクIDと一緒には受け付けない");
   assert.equal(teamText(root), before);
+  clean(root);
+});
+
+test("pr --gh：同じファイルを変えたタスクを、記録したコミットとPRのコミットで分け、決められないタスクを理由とともに出す", (t) => {
+  if (!hasGit) return t.skip("git が無い");
+  const committed = (id, extra = {}) => task(id, { status: "done", delivery: "committed", ...extra });
+  const ids = ["T01", "T02", "T03", "T04", "T05", "T06"];
+  const files = { T01: "src/a.mjs", T02: "src/a.mjs", T03: "src/a.mjs", T04: "src/a.mjs", T05: "src/a.mjs", T06: "src/z.mjs" };
+  const root = setup({ tasks: ids.map((id) => committed(id)) }, Object.fromEntries(ids.map((id) => [id, taskMd(id, { changed: [`\`${files[id]}\``] })])));
+  git(root, "init", "-q");
+  git(root, "config", "user.email", "a@example.com");
+  git(root, "config", "user.name", "a");
+  writeFileSync(join(root, ".gitignore"), "plan/\n");
+  const commitAs = (subject, content) => {
+    writeAt(root, "src/a.mjs", content);
+    git(root, "add", ".");
+    git(root, "commit", "-qm", subject);
+    return git(root, "rev-parse", "HEAD").trim();
+  };
+  // T01 のコミットは、PRに入らずに今のブランチに残る（ほかのブランチのタスク）。
+  const onMain = commitAs("T01の変更", "1\n");
+  // T03 のコミットは、PRを作る前に amend して件名も変えた（どのブランチにも無い）。T04 は、amend しても件名を変えていない。
+  const amended = commitAs("T03の変更", "3\n");
+  git(root, "commit", "--amend", "-qm", "T03の変更（直した）");
+  const rebased = commitAs("T04の変更", "4\n");
+  git(root, "commit", "--amend", "-qm", "T04の変更", "--allow-empty");
+  const inPr = commitAs("T02の変更", "2\n");
+  const json = JSON.parse(readFileSync(join(root, "plan", ".dispatch", TEAM_ID, "team.json"), "utf8"));
+  const record = { T01: onMain, T02: inPr, T03: amended, T04: rebased };
+  for (const x of json.tasks) if (record[x.id]) x.commits = [{ sha: record[x.id], subject: `${x.id}の変更` }];
+  writeFileSync(join(root, "plan", ".dispatch", TEAM_ID, "team.json"), JSON.stringify(json, null, 2));
+  // PR のコミットは、T02 のコミットと、T04 の件名を持つ別の sha（rebase のあと）と、T03 の直した件名。
+  const gh = fakeGh(root, { 60: { files: ["src/a.mjs", "src/z.mjs"], commits: [{ sha: inPr, subject: "T02の変更" }, { sha: "f".repeat(40), subject: "T04の変更" }, { sha: "e".repeat(40), subject: "T03の変更（直した）" }] } });
+  const r = upGh(root, gh, "pr", "60", "--gh");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.json.tasks, ["T02", "T04", "T06"]);
+  assert.deepEqual(r.json.excluded.map((x) => x.task), ["T01"]);
+  assert.match(r.json.excluded[0].reason, /ほかのブランチにある/u);
+  assert.deepEqual(r.json.undecided.map((x) => x.task), ["T03", "T05"]);
+  assert.match(r.json.undecided[0].reason, /amend か rebase/u);
+  assert.match(r.json.undecided[1].reason, /コミットの記録が無く、同じファイルを変えたタスク（T01、T02、T03、T04）/u);
+  assert.deepEqual(team(root).tasks.map((x) => x.prs ?? []), [[], [60], [], [60], [], [60]]);
   clean(root);
 });
 
@@ -1286,5 +1333,12 @@ test("sync：完了か中止のチームにいて、進行中のチームにい�
     { worker: "WA03", session: "WB01", ref: "f1", team: "done1" },
     { worker: "WA04", session: "前のリーダー", ref: "p1", team: "done1" },
   ]);
+  // 上限が100以上のチームでは、candidates と reusable のワーカーIDを3桁にする。既にある WA01 は書き換えない。
+  const path = join(root, "plan", ".dispatch", TEAM_ID, "team.json");
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), maxAgents: 100 }));
+  const wide = sync(root, agents("leader [l1]", rows), [["leader", "lead"], ["WA01", "s1"], ["WB01", "s7"], ["WB02", "s8"], ["WB03", "s9"], ["前のリーダー", "s6"], ["tab", "s5"]]);
+  assert.equal(wide.status, 0, wide.stderr);
+  assert.deepEqual([wide.json.candidates.map((c) => c.worker), wide.json.reusable.map((c) => c.worker)], [["WA002"], ["WA003", "WA004"]]);
+  assert.deepEqual(team(root).workers.map((w) => w.id), ["WA01"]);
   clean(root);
 });

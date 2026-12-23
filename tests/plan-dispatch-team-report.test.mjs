@@ -228,3 +228,14 @@ test("--tabs：--except のIDを使わず、上限で切り詰め、0なら何�
   for (const args of [["--tabs", "x"], ["--tabs", "1", "--except"], ["--tabs", "--asks"]]) assert.equal(run(root, "T1", ...args).status, 1, args.join(" "));
   rmSync(root, { recursive: true, force: true });
 });
+
+test("--tabs：上限が100以上のチームでは、新しく振るワーカーIDを3桁にし、99以下では2桁のままにする", () => {
+  const fresh = { ...TABS_TEAM, workers: [{ id: "WA01", status: "working", task: "T01" }] };
+  const root = setup({ T99: { ...fresh, teamId: "T99", maxAgents: 99 }, T100: { ...fresh, teamId: "T100", maxAgents: 100 }, TG: { ...TABS_TEAM, teamId: "TG", maxAgents: 100 } });
+  const ids = (teamId) => tabBlocks(run(root, teamId, "--tabs", "2").stdout).map((b) => b[0]);
+  assert.deepEqual(ids("T99"), ["/rename WA02", "/rename WA03"]);
+  assert.deepEqual(ids("T100"), ["/rename WA002", "/rename WA003"]);
+  // いなくなったワーカーの2桁のIDは、書き換えずにそのまま使い直す。
+  assert.deepEqual(ids("TG"), ["/rename WA02", "/rename WA005"]);
+  rmSync(root, { recursive: true, force: true });
+});

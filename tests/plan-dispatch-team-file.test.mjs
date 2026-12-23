@@ -17,6 +17,7 @@ import {
   covers,
   editablePaths,
   formatId,
+  formatWorkerId,
   freeWorkerIds,
   isActiveTask,
   isOpenAsk,
@@ -322,6 +323,16 @@ test("freeWorkerIds：gone のワーカーのIDを小さい順に使い直し、
   assert.deepEqual(freeWorkerIds(team, 3, ["WB02", "WB06"]), ["WB04", "WB07", "WB08"]);
   assert.deepEqual(freeWorkerIds({ workers: [] }, 1), ["WA01"], "teamLetter が無ければ A");
   assert.deepEqual(freeWorkerIds(team, 0), []);
+  // 上限が100以上なら、新しく振るIDを3桁にする。使い直す gone のIDは書き換えない。
+  assert.deepEqual(freeWorkerIds({ ...team, maxAgents: 100 }, 4), ["WB02", "WB04", "WB006", "WB007"]);
+});
+
+test("formatWorkerId：上限（maxAgents）が100以上なら3桁、99以下か無ければ formatId と同じ", () => {
+  assert.equal(formatWorkerId({ maxAgents: 100 }, "WA", 3, ["WA01"]), "WA003");
+  assert.equal(formatWorkerId({ maxAgents: 1000 }, "WA", 1234, []), "WA1234");
+  assert.equal(formatWorkerId({ maxAgents: 99 }, "WA", 3, ["WA01"]), "WA03");
+  assert.equal(formatWorkerId({}, "WA", 3, ["WA01"]), "WA03");
+  assert.equal(formatWorkerId({ maxAgents: 10 }, "WA", 100, ["WA99"]), "WA100");
 });
 
 test("prState と prFiles：gh pr view の結果を読み、読めなければ null", () => {

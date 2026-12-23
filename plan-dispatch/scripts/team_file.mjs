@@ -10,8 +10,8 @@
 // - 書き込み：withLock、writeJsonAtomic（読むだけのスクリプトは、この2つを読み込まない）。Windows の一時的なエラーの取り直し：retryTransient
 // - 判定：isActiveTask、activeTasksOf、isOpenAsk
 // - 書き方：workerLabel、taskRef、copilotLegend（報告の書き方の決まり。mod の register.tsx にも同じ書き方がある）
-// - 番号付け：nextNumber、formatId、freeWorkerIds
-// - GitHub：prState、prFiles（gh pr view で読むだけ）
+// - 番号付け：nextNumber、formatId、formatWorkerId、freeWorkerIds
+// - GitHub：prState、prFiles、prCommits（gh pr view で読むだけ）
 //
 // team.json の値（進捗のペイン（mod）も読むので、キーの名前を変えない）：
 // - version：1
@@ -38,6 +38,7 @@
 //   - delivery：実装状況。planned、implemented、committed、merged
 //   - goal：最後の段階。planned、implemented、merged。無ければ merged とする
 //   - prs、closedPrs：変更を含むPRの番号と、マージされずに閉じられたPRの番号
+//   - commits：commit --from-git で記録した、タスクのファイルを変えたコミット（sha、subject）。pr --gh が、PRのコミットと比べる。commit <タスクID> で記録したタスクには無い
 //   - chain：一連のタスクの最初のタスクのID（最初のタスクにも書く）
 //   - closed：true なら、マージで終わらないタスクを Done に移す
 //   - doneAt：Done に移した日時。既に書いてあれば書き直さない。Done に移したタスクも消さない
@@ -83,6 +84,9 @@ export const formatId = (prefix, n, existing) => {
   const width = n >= 100 || existing.some((id) => new RegExp(`^${prefix}\\d{3,}$`, "u").test(id)) ? 3 : 2;
   return `${prefix}${String(n).padStart(width, "0")}`;
 };
+// ワーカーIDの書き方。上限（maxAgents）が100以上のチームでは、番号を3桁にする。それ以外は formatId と同じ。
+export const formatWorkerId = (team, prefix, n, existing) =>
+  Number.isInteger(team?.maxAgents) && team.maxAgents >= 100 ? `${prefix}${String(n).padStart(Math.max(3, String(n).length), "0")}` : formatId(prefix, n, existing);
 
 // 新しいタブに振るワーカーIDを、count 個まで返す。gone のワーカー（Copilot を除く）のIDを番号の小さい順に使い直し、
 // 足りなければ、workers[] のIDの最大の番号の次から振る。except のIDは使わない。
@@ -99,7 +103,7 @@ export function freeWorkerIds(team, count, except = []) {
     .slice(0, count);
   const known = [...ids, ...except];
   while (out.length < count) {
-    const id = formatId(prefix, nextNumber(known, prefix), known);
+    const id = formatWorkerId(team, prefix, nextNumber(known, prefix), known);
     known.push(id);
     if (!skip.has(id)) out.push(id);
   }
@@ -479,4 +483,13 @@ export function prFiles(number, cwd) {
   const files = prView(number, "files", cwd)?.files;
   if (!Array.isArray(files)) return null;
   return files.map((f) => f?.path).filter((p) => typeof p === "string" && p !== "");
+}
+
+// PR のコミット（sha と件名の組）。読めなければ null。
+export function prCommits(number, cwd) {
+  const commits = prView(number, "commits", cwd)?.commits;
+  if (!Array.isArray(commits)) return null;
+  return commits
+    .map((c) => ({ sha: typeof c?.oid === "string" ? c.oid : "", subject: typeof c?.messageHeadline === "string" ? c.messageHeadline : "" }))
+    .filter((c) => c.sha !== "");
 }
